@@ -1,0 +1,2555 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Scroll Surface Fit &amp; Studio Ink Workbench</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #11161f;
+    --panel-2: #161d29;
+    --border: #243044;
+    --text: #dce6f5;
+    --muted: #7f91ab;
+    --accent: #38bdf8;
+    --accent-2: #f97316;
+    --ok: #22c55e;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 12px; overflow: hidden;
+  }
+  #app {
+    display: grid;
+    grid-template-columns: var(--sidebar-w, 300px) 6px 1fr 6px var(--inspector-w, 500px);
+    grid-template-rows: 42px 34px 1fr 28px;
+    width: 100vw; height: 100vh;
+  }
+  #app.inspector-hidden { grid-template-columns: var(--sidebar-w, 300px) 6px 1fr 0px 0px; }
+  #app.inspector-hidden #splitter-right { display: none; }
+  .splitter {
+    background: #101620; border-left: 1px solid var(--border); border-right: 1px solid var(--border);
+    cursor: col-resize; position: relative; user-select: none; touch-action: none;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .splitter::after {
+    content: ""; position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: 2px; height: 34px; border-radius: 2px; background: #334155;
+    transition: background 0.12s, height 0.12s;
+  }
+  .splitter:hover, .splitter.dragging { background: #17283d; border-color: var(--accent); }
+  .splitter:hover::after, .splitter.dragging::after { background: var(--accent); height: 54px; }
+  .turbo-bar-wrap {
+    display: flex; align-items: center; gap: 6px; font-size: 10px; color: var(--muted);
+  }
+  .turbo-bar {
+    position: relative; flex: 1; height: 8px; border-radius: 4px;
+    border: 1px solid var(--border);
+    background: linear-gradient(90deg, #30123b 0%, #466be3 12.5%, #28bceb 25%, #32f298 37.5%, #a4fc3c 50%, #faba39 62.5%, #f66b19 75%, #cb2a04 87.5%, #7a0403 100%);
+  }
+  #turbo-thr-tick {
+    position: absolute; top: -2px; bottom: -2px; width: 2px; background: #ffffff;
+    box-shadow: 0 0 4px #000; pointer-events: none;
+  }
+
+  /* Top Bar */
+  #topbar {
+    grid-column: 1 / -1;
+    display: flex; align-items: center; gap: 10px;
+    padding: 0 12px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; letter-spacing: 0.3px; color: #f1f5f9; white-space: nowrap; }
+  .brand span { color: var(--accent); }
+  select, input[type="text"] {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 4px 8px; font-size: 12px; outline: none;
+  }
+  select:focus, input[type="text"]:focus { border-color: var(--accent); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 3px 8px; border-radius: 999px; font-size: 11px;
+    background: #17253a; border: 1px solid #264266; color: #93c5fd;
+    white-space: nowrap;
+  }
+  .pill.live { background: #132c20; border-color: #1f5c3e; color: #86efac; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); display: inline-block; }
+  .btn-group { display: inline-flex; border: 1px solid var(--border); border-radius: 5px; overflow: hidden; }
+  button {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 5px;
+    padding: 4px 9px; font-size: 11.5px; cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #1f2a3c; border-color: #3b4f6e; }
+  button.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
+  button.accent { background: #0f3b57; border-color: var(--accent); color: #e0f2fe; font-weight: 600; }
+  button.ink-on { background: #7c2d12; border-color: var(--accent-2); color: #ffedd5; font-weight: 600; }
+  .btn-group button { border: none; border-right: 1px solid var(--border); border-radius: 0; }
+  .btn-group button:last-child { border-right: none; }
+  .spacer { flex: 1; }
+
+  /* Left Sidebar (Qual Timeline_1.mp4 Aesthetic) */
+  #sidebar {
+    background: var(--panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .side-controls {
+    padding: 10px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 7px;
+  }
+  .row { display: flex; align-items: center; gap: 6px; }
+  .row label { color: var(--muted); font-size: 11px; min-width: 78px; }
+  .row input[type="range"] { flex: 1; accent-color: var(--accent); }
+  .val { min-width: 44px; text-align: right; font-variant-numeric: tabular-nums; color: #cbd5e1; font-size: 11px; }
+  .count-header {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 10px; font-size: 11px; color: var(--muted);
+    background: #0e131b; border-bottom: 1px solid var(--border);
+  }
+  #card-list {
+    flex: 1; overflow-y: auto; padding: 8px;
+    display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+    align-content: start;
+  }
+  .card {
+    background: var(--panel-2); border: 1px solid var(--border);
+    border-radius: 6px; padding: 7px; cursor: pointer;
+    display: flex; flex-direction: column; gap: 4px;
+    transition: border-color 0.12s, background 0.12s;
+  }
+  .card:hover { border-color: #4b6587; background: #1a2333; }
+  .card.selected { border-color: #22c55e; background: #122620; box-shadow: 0 0 0 1px #22c55e inset; }
+  .card-top { display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: 11px; }
+  .swatch { width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 4px; vertical-align: middle; }
+  .card-meta { color: var(--muted); font-size: 10.5px; display: flex; justify-content: space-between; }
+  .card-badges { display: flex; justify-content: space-between; align-items: center; margin-top: 2px; }
+  .badge {
+    font-size: 9.5px; padding: 1px 5px; border-radius: 3px;
+    background: #1e293b; color: #94a3b8;
+  }
+  .badge.ink { background: #431407; color: #fdba74; border: 1px solid #9a3412; font-weight: 600; }
+  .badge.ink-hi { background: #7c2d12; color: #fff7ed; border: 1px solid #f97316; font-weight: 700; }
+
+  /* Center 3D Viewport */
+  #viewport-wrap { position: relative; background: #07090e; overflow: hidden; }
+  #gl-canvas { width: 100%; height: 100%; display: block; }
+  #vp-hud {
+    position: absolute; top: 10px; left: 10px; right: 10px;
+    display: flex; align-items: center; gap: 6px; pointer-events: none; flex-wrap: wrap;
+  }
+  #vp-hud > * { pointer-events: auto; }
+  #vp-info {
+    position: absolute; bottom: 10px; left: 10px;
+    background: rgba(11, 14, 20, 0.84); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-size: 11px; color: #cbd5e1;
+    pointer-events: none; backdrop-filter: blur(4px);
+  }
+  #loading-overlay {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(7, 9, 14, 0.78); color: #e2e8f0; font-size: 13px; z-index: 10;
+  }
+  #loading-overlay.hidden { display: none; }
+
+  /* Right 2D Unwrap + Studio Ink Inspector */
+  #inspector {
+    background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  #app.inspector-hidden #inspector { display: none; }
+  .insp-head {
+    padding: 8px 10px; border-bottom: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .insp-title { font-weight: 600; font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
+  #canvas2d-wrap {
+    flex: 1; position: relative; background: #05070b; overflow: hidden; cursor: grab;
+  }
+  #canvas2d-wrap:active { cursor: grabbing; }
+  #canvas2d { width: 100%; height: 100%; display: block; }
+  #readout2d {
+    position: absolute; bottom: 8px; left: 8px; right: 8px;
+    background: rgba(11, 14, 20, 0.85); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 8px; font-size: 10.5px; color: #cbd5e1;
+    display: flex; justify-content: space-between; pointer-events: none;
+  }
+
+  /* Bottom Status Bar (Qual French-style crisp telemetry) */
+  #statusbar {
+    grid-column: 1 / -1; background: #0e131b;
+    border-top: 1px solid var(--border);
+    padding: 0 12px; display: flex; align-items: center; justify-content: space-between;
+    font-size: 11px; color: var(--muted);
+  }
+
+  /* Weak-Fit Cube Diagnostics HUD */
+  #cube-hud {
+    position: absolute; top: 44px; left: 10px; max-width: 440px;
+    background: rgba(11, 14, 20, 0.92); border: 1px solid #7f1d1d;
+    border-radius: 7px; padding: 8px 10px; font-size: 11px; color: #e2e8f0;
+    display: none; flex-direction: column; gap: 5px; z-index: 6;
+    backdrop-filter: blur(5px);
+  }
+  #cube-hud.open { display: flex; }
+  .wf-legend { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .wf-dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; margin-right: 3px; vertical-align: middle; }
+  #cube-detail {
+    border-top: 1px solid var(--border); padding-top: 5px; color: #cbd5e1;
+    display: none; flex-direction: column; gap: 4px;
+  }
+  #cube-detail.open { display: flex; }
+  button.warn-on { background: #7f1d1d; border-color: #ef4444; color: #fee2e2; font-weight: 600; }
+
+  /* Qual Demo Reference Drawer */
+  #ref-drawer {
+    position: fixed; top: 50px; right: 14px; width: 470px; max-height: calc(100vh - 86px);
+    background: rgba(17, 22, 31, 0.97); border: 1px solid #334155;
+    border-radius: 8px; box-shadow: 0 16px 40px rgba(0,0,0,0.65);
+    display: none; flex-direction: column; z-index: 30; overflow: hidden;
+  }
+  #ref-drawer.open { display: flex; }
+  .drawer-head {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 12px; background: #0e131b; border-bottom: 1px solid var(--border);
+    font-weight: 600; font-size: 12px;
+  }
+  .ref-bench {
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    padding: 8px 10px; background: #131a26; border-bottom: 1px solid var(--border);
+  }
+  .ref-stat { background: #0b0e14; border: 1px solid var(--border); border-radius: 5px; padding: 5px 6px; text-align: center; }
+  .ref-stat .k { font-size: 9.5px; color: var(--muted); }
+  .ref-stat .v { font-size: 12.5px; font-weight: 700; color: #38bdf8; }
+  .ref-tabs { display: flex; gap: 4px; padding: 8px 10px 4px; flex-wrap: wrap; }
+  .ref-img-wrap { padding: 6px 10px 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  #ref-main-img { width: 100%; border-radius: 6px; border: 1px solid var(--border); background: #05070b; }
+  #ref-caption { font-size: 11px; color: var(--muted); }
+
+  /* Track Ablation Summary Modal */
+  #ablation-modal {
+    position: fixed; inset: 0; background: rgba(5, 7, 11, 0.78);
+    display: none; align-items: center; justify-content: center; z-index: 40;
+    backdrop-filter: blur(3px);
+  }
+  #ablation-modal.open { display: flex; }
+  .ab-card {
+    width: min(1140px, 95vw); max-height: 88vh; background: var(--panel);
+    border: 1px solid #334155; border-radius: 10px;
+    box-shadow: 0 24px 60px rgba(0,0,0,0.75);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .ab-body { padding: 12px; overflow: auto; }
+  table.ab-tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  table.ab-tbl th, table.ab-tbl td {
+    padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap;
+  }
+  table.ab-tbl th:first-child, table.ab-tbl td:first-child { text-align: left; }
+  table.ab-tbl th { color: var(--muted); font-weight: 600; background: #0e131b; position: sticky; top: 0; }
+  table.ab-tbl tr.qual-row { background: #102033; color: #bae6fd; font-weight: 600; }
+  table.ab-tbl tr.track-row { cursor: pointer; }
+  table.ab-tbl tr.track-row:hover { background: #1a2436; }
+  table.ab-tbl tr.track-row.cur { background: #122620; }
+  .ink-chips { display: flex; gap: 4px; flex-wrap: wrap; max-width: 340px; justify-content: flex-end; }
+  .ink-chip {
+    font-size: 10px; padding: 1px 5px; border-radius: 4px;
+    background: #431407; border: 1px solid #9a3412; color: #fdba74; cursor: pointer;
+  }
+  .ink-chip:hover { background: #7c2d12; color: #fff; }
+
+  /* 4-Metric Iteration Scorecard Strip */
+  #scorecard {
+    grid-column: 1 / -1;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
+    padding: 4px 12px; background: #0d121a;
+    border-bottom: 1px solid var(--border); align-items: center;
+  }
+  .sc-item {
+    display: flex; align-items: baseline; gap: 7px;
+    background: #121824; border: 1px solid #1e293b; border-radius: 5px;
+    padding: 3px 9px; overflow: hidden; white-space: nowrap;
+  }
+  .sc-item.clickable { cursor: pointer; }
+  .sc-item.clickable:hover { border-color: var(--accent); background: #162233; }
+  .sc-k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.4px; }
+  .sc-v { font-size: 12.5px; font-weight: 700; color: #f1f5f9; font-variant-numeric: tabular-nums; }
+  .sc-v.ink { color: #fb923c; }
+  .sc-v.ok { color: #4ade80; }
+  .sc-v.acc { color: #38bdf8; }
+  .sc-sub { font-size: 10.5px; color: var(--muted); margin-left: auto; }
+
+  /* First-Letters Ink Gallery Modal */
+  #gallery-modal, #slice-modal {
+    position: fixed; inset: 0; background: rgba(5, 7, 11, 0.80);
+    display: none; align-items: center; justify-content: center; z-index: 42;
+    backdrop-filter: blur(3px);
+  }
+  #gallery-modal.open, #slice-modal.open { display: flex; }
+  .gal-card {
+    width: min(1240px, 96vw); height: min(88vh, 900px); background: var(--panel);
+    border: 1px solid #334155; border-radius: 10px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.8);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  #gal-grid {
+    flex: 1; overflow-y: auto; padding: 12px;
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 10px; align-content: start;
+  }
+  .gal-tile {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    overflow: hidden; cursor: pointer; display: flex; flex-direction: column;
+    transition: border-color 0.12s, transform 0.12s;
+  }
+  .gal-tile:hover { border-color: var(--accent-2); transform: translateY(-1px); }
+  .gal-thumb { width: 100%; height: 170px; object-fit: contain; background: #05070b; display: block; }
+  .gal-meta { padding: 6px 8px; display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+  .gal-top { display: flex; justify-content: space-between; font-weight: 700; }
+
+  /* Weakness Pins Drawer & Drop-Pin Popover */
+  button.pin-on { background: #854d0e; border-color: #facc15; color: #fef9c3; font-weight: 700; }
+  #pins-drawer {
+    position: fixed; top: 82px; right: 14px; width: 390px; max-height: calc(100vh - 118px);
+    background: rgba(17, 22, 31, 0.97); border: 1px solid #334155;
+    border-radius: 8px; box-shadow: 0 16px 40px rgba(0,0,0,0.68);
+    display: none; flex-direction: column; z-index: 32; overflow: hidden;
+  }
+  #pins-drawer.open { display: flex; }
+  #pins-list { flex: 1; overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .pin-item {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 7px 8px; display: flex; flex-direction: column; gap: 4px;
+  }
+  .pin-cat { font-size: 10px; padding: 1px 6px; border-radius: 999px; font-weight: 700; text-transform: uppercase; }
+  .pin-cat.absent_fit { background: #7f1d1d; color: #fecaca; }
+  .pin-cat.bent_region { background: #7c2d12; color: #fed7aa; }
+  .pin-cat.sheet_jump { background: #701a75; color: #f5d0fe; }
+  .pin-cat.broken_ink_column { background: #713f12; color: #fef08a; }
+  .pin-cat.crust_bleed { background: #1e3a8a; color: #bfdbfe; }
+  .pin-cat.other { background: #334155; color: #e2e8f0; }
+
+  #pin-popover {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 370px; background: #111827; border: 1px solid #facc15;
+    border-radius: 9px; box-shadow: 0 20px 50px rgba(0,0,0,0.8);
+    padding: 12px; display: none; flex-direction: column; gap: 8px; z-index: 45;
+  }
+  #pin-popover.open { display: flex; }
+  .cat-pills { display: flex; flex-wrap: wrap; gap: 5px; }
+  .cat-pills button { font-size: 10.5px; padding: 3px 7px; }
+  .cat-pills button.active { background: #854d0e; border-color: #facc15; color: #fef9c3; }
+
+  /* Live CT + Band Slice Inspector Modal */
+  .slice-card {
+    width: min(1260px, 96vw); max-height: 92vh; background: var(--panel);
+    border: 1px solid #38bdf8; border-radius: 10px;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.85);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .slice-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: #0d131c; border-bottom: 1px solid var(--border);
+  }
+  .slice-img-wrap { padding: 10px; overflow: auto; background: #05070b; text-align: center; }
+  #slice-img { max-width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- Top Bar -->
+  <div id="topbar">
+    <div class="brand"><span id="brand-scroll">Scroll</span> · Surface Fit &amp; Studio Ink</div>
+    <select id="track-select" title="Select Track"></select>
+    <span id="studio-pill" class="pill"><span class="dot"></span><span id="studio-count">0 / 0 Studio</span></span>
+    <div class="btn-group" id="mode-group">
+      <button data-mode="0" class="active" title="Per-sheet colors (Surface 3D)">Surface 3D</button>
+      <button data-mode="1" title="Per-cube 640³ fragment colors (raccords)">Fragments</button>
+      <button data-mode="2" title="CT L0 papyrus fibers on 3D mesh">CT L0</button>
+    </div>
+    <button id="btn-studio-toggle" class="ink-on" title="Toggle Studio Ink heatmap overlay on 3D & 2D">Studio Ink: ON</button>
+    <select id="cmap-select" title="Studio Ink Colormap">
+      <option value="0">Turbo</option>
+      <option value="1">Magma</option>
+      <option value="2">Cyan-Gold</option>
+    </select>
+    <div class="spacer"></div>
+    <button id="btn-ink-gallery" class="ink-on" title="First-Letters Ink Column Gallery & Leaderboard">Ink Gallery</button>
+    <button id="btn-pins-drawer" title="Open Weakness Triage Pins Drawer">Pins (<span id="pins-count">0</span>)</button>
+    <button id="btn-ablation" title="Compare all tracks vs Qual Demo Reference">Ablations</button>
+    <button id="btn-qual-ref" title="Open Qual Demo Reference frames (Timeline_1.mp4)">Qual Ref</button>
+    <button id="btn-all-surfaces" class="accent" title="Afficher toutes les surfaces">All Surfaces 3D</button>
+    <button id="btn-toggle-insp">2D Unwrap</button>
+  </div>
+
+  <!-- 4-Metric Iteration Scorecard Strip -->
+  <div id="scorecard">
+    <div class="sc-item clickable" id="sc-ink-card" title="Click to open First-Letters Ink Gallery">
+      <span class="sc-k">Readable Ink (&gt;0.5)</span>
+      <span class="sc-v ink" id="sc-ink-val">—</span>
+      <span class="sc-sub" id="sc-ink-sub">0 scored</span>
+    </div>
+    <div class="sc-item" title="Top-422 / Total exported area and average mm² per cube">
+      <span class="sc-k">Coverage</span>
+      <span class="sc-v acc" id="sc-cov-val">—</span>
+      <span class="sc-sub" id="sc-cov-sub">— mm²/cube</span>
+    </div>
+    <div class="sc-item clickable" id="sc-cont-card" title="Click to jump to largest continuous sheet">
+      <span class="sc-k">Continuity</span>
+      <span class="sc-v" id="sc-cont-val">—</span>
+      <span class="sc-sub" id="sc-cont-sub">top sheet</span>
+    </div>
+    <div class="sc-item" title="Percentage of sheets with mesh_area / frag_area >= 0.90 (low fold/overlap culling)">
+      <span class="sc-k">Purity (≥90%)</span>
+      <span class="sc-v ok" id="sc-pur-val">—</span>
+      <span class="sc-sub" id="sc-pur-sub">—</span>
+    </div>
+  </div>
+
+  <!-- Left Sidebar -->
+  <div id="sidebar">
+    <div class="side-controls">
+      <div class="row">
+        <input id="search-input" type="text" placeholder="Filter feuille (e.g. 003)..." style="flex:1" />
+        <select id="sort-select" title="Sort sheets by">
+          <option value="area">Area (mm²)</option>
+          <option value="ink">Studio Ink</option>
+          <option value="ink_area">Ink Area</option>
+          <option value="cubes">Cubes</option>
+        </select>
+      </div>
+      <div class="row">
+        <label>Min Area</label>
+        <input id="sl-min-area" type="range" min="0" max="600" step="5" value="0" />
+        <span class="val" id="val-min-area">0 mm²</span>
+      </div>
+      <div class="row">
+        <label>Min Studio</label>
+        <input id="sl-min-ink" type="range" min="0" max="0.95" step="0.05" value="0" />
+        <span class="val" id="val-min-ink">0.00</span>
+      </div>
+      <div class="row">
+        <label>Ink Opacity</label>
+        <input id="sl-opacity" type="range" min="0" max="1" step="0.02" value="0.82" />
+        <span class="val" id="val-opacity">82%</span>
+      </div>
+      <div class="row">
+        <label>Ink Thresh</label>
+        <input id="sl-thresh" type="range" min="0.05" max="0.92" step="0.02" value="0.28" />
+        <span class="val" id="val-thresh">0.28</span>
+      </div>
+    </div>
+    <div class="count-header">
+      <span id="visible-count">0 / 0 feuilles</span>
+      <span id="total-area-lbl">0.0 cm²</span>
+    </div>
+    <div id="card-list"></div>
+  </div>
+
+  <!-- Left Draggable Splitter (Sidebar <-> 3D) -->
+  <div id="splitter-left" class="splitter" title="Drag to resize sheet list (double-click to reset)"></div>
+
+  <!-- Center 3D WebGL Viewport -->
+  <div id="viewport-wrap">
+    <canvas id="gl-canvas"></canvas>
+    <div id="vp-hud">
+      <div class="btn-group" id="cam-group">
+        <button data-cam="frame068" class="active">frame_068</button>
+        <button data-cam="frame066">frame_066</button>
+        <button data-cam="side">Side</button>
+        <button data-cam="top">Top</button>
+        <button data-cam="reset">Reset</button>
+      </div>
+      <button id="btn-bbox" class="active">BBox</button>
+      <button id="btn-weak-fit" title="Highlight weak/absent 640³ cube fit regions in 3D">Weak Fit</button>
+      <button id="btn-drop-pin" title="Click any 3D surface, cube, or 2D unwrap point to drop a Weakness Pin">Drop Pin</button>
+      <button id="btn-slice-center" title="Open Live CT + atlas-mini-h Band Slice Inspector (or Shift+Click any 3D point!)">CT+Band Slice</button>
+    </div>
+    <div id="cube-hud">
+      <div class="wf-legend">
+        <strong style="color:#fca5a5;">640³ Fit Coverage</strong>
+        <span><span class="wf-dot" style="background:#ef4444"></span><span id="wf-absent">0</span> absent</span>
+        <span><span class="wf-dot" style="background:#f97316"></span><span id="wf-weak">0</span> weak</span>
+        <span><span class="wf-dot" style="background:#eab308"></span><span id="wf-mod">0</span> mod</span>
+        <span><span class="wf-dot" style="background:#22c55e"></span><span id="wf-solid">0</span> solid</span>
+        <select id="wf-filter" style="margin-left:auto; padding:2px 5px; font-size:10.5px;">
+          <option value="issues">Absent + Weak</option>
+          <option value="non_solid">Absent + Weak + Mod</option>
+          <option value="all">All Active Cubes</option>
+        </select>
+      </div>
+      <div id="cube-detail">
+        <div id="cube-detail-txt"></div>
+        <div class="row" id="cube-detail-actions"></div>
+      </div>
+    </div>
+    <div id="vp-info">Click sheet to inspect · Shift+Click anywhere in 3D for Live CT + Band Slice.</div>
+    <div id="loading-overlay">Loading 3D surface bundles…</div>
+  </div>
+
+  <!-- Right Draggable Splitter (3D <-> 2D Flattened Papyrus) -->
+  <div id="splitter-right" class="splitter" title="Drag to widen 2D flattened papyrus pane (double-click to reset)"></div>
+
+  <!-- Right 2D Unwrap + Studio Ink Inspector -->
+  <div id="inspector">
+    <div class="insp-head">
+      <div class="insp-title">
+        <span id="insp-name">No sheet selected</span>
+        <span id="insp-stats" style="color:var(--muted); font-weight:400; font-size:11px;"></span>
+      </div>
+      <div class="row" style="flex-wrap:wrap">
+        <div class="btn-group" id="layer2d-group">
+          <button data-l2d="ct" class="active">CT L0</button>
+          <button data-l2d="seams">Cube Seams</button>
+          <button data-l2d="studio_only">Studio Only</button>
+        </div>
+        <button id="btn-2d-fit">Fit</button>
+        <button id="btn-2d-1to1">1:1</button>
+        <button id="btn-2d-pin" title="Click on 2D unwrap to drop a Weakness Pin">Pin 2D</button>
+        <button id="btn-2d-expand" class="accent" style="margin-left:auto;" title="Expand or restore 2D flattened papyrus pane">Expand 2D</button>
+      </div>
+      <div class="turbo-bar-wrap" title="Google Turbo Studio Ink Probability Scale (transparent below Ink Thresh)">
+        <span>0.0</span>
+        <div class="turbo-bar"><div id="turbo-thr-tick" style="left:28%;"></div></div>
+        <span>1.0</span>
+        <span id="turbo-thr-lbl" style="color:#93c5fd;">thr 0.28</span>
+      </div>
+    </div>
+    <div id="canvas2d-wrap">
+      <canvas id="canvas2d"></canvas>
+      <div id="readout2d">
+        <span id="r2d-pos">Scroll wheel to zoom · Drag to pan</span>
+        <span id="r2d-val"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom Status Bar -->
+  <div id="statusbar">
+    <span id="status-left">Hypothesis → Fit → Observe → Pin Weaknesses → Fix · Shift+Click in 3D for Live CT + Band Slice.</span>
+    <span id="status-right">Scroll · 9.362 µm</span>
+  </div>
+</div>
+
+<!-- First-Letters Ink Gallery / Leaderboard Modal -->
+<div id="gallery-modal">
+  <div class="gal-card">
+    <div class="drawer-head">
+      <span id="gal-title">First-Letters Ink Column Leaderboard</span>
+      <div class="row">
+        <select id="gal-sort" style="padding:2px 6px; font-size:11px;">
+          <option value="ink_area">Sort: Ink Area (&gt;0.5 mm²)</option>
+          <option value="p99">Sort: Peak Studio p99</option>
+          <option value="area">Sort: Sheet Area (cm²)</option>
+        </select>
+        <button id="btn-gal-close" style="padding:2px 8px;">✕</button>
+      </div>
+    </div>
+    <div id="gal-grid"></div>
+  </div>
+</div>
+
+<!-- Weakness Pins Triage Drawer -->
+<div id="pins-drawer">
+  <div class="drawer-head">
+    <span>Weakness Triage Pins</span>
+    <div class="row">
+      <select id="pins-scope" style="padding:2px 5px; font-size:10.5px;">
+        <option value="track">Current Track</option>
+        <option value="all">All Tracks</option>
+      </select>
+      <button id="btn-pins-export" class="accent" style="padding:2px 7px;">Export JSON</button>
+      <button id="btn-pins-close" style="padding:2px 7px;">✕</button>
+    </div>
+  </div>
+  <div id="pins-list"></div>
+</div>
+
+<!-- Drop-Pin Inline Popover -->
+<div id="pin-popover">
+  <div style="display:flex; justify-content:space-between; align-items:center; font-weight:700; color:#fef08a;">
+    <span>Drop Weakness Pin</span>
+    <button id="btn-pp-cancel" style="padding:1px 6px;">✕</button>
+  </div>
+  <div id="pp-coords" style="font-size:11px; color:#93c5fd;"></div>
+  <div class="cat-pills" id="pp-cats">
+    <button data-cat="absent_fit" class="active">absent_fit</button>
+    <button data-cat="bent_region">bent_region</button>
+    <button data-cat="sheet_jump">sheet_jump</button>
+    <button data-cat="broken_ink_column">broken_ink_column</button>
+    <button data-cat="crust_bleed">crust_bleed</button>
+  </div>
+  <input id="pp-note" type="text" placeholder="Short diagnosis note (e.g. band drops in bend)..." />
+  <div class="row" style="justify-content:flex-end;">
+    <button id="btn-pp-slice">Inspect CT+Band Slice</button>
+    <button id="btn-pp-save" class="pin-on">Save Pin</button>
+  </div>
+</div>
+
+<!-- Live CT + atlas-mini-h Band Slice Inspector Modal -->
+<div id="slice-modal">
+  <div class="slice-card">
+    <div class="drawer-head">
+      <span id="slice-title">Live CT + atlas-mini-h Band Slice Inspector</span>
+      <div class="row">
+        <button id="btn-slice-pin" class="pin-on" style="padding:2px 8px;">+ Pin Here</button>
+        <button id="btn-slice-close" style="padding:2px 8px;">✕</button>
+      </div>
+    </div>
+    <div class="slice-bar">
+      <div class="btn-group" id="slice-plane-group">
+        <button data-plane="xy" class="active">XY (const Z)</button>
+        <button data-plane="xz">XZ (const Y)</button>
+        <button data-plane="yz">YZ (const X)</button>
+      </div>
+      <div class="btn-group" id="slice-step-group">
+        <button data-step="-20">-20</button>
+        <button data-step="-5">-5</button>
+        <button data-step="-1">-1</button>
+        <button data-step="1">+1</button>
+        <button data-step="5">+5</button>
+        <button data-step="20">+20</button>
+      </div>
+      <select id="slice-size">
+        <option value="256">256 px</option>
+        <option value="512" selected>512 px</option>
+        <option value="768">768 px</option>
+      </select>
+      <span id="slice-status" style="color:var(--muted); margin-left:auto; font-size:11px;"></span>
+    </div>
+    <div class="slice-img-wrap">
+      <img id="slice-img" alt="Live CT + Band 3-Panel Slice" />
+    </div>
+  </div>
+</div>
+
+<!-- Qual Demo Reference Drawer -->
+<div id="ref-drawer">
+  <div class="drawer-head">
+    <span>Qual Demo Reference · PHerc0257 (Timeline_1.mp4)</span>
+    <button id="btn-ref-close" style="padding:2px 7px;">✕</button>
+  </div>
+  <div class="ref-bench">
+    <div class="ref-stat"><div class="k">Sheets</div><div class="v">422</div></div>
+    <div class="ref-stat"><div class="k">Fill / Cube</div><div class="v">35.9 mm²</div></div>
+    <div class="ref-stat"><div class="k">Density</div><div class="v">121 v/mm²</div></div>
+    <div class="ref-stat"><div class="k">feuille 002</div><div class="v">27.15 cm² (76c)</div></div>
+  </div>
+  <div class="ref-tabs" id="ref-tabs"></div>
+  <div class="ref-img-wrap">
+    <img id="ref-main-img" alt="Qual Demo Reference Frame" />
+    <div id="ref-caption"></div>
+  </div>
+</div>
+
+<!-- Track Ablation Summary Modal -->
+<div id="ablation-modal">
+  <div class="ab-card">
+    <div class="drawer-head">
+      <span>PHerc0257 Track Ablation Summary · Surface Fit + Studio Ink vs Qual Demo Reference</span>
+      <div class="row">
+        <button id="btn-ab-refresh" style="padding:2px 8px;">Refresh</button>
+        <button id="btn-ab-close" style="padding:2px 8px;">✕</button>
+      </div>
+    </div>
+    <div class="ab-body" id="ab-body">Loading ablation table…</div>
+  </div>
+</div>
+
+<!-- Three.js ES Module Import Map (CDN with graceful error message if offline) -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.168.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.168.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// =========================================================================
+// Colormaps (GLSL + 2D Canvas LUTs: 0=Turbo, 1=Magma, 2=Cyan-Gold)
+// =========================================================================
+// Exact Google Anton Mikhailov Turbo Colormap (#30123b -> #466be3 -> #28bceb ->
+// #32f298 -> #a4fc3c -> #faba39 -> #f66b19 -> #cb2a04 -> #7a0403)
+function turboRGB(t) {
+  const x = Math.min(1, Math.max(0, t));
+  const r = Math.min(1, Math.max(0, 0.13572138 + x*(4.61539260 + x*(-42.66032258 + x*(132.13108234 + x*(-152.94239396 + x*59.28637943))))));
+  const g = Math.min(1, Math.max(0, 0.09140261 + x*(2.19418839 + x*(4.84296658 + x*(-14.18503333 + x*(4.27729857 + x*2.82956604))))));
+  const b = Math.min(1, Math.max(0, 0.10667330 + x*(12.64194608 + x*(-60.58204836 + x*(110.36276771 + x*(-89.90310912 + x*27.34824973))))));
+  return [Math.round(r*255), Math.round(g*255), Math.round(b*255)];
+}
+function magmaRGB(t) {
+  const r = Math.min(1, Math.max(0, t < 0.5 ? t * 2.0 * 0.72 : 0.72 + (t - 0.5) * 0.56));
+  const g = Math.min(1, Math.max(0, t < 0.35 ? t * 0.22 : (t - 0.35) * 1.42));
+  const b = Math.min(1, Math.max(0, t < 0.4 ? 0.15 + t * 1.45 : Math.max(0.08, 0.73 - (t - 0.4) * 0.95 + (t > 0.85 ? (t - 0.85) * 4.5 : 0))));
+  return [Math.round(r*255), Math.round(g*255), Math.round(b*255)];
+}
+function cyanGoldRGB(t) {
+  const r = Math.min(1, Math.max(0, t < 0.45 ? 0.05 : (t - 0.45) * 1.82));
+  const g = Math.min(1, Math.max(0, 0.35 + t * 0.65));
+  const b = Math.min(1, Math.max(0, t < 0.55 ? 0.95 : Math.max(0.1, 0.95 - (t - 0.55) * 1.9)));
+  return [Math.round(r*255), Math.round(g*255), Math.round(b*255)];
+}
+const LUTS = [0, 1, 2].map(cm => {
+  const a = new Uint8Array(256 * 3);
+  const fn = cm === 0 ? turboRGB : (cm === 1 ? magmaRGB : cyanGoldRGB);
+  for (let i = 0; i < 256; i++) {
+    const [r, g, b] = fn(i / 255);
+    a[i*3] = r; a[i*3+1] = g; a[i*3+2] = b;
+  }
+  return a;
+});
+
+const GLSL_COLORMAPS = `
+vec3 cmapTurbo(float x) {
+  float t = clamp(x, 0.0, 1.0);
+  vec4 v4 = vec4(1.0, t, t*t, t*t*t);
+  vec2 v2 = v4.zw * v4.z;
+  float r = dot(v4, vec4(0.13572138, 4.61539260, -42.66032258, 132.13108234)) + dot(v2, vec2(-152.94239396, 59.28637943));
+  float g = dot(v4, vec4(0.09140261, 2.19418839, 4.84296658, -14.18503333)) + dot(v2, vec2(4.27729857, 2.82956604));
+  float b = dot(v4, vec4(0.10667330, 12.64194608, -60.58204836, 110.36276771)) + dot(v2, vec2(-89.90310912, 27.34824973));
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+vec3 cmapMagma(float t) {
+  float r = t < 0.5 ? t * 1.44 : 0.72 + (t - 0.5) * 0.56;
+  float g = t < 0.35 ? t * 0.22 : (t - 0.35) * 1.42;
+  float b = t < 0.4 ? 0.15 + t * 1.45 : max(0.08, 0.73 - (t - 0.4) * 0.95 + (t > 0.85 ? (t - 0.85) * 4.5 : 0.0));
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+vec3 cmapCyanGold(float t) {
+  float r = t < 0.45 ? 0.05 : (t - 0.45) * 1.82;
+  float g = 0.35 + t * 0.65;
+  float b = t < 0.55 ? 0.95 : max(0.1, 0.95 - (t - 0.55) * 1.9);
+  return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+vec3 applyCmap(float t, int cm) {
+  if (cm == 1) return cmapMagma(t);
+  if (cm == 2) return cmapCyanGold(t);
+  return cmapTurbo(t);
+}
+`;
+
+// =========================================================================
+// App State
+// =========================================================================
+const state = {
+  tracks: [],
+  trackId: null,
+  manifest: null,
+  viewMode: 'all',       // 'all' | 'single'
+  selectedFid: null,
+  colorMode: 0,          // 0=Surface3D, 1=Fragments, 2=CT L0
+  studioOn: true,
+  colormap: 0,
+  minArea: 0,
+  minInk: 0,
+  inkOpacity: 0.82,
+  inkThresh: 0.28,
+  sortBy: 'area',
+  search: '',
+  layer2d: 'ct',         // 'ct' | 'seams' | 'studio_only'
+  bboxMin: new THREE.Vector3(0, 0, 0),
+  bboxMax: new THREE.Vector3(1, 1, 1),
+  overviewVerts: 0,
+  overviewFeuilleIdx: null,
+};
+
+// =========================================================================
+// Three.js Scene Setup
+// =========================================================================
+const glCanvas = document.getElementById('gl-canvas');
+const renderer = new THREE.WebGLRenderer({ canvas: glCanvas, antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setClearColor(0x07090e, 1);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(36, 1, 10, 200000);
+const controls = new OrbitControls(camera, glCanvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+
+let overviewMesh = null;
+let singleMesh = null;
+let bboxLines = null;
+let weakFitGroup = null;
+let weakFitMeshes = [];
+let weakFitData = null;
+let weakFitEnabled = false;
+let weakFitFilter = 'issues';
+let dropPinMode = false;
+let pinMarkersGroup = null;
+let pinMarkerMeshes = [];
+let allPins = [];
+let pendingPin = null;
+let lastSingleMeshParsed = null;
+const visTexData = new Uint8Array(4096 * 4);
+const visTex = new THREE.DataTexture(visTexData, 4096, 1, THREE.RGBAFormat);
+visTex.needsUpdate = true;
+
+const sharedUniforms = {
+  uColorMode: { value: 0 },
+  uStudioOn: { value: 1 },
+  uStudioOpacity: { value: 0.82 },
+  uStudioThresh: { value: 0.28 },
+  uColormap: { value: 0 },
+  uVisTex: { value: visTex },
+  uVisTexWidth: { value: 4096.0 },
+  uLight1: { value: new THREE.Vector3(0.42, -0.55, -0.72).normalize() },
+  uLight2: { value: new THREE.Vector3(-0.65, 0.55, -0.50).normalize() },
+};
+
+const overviewMaterial = new THREE.ShaderMaterial({
+  uniforms: sharedUniforms,
+  side: THREE.DoubleSide,
+  vertexShader: `
+    attribute vec3 aFeuilleRgb;
+    attribute vec3 aFragRgb;
+    attribute float aCt;
+    attribute float aStudio;
+    attribute float aFeuilleIdx;
+    uniform sampler2D uVisTex;
+    uniform float uVisTexWidth;
+    varying vec3 vNormal;
+    varying vec3 vFeuilleRgb;
+    varying vec3 vFragRgb;
+    varying float vCt;
+    varying float vStudio;
+    varying float vVis;
+    void main() {
+      vec4 vis = texture2D(uVisTex, vec2((aFeuilleIdx + 0.5) / uVisTexWidth, 0.5));
+      vVis = vis.r;
+      vNormal = normal;
+      vFeuilleRgb = aFeuilleRgb;
+      vFragRgb = aFragRgb;
+      vCt = aCt;
+      vStudio = aStudio;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform int uColorMode;
+    uniform int uStudioOn;
+    uniform float uStudioOpacity;
+    uniform float uStudioThresh;
+    uniform int uColormap;
+    uniform vec3 uLight1;
+    uniform vec3 uLight2;
+    varying vec3 vNormal;
+    varying vec3 vFeuilleRgb;
+    varying vec3 vFragRgb;
+    varying float vCt;
+    varying float vStudio;
+    varying float vVis;
+    ${GLSL_COLORMAPS}
+    void main() {
+      if (vVis < 0.5) discard;
+      vec3 n = normalize(vNormal);
+      float shade = clamp(0.30 + 0.58 * abs(dot(n, uLight1)) + 0.22 * abs(dot(n, uLight2)), 0.28, 1.05);
+      vec3 base;
+      if (uColorMode == 1) {
+        base = vFragRgb * shade;
+      } else if (uColorMode == 2) {
+        float g = vCt > 0.004 ? vCt : 0.16;
+        base = vec3(g) * (0.55 + 0.45 * shade);
+      } else {
+        base = vFeuilleRgb * shade;
+      }
+      if (uStudioOn == 1 && vStudio >= uStudioThresh) {
+        float ramp = clamp((vStudio - uStudioThresh) / max(1.0 - uStudioThresh, 0.05), 0.0, 1.0);
+        vec3 ink = applyCmap(vStudio, uColormap);
+        float a = uStudioOpacity * (0.45 + 0.55 * ramp);
+        base = mix(base, ink, a);
+      }
+      gl_FragColor = vec4(base, 1.0);
+    }
+  `,
+});
+
+const singleUniforms = {
+  ...sharedUniforms,
+  uFeuilleColor: { value: new THREE.Vector3(0.5, 0.9, 0.5) },
+  uCtTex: { value: null },
+  uStudioTex: { value: null },
+  uHasCtTex: { value: 0 },
+  uHasStudioTex: { value: 0 },
+};
+
+const singleMaterial = new THREE.ShaderMaterial({
+  uniforms: singleUniforms,
+  side: THREE.DoubleSide,
+  vertexShader: `
+    attribute vec3 aFragRgb;
+    attribute float aCt;
+    attribute float aStudio;
+    varying vec3 vNormal;
+    varying vec2 vUv;
+    varying vec3 vFragRgb;
+    varying float vCt;
+    varying float vStudio;
+    void main() {
+      vNormal = normal;
+      vUv = uv;
+      vFragRgb = aFragRgb;
+      vCt = aCt;
+      vStudio = aStudio;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform int uColorMode;
+    uniform int uStudioOn;
+    uniform float uStudioOpacity;
+    uniform float uStudioThresh;
+    uniform int uColormap;
+    uniform vec3 uLight1;
+    uniform vec3 uLight2;
+    uniform vec3 uFeuilleColor;
+    uniform sampler2D uCtTex;
+    uniform sampler2D uStudioTex;
+    uniform int uHasCtTex;
+    uniform int uHasStudioTex;
+    varying vec3 vNormal;
+    varying vec2 vUv;
+    varying vec3 vFragRgb;
+    varying float vCt;
+    varying float vStudio;
+    ${GLSL_COLORMAPS}
+    void main() {
+      vec3 n = normalize(vNormal);
+      float shade = clamp(0.30 + 0.58 * abs(dot(n, uLight1)) + 0.22 * abs(dot(n, uLight2)), 0.28, 1.05);
+      vec3 base;
+      if (uColorMode == 1) {
+        base = vFragRgb * shade;
+      } else if (uColorMode == 2) {
+        float g = uHasCtTex == 1 ? texture2D(uCtTex, vUv).r : (vCt > 0.004 ? vCt : 0.22);
+        base = vec3(g) * (0.68 + 0.32 * shade);
+      } else {
+        base = uFeuilleColor * shade;
+      }
+      float sVal = uHasStudioTex == 1 ? texture2D(uStudioTex, vUv).r : vStudio;
+      if (uStudioOn == 1 && sVal >= uStudioThresh) {
+        float ramp = clamp((sVal - uStudioThresh) / max(1.0 - uStudioThresh, 0.05), 0.0, 1.0);
+        vec3 ink = applyCmap(sVal, uColormap);
+        float a = uStudioOpacity * (0.45 + 0.55 * ramp);
+        base = mix(base, ink, a);
+      }
+      gl_FragColor = vec4(base, 1.0);
+    }
+  `,
+});
+
+function buildBBoxWireframe(bmin, bmax) {
+  if (bboxLines) { scene.remove(bboxLines); bboxLines.geometry.dispose(); }
+  const box = new THREE.Box3(bmin, bmax);
+  const helper = new THREE.Box3Helper(box, 0x64748b);
+  helper.material.transparent = true;
+  helper.material.opacity = 0.32;
+  bboxLines = helper;
+  bboxLines.visible = document.getElementById('btn-bbox').classList.contains('active');
+  scene.add(bboxLines);
+}
+
+function setCameraPreset(preset, bmin = state.bboxMin, bmax = state.bboxMax) {
+  const center = new THREE.Vector3().addVectors(bmin, bmax).multiplyScalar(0.5);
+  const size = new THREE.Vector3().subVectors(bmax, bmin);
+  const radius = Math.max(size.length() * 0.5, 50);
+  const dist = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov * 0.5)) * 1.12;
+
+  let dir = new THREE.Vector3(0.18, -0.15, -0.97).normalize();
+  let up = new THREE.Vector3(0, -1, 0);
+  if (preset === 'frame066') {
+    dir = new THREE.Vector3(-0.12, 0.35, -0.93).normalize();
+    up = new THREE.Vector3(0, -1, 0);
+  } else if (preset === 'side') {
+    dir = new THREE.Vector3(0.88, -0.30, -0.36).normalize();
+    up = new THREE.Vector3(0, 0, 1);
+  } else if (preset === 'top') {
+    dir = new THREE.Vector3(0.0, 0.0, -1.0);
+    up = new THREE.Vector3(0, -1, 0);
+  }
+  camera.up.copy(up);
+  camera.position.copy(center).addScaledVector(dir, dist);
+  controls.target.copy(center);
+  controls.update();
+}
+
+function resizeGL() {
+  const wrap = document.getElementById('viewport-wrap');
+  const w = Math.max(1, wrap.clientWidth), h = Math.max(1, wrap.clientHeight);
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', () => { resizeGL(); render2D(); });
+resizeGL();
+
+function animate() {
+  requestAnimationFrame(animate);
+  controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+// =========================================================================
+// Binary Mesh Parsers (`QOV1`, `QOS1`, `QFM1`)
+// =========================================================================
+const pad4 = n => (n + 3) & ~3;
+
+function parseOverviewBin(buf) {
+  const dv = new DataView(buf);
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== 'QOV1') throw new Error('Bad overview magic: ' + magic);
+  const nVerts = dv.getUint32(4, true);
+  const nIndices = dv.getUint32(8, true);
+  const nFeuilles = dv.getUint32(12, true);
+  const bmin = new THREE.Vector3(dv.getFloat32(16, true), dv.getFloat32(20, true), dv.getFloat32(24, true));
+  const bmax = new THREE.Vector3(dv.getFloat32(28, true), dv.getFloat32(32, true), dv.getFloat32(36, true));
+
+  let off = 40;
+  const positions = new Float32Array(buf, off, nVerts * 3); off += nVerts * 12;
+  const normalsI8 = new Int8Array(buf, off, nVerts * 3); off += pad4(nVerts * 3);
+  const indices = new Uint32Array(buf, off, nIndices); off += nIndices * 4;
+  const feuilleIdx = new Uint16Array(buf, off, nVerts); off += pad4(nVerts * 2);
+  const feuilleRgb = new Uint8Array(buf, off, nVerts * 3); off += pad4(nVerts * 3);
+  const fragRgb = new Uint8Array(buf, off, nVerts * 3); off += pad4(nVerts * 3);
+  const ctU8 = new Uint8Array(buf, off, nVerts); off += pad4(nVerts);
+  const studioU8 = new Uint8Array(buf, off, nVerts);
+
+  return { nVerts, nIndices, nFeuilles, bmin, bmax, positions, normalsI8, indices, feuilleIdx, feuilleRgb, fragRgb, ctU8, studioU8 };
+}
+
+function parseFeuilleBin(buf) {
+  const dv = new DataView(buf);
+  const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
+  if (magic !== 'QFM1') throw new Error('Bad feuille magic: ' + magic);
+  const nVerts = dv.getUint32(4, true);
+  const nIndices = dv.getUint32(8, true);
+  const flags = dv.getUint32(12, true);
+  const gridH = dv.getUint32(16, true);
+  const gridW = dv.getUint32(20, true);
+  const bmin = new THREE.Vector3(dv.getFloat32(24, true), dv.getFloat32(28, true), dv.getFloat32(32, true));
+  const bmax = new THREE.Vector3(dv.getFloat32(36, true), dv.getFloat32(40, true), dv.getFloat32(44, true));
+
+  let off = 48;
+  const positions = new Float32Array(buf, off, nVerts * 3); off += nVerts * 12;
+  const normalsI8 = new Int8Array(buf, off, nVerts * 3); off += pad4(nVerts * 3);
+  const uvs = new Float32Array(buf, off, nVerts * 2); off += nVerts * 8;
+  const indices = new Uint32Array(buf, off, nIndices); off += nIndices * 4;
+  const fragRgb = new Uint8Array(buf, off, nVerts * 3); off += pad4(nVerts * 3);
+  const ctU8 = new Uint8Array(buf, off, nVerts); off += pad4(nVerts);
+  const studioU8 = new Uint8Array(buf, off, nVerts);
+
+  return { nVerts, nIndices, flags, gridH, gridW, bmin, bmax, positions, normalsI8, uvs, indices, fragRgb, ctU8, studioU8 };
+}
+
+// =========================================================================
+// Loading Tracks, Overview, Single Sheet, and Live Studio Refresh
+// =========================================================================
+const loadingEl = document.getElementById('loading-overlay');
+function setLoading(msg) {
+  if (!msg) loadingEl.classList.add('hidden');
+  else { loadingEl.textContent = msg; loadingEl.classList.remove('hidden'); }
+}
+
+async function loadTrack(tid) {
+  state.trackId = tid;
+  state.viewMode = 'all';
+  state.selectedFid = null;
+  setLoading(`Loading ${tid} manifest & 3D mesh bundle…`);
+
+  const mfRes = await fetch(`/api/track/${encodeURIComponent(tid)}/manifest`);
+  state.manifest = await mfRes.json();
+  updateScrollBranding();
+  updateScorecard();
+  updateStudioBadge();
+  renderSidebar();
+
+  const binRes = await fetch(`/api/track/${encodeURIComponent(tid)}/overview_mesh.bin`);
+  const parsed = parseOverviewBin(await binRes.arrayBuffer());
+
+  if (overviewMesh) { scene.remove(overviewMesh); overviewMesh.geometry.dispose(); overviewMesh = null; }
+  if (singleMesh) { scene.remove(singleMesh); singleMesh.geometry.dispose(); singleMesh = null; }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(parsed.positions, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(parsed.normalsI8, 3, true));
+  geo.setAttribute('aFeuilleRgb', new THREE.BufferAttribute(parsed.feuilleRgb, 3, true));
+  geo.setAttribute('aFragRgb', new THREE.BufferAttribute(parsed.fragRgb, 3, true));
+  geo.setAttribute('aCt', new THREE.BufferAttribute(parsed.ctU8, 1, true));
+  geo.setAttribute('aStudio', new THREE.BufferAttribute(parsed.studioU8, 1, true));
+  const fIdxF32 = new Float32Array(parsed.nVerts);
+  for (let i = 0; i < parsed.nVerts; i++) fIdxF32[i] = parsed.feuilleIdx[i];
+  geo.setAttribute('aFeuilleIdx', new THREE.BufferAttribute(fIdxF32, 1));
+  geo.setIndex(new THREE.BufferAttribute(parsed.indices, 1));
+
+  overviewMesh = new THREE.Mesh(geo, overviewMaterial);
+  overviewMesh.frustumCulled = false;
+  scene.add(overviewMesh);
+
+  state.overviewVerts = parsed.nVerts;
+  state.overviewFeuilleIdx = parsed.feuilleIdx;
+  state.bboxMin.copy(parsed.bmin);
+  state.bboxMax.copy(parsed.bmax);
+  buildBBoxWireframe(parsed.bmin, parsed.bmax);
+  setCameraPreset('frame068', parsed.bmin, parsed.bmax);
+  applyVisibilityFilter();
+  setLoading(null);
+
+  document.getElementById('vp-info').textContent =
+    `All Surfaces 3D · ${parsed.nFeuilles} sheets · ${(parsed.nVerts/1e6).toFixed(2)}M verts · ${(parsed.nIndices/3e6).toFixed(2)}M tris`;
+  document.getElementById('status-right').textContent =
+    `${state.manifest.scroll || 'Scroll'} · ${state.manifest.voxel_um} µm · Z=${Math.round(parsed.bmin.z)}..${Math.round(parsed.bmax.z)}`;
+
+  // Auto-open top sheet in 2D inspector if available
+  const first = state.manifest.feuilles.find(f => f.has_studio || f.has_unwrap) || state.manifest.feuilles[0];
+  if (first) load2DInspector(first.id);
+
+  // Refresh Weak Fit overlay & 3D Pin markers
+  weakFitData = null;
+  clearWeakFitOverlay();
+  if (weakFitEnabled) await loadAndRenderWeakFit();
+  await loadPins();
+}
+
+async function selectSingleFeuille(fid) {
+  if (!state.trackId || !state.manifest) return;
+  const rec = state.manifest.feuilles.find(f => f.id === fid);
+  if (!rec) return;
+  state.selectedFid = fid;
+  state.viewMode = 'single';
+  highlightSelectedCard();
+  setLoading(`Loading full-res ${fid} (${rec.n_cubes} cubes, ${rec.area_mm2} mm²)…`);
+
+  const res = await fetch(`/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(fid)}/mesh.bin`);
+  const parsed = parseFeuilleBin(await res.arrayBuffer());
+  lastSingleMeshParsed = { fid, positions: parsed.positions, uvs: parsed.uvs, nVerts: parsed.nVerts };
+
+  if (overviewMesh) overviewMesh.visible = false;
+  if (weakFitGroup) weakFitGroup.visible = false;
+  if (singleMesh) { scene.remove(singleMesh); singleMesh.geometry.dispose(); singleMesh = null; }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(parsed.positions, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(parsed.normalsI8, 3, true));
+  geo.setAttribute('uv', new THREE.BufferAttribute(parsed.uvs, 2));
+  geo.setAttribute('aFragRgb', new THREE.BufferAttribute(parsed.fragRgb, 3, true));
+  geo.setAttribute('aCt', new THREE.BufferAttribute(parsed.ctU8, 1, true));
+  geo.setAttribute('aStudio', new THREE.BufferAttribute(parsed.studioU8, 1, true));
+  geo.setIndex(new THREE.BufferAttribute(parsed.indices, 1));
+
+  singleUniforms.uFeuilleColor.value.set(rec.color_rgb[0]/255, rec.color_rgb[1]/255, rec.color_rgb[2]/255);
+  singleUniforms.uHasCtTex.value = 0;
+  singleUniforms.uHasStudioTex.value = 0;
+
+  singleMesh = new THREE.Mesh(geo, singleMaterial);
+  singleMesh.frustumCulled = false;
+  scene.add(singleMesh);
+
+  buildBBoxWireframe(parsed.bmin, parsed.bmax);
+  setCameraPreset('frame068', parsed.bmin, parsed.bmax);
+  setLoading(null);
+
+  document.getElementById('vp-info').textContent =
+    `${fid} · ${rec.n_cubes} cubes · ${rec.area_mm2.toFixed(1)} mm² (${rec.area_cm2.toFixed(2)} cm²) · ${rec.n_vertices.toLocaleString()} verts` +
+    (rec.has_studio ? ` · Studio max=${rec.studio_max.toFixed(2)} p99=${rec.studio_p99.toFixed(2)}` : ' · Studio pending');
+
+  // Async load crisp 2D CT & Studio textures onto the 3D sheet (flipY=false exact UV alignment!)
+  const texLoader = new THREE.TextureLoader();
+  const verQ = `?v=${encodeURIComponent(state.manifest?.studio_updated_utc || '0')}`;
+  if (parsed.flags & 1) {
+    texLoader.load(`/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(fid)}/ct.png${verQ}`, tex => {
+      tex.flipY = false; tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+      if (state.selectedFid === fid) {
+        if (singleUniforms.uCtTex.value) singleUniforms.uCtTex.value.dispose();
+        singleUniforms.uCtTex.value = tex;
+        singleUniforms.uHasCtTex.value = 1;
+      }
+    });
+  }
+  if (parsed.flags & 2) {
+    texLoader.load(`/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(fid)}/studio.png${verQ}`, tex => {
+      tex.flipY = false; tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+      if (state.selectedFid === fid) {
+        if (singleUniforms.uStudioTex.value) singleUniforms.uStudioTex.value.dispose();
+        singleUniforms.uStudioTex.value = tex;
+        singleUniforms.uHasStudioTex.value = 1;
+      }
+    });
+  }
+
+  load2DInspector(fid);
+}
+
+function showAllSurfaces() {
+  state.viewMode = 'all';
+  if (singleMesh) { scene.remove(singleMesh); singleMesh.geometry.dispose(); singleMesh = null; }
+  if (overviewMesh) overviewMesh.visible = true;
+  if (weakFitGroup) weakFitGroup.visible = weakFitEnabled;
+  buildBBoxWireframe(state.bboxMin, state.bboxMax);
+  setCameraPreset('frame068', state.bboxMin, state.bboxMax);
+  if (state.manifest) {
+    document.getElementById('vp-info').textContent =
+      `All Surfaces 3D · ${state.manifest.n_feuilles} sheets · ${(state.overviewVerts/1e6).toFixed(2)}M verts`;
+  }
+}
+
+// =========================================================================
+// Live Studio Polling (Updates All-Surfaces 3D & Sidebar Every 12s!)
+// =========================================================================
+function formatTrackOption(t) {
+  const st = t.n_studio_scored > 0 ? ` · ${t.n_studio_scored} Studio` : '';
+  return `${t.label} (${t.n_feuilles}${st})`;
+}
+
+async function refreshTrackDropdown() {
+  try {
+    const res = await fetch('/api/tracks');
+    const data = await res.json();
+    const freshTracks = data.tracks || [];
+    const sig = arr => arr.map(t => `${t.id}:${t.n_feuilles}:${t.n_studio_scored}`).join(',');
+    if (sig(state.tracks) !== sig(freshTracks)) {
+      const prevCurCount = state.manifest ? state.manifest.n_feuilles : null;
+      state.tracks = freshTracks;
+      const sel = document.getElementById('track-select');
+      const cur = state.trackId;
+      sel.innerHTML = '';
+      for (const t of state.tracks) {
+        const opt = document.createElement('option');
+        opt.value = t.id;
+        opt.textContent = formatTrackOption(t);
+        if (t.id === cur) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      // If active track was re-exported with a new sheet count (e.g. Wave 1 -> Wave 2), reload cleanly!
+      const curFresh = freshTracks.find(t => t.id === cur);
+      if (curFresh && prevCurCount !== null && curFresh.n_feuilles !== prevCurCount) {
+        await loadTrack(cur);
+      }
+    }
+  } catch (e) { /* silent retry */ }
+}
+
+async function pollLiveStudio() {
+  await refreshTrackDropdown();
+  if (!state.trackId || !state.manifest) return;
+  try {
+    const mfRes = await fetch(`/api/track/${encodeURIComponent(state.trackId)}/manifest`);
+    const fresh = await mfRes.json();
+    const prevScored = state.manifest.n_studio_scored;
+    const prevSelHadStudio = state.selectedFid
+      ? Boolean(state.manifest.feuilles.find(f => f.id === state.selectedFid)?.has_studio)
+      : false;
+    if (fresh.n_studio_scored !== prevScored || fresh.studio_updated_utc !== state.manifest.studio_updated_utc) {
+      state.manifest = fresh;
+      updateScorecard();
+      updateStudioBadge();
+      renderSidebar();
+      if (overviewMesh && state.overviewVerts > 0) {
+        const osRes = await fetch(`/api/track/${encodeURIComponent(state.trackId)}/overview_studio.bin`);
+        const buf = await osRes.arrayBuffer();
+        const dv = new DataView(buf);
+        const nv = dv.getUint32(4, true);
+        if (nv === state.overviewVerts) {
+          let off = 12;
+          const ctU8 = new Uint8Array(buf, off, nv); off += pad4(nv);
+          const stU8 = new Uint8Array(buf, off, nv);
+          overviewMesh.geometry.getAttribute('aCt').array.set(ctU8);
+          overviewMesh.geometry.getAttribute('aCt').needsUpdate = true;
+          overviewMesh.geometry.getAttribute('aStudio').array.set(stU8);
+          overviewMesh.geometry.getAttribute('aStudio').needsUpdate = true;
+        }
+      }
+      // If currently inspecting a sheet that just gained Studio scores, refresh its 3D textures + 2D inspector!
+      if (state.selectedFid) {
+        const curRec = fresh.feuilles.find(f => f.id === state.selectedFid);
+        if (curRec && curRec.has_studio && !prevSelHadStudio) {
+          if (state.viewMode === 'single' && singleMesh) {
+            const verQ = `?v=${encodeURIComponent(fresh.studio_updated_utc || '0')}`;
+            const tl = new THREE.TextureLoader();
+            const fid = state.selectedFid;
+            tl.load(`/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(fid)}/ct.png${verQ}`, tex => {
+              tex.flipY = false; tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+              if (state.selectedFid === fid) {
+                if (singleUniforms.uCtTex.value) singleUniforms.uCtTex.value.dispose();
+                singleUniforms.uCtTex.value = tex; singleUniforms.uHasCtTex.value = 1;
+              }
+            });
+            tl.load(`/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(fid)}/studio.png${verQ}`, tex => {
+              tex.flipY = false; tex.minFilter = THREE.LinearFilter; tex.magFilter = THREE.LinearFilter;
+              if (state.selectedFid === fid) {
+                if (singleUniforms.uStudioTex.value) singleUniforms.uStudioTex.value.dispose();
+                singleUniforms.uStudioTex.value = tex; singleUniforms.uHasStudioTex.value = 1;
+              }
+            });
+          }
+          load2DInspector(state.selectedFid);
+        }
+      }
+    }
+  } catch (e) { /* silent retry */ }
+}
+setInterval(pollLiveStudio, 12000);
+
+// =========================================================================
+// Sidebar Rendering & GPU Visibility Filtering
+// =========================================================================
+function updateStudioBadge() {
+  if (!state.manifest) return;
+  const pill = document.getElementById('studio-pill');
+  const lbl = document.getElementById('studio-count');
+  lbl.textContent = `${state.manifest.n_studio_scored} / ${state.manifest.n_feuilles} Studio`;
+  pill.classList.toggle('live', state.manifest.n_studio_scored > 0);
+}
+
+function getFilteredFeuilles() {
+  if (!state.manifest) return [];
+  const q = state.search.trim().toLowerCase();
+  const num = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const list = state.manifest.feuilles.filter(f => {
+    if (num(f.area_mm2) < state.minArea) return false;
+    if (state.minInk > 0 && num(f.studio_p99) < state.minInk) return false;
+    if (q && !f.id.toLowerCase().includes(q)) return false;
+    return true;
+  });
+  if (state.sortBy === 'ink') {
+    list.sort((a, b) =>
+      (Number(Boolean(b.has_studio)) - Number(Boolean(a.has_studio)))
+      || (num(b.studio_p99) - num(a.studio_p99))
+      || (num(b.studio_ink_mm2) - num(a.studio_ink_mm2))
+      || (num(b.area_mm2) - num(a.area_mm2))
+    );
+  } else if (state.sortBy === 'ink_area') {
+    list.sort((a, b) =>
+      (Number(Boolean(b.has_studio)) - Number(Boolean(a.has_studio)))
+      || (num(b.studio_ink_mm2) - num(a.studio_ink_mm2))
+      || (num(b.studio_ink_mm2_gt03) - num(a.studio_ink_mm2_gt03))
+      || (num(b.studio_p99) - num(a.studio_p99))
+      || (num(b.area_mm2) - num(a.area_mm2))
+    );
+  } else if (state.sortBy === 'cubes') {
+    list.sort((a, b) => (num(b.n_cubes) - num(a.n_cubes)) || (num(b.area_mm2) - num(a.area_mm2)));
+  } else {
+    list.sort((a, b) => num(b.area_mm2) - num(a.area_mm2));
+  }
+  return list;
+}
+
+function applyVisibilityFilter() {
+  if (!state.manifest) return;
+  const visSet = new Set(getFilteredFeuilles().map(f => f.idx));
+  visTexData.fill(0);
+  for (const f of state.manifest.feuilles) {
+    if (f.idx >= 4096) continue;
+    const on = visSet.has(f.idx) ? 255 : 0;
+    visTexData[f.idx * 4] = on;
+    visTexData[f.idx * 4 + 3] = 255;
+  }
+  visTex.needsUpdate = true;
+}
+
+function renderSidebar() {
+  const list = getFilteredFeuilles();
+  const totalArea = list.reduce((s, f) => s + f.area_mm2, 0);
+  document.getElementById('visible-count').textContent = `${list.length} / ${state.manifest ? state.manifest.n_feuilles : 0} feuilles`;
+  document.getElementById('total-area-lbl').textContent = `${(totalArea / 100).toFixed(1)} cm²`;
+
+  const container = document.getElementById('card-list');
+  container.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  if ((state.sortBy === 'ink_area' || state.sortBy === 'ink') && state.manifest && state.manifest.n_studio_scored === 0) {
+    const bestStudio = state.tracks.find(t => t.n_studio_scored > 0);
+    const notice = document.createElement('div');
+    notice.style.cssText = 'grid-column:1/-1; background:#431407; border:1px solid #9a3412; border-radius:6px; padding:7px 8px; color:#ffedd5; font-size:11px; display:flex; flex-direction:column; gap:5px;';
+    notice.innerHTML = `<span><strong>0 Studio Ink scores</strong> on <em>${state.manifest.label}</em> yet — sorting falls back to sheet area.</span>`;
+    if (bestStudio) {
+      const btn = document.createElement('button');
+      btn.className = 'ink-on';
+      btn.textContent = `Switch to ${bestStudio.label} (${bestStudio.n_studio_scored} scored)`;
+      btn.onclick = () => {
+        document.getElementById('track-select').value = bestStudio.id;
+        loadTrack(bestStudio.id);
+      };
+      notice.appendChild(btn);
+    }
+    frag.appendChild(notice);
+  }
+  for (const f of list) {
+    const div = document.createElement('div');
+    div.className = 'card' + (f.id === state.selectedFid ? ' selected' : '');
+    div.dataset.fid = f.id;
+    const rgb = `rgb(${f.color_rgb[0]},${f.color_rgb[1]},${f.color_rgb[2]})`;
+    const inkBadge = f.has_studio
+      ? `<span class="badge ${f.studio_p99 >= 0.6 ? 'ink-hi' : 'ink'}">p99 ${f.studio_p99.toFixed(2)}</span>`
+      : `<span class="badge">${f.has_unwrap ? 'CT L0' : '3D'}</span>`;
+    const leftBadge = f.has_studio
+      ? `<span class="badge ${f.studio_ink_mm2 >= 20 ? 'ink-hi' : 'ink'}">Ink ${f.studio_ink_mm2.toFixed(1)} mm²</span>`
+      : `<span class="badge">${f.area_cm2.toFixed(2)} cm²</span>`;
+    div.innerHTML = `
+      <div class="card-top">
+        <span><span class="swatch" style="background:${rgb}"></span>${f.id.replace('feuille_', 'f')}</span>
+        <span>${f.area_mm2.toFixed(0)} mm²</span>
+      </div>
+      <div class="card-meta">
+        <span>${f.n_cubes} cubes</span>
+        <span>${(f.n_vertices/1000).toFixed(1)}k v</span>
+      </div>
+      <div class="card-badges">
+        ${leftBadge}
+        ${inkBadge}
+      </div>
+    `;
+    div.addEventListener('click', () => selectSingleFeuille(f.id));
+    frag.appendChild(div);
+  }
+  container.appendChild(frag);
+  applyVisibilityFilter();
+}
+
+function highlightSelectedCard() {
+  for (const el of document.querySelectorAll('#card-list .card')) {
+    el.classList.toggle('selected', el.dataset.fid === state.selectedFid);
+  }
+}
+
+// =========================================================================
+// 3D Raycast Click Selection (Click any sheet in All-Surfaces 3D!)
+// =========================================================================
+const raycaster = new THREE.Raycaster();
+let downPos = null;
+glCanvas.addEventListener('pointerdown', e => { downPos = { x: e.clientX, y: e.clientY }; });
+glCanvas.addEventListener('pointerup', e => {
+  if (!downPos || !state.manifest) return;
+  if (Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 4) return;
+  const rect = glCanvas.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((e.clientX - rect.left) / rect.width) * 2 - 1,
+    -((e.clientY - rect.top) / rect.height) * 2 + 1
+  );
+  raycaster.setFromCamera(ndc, camera);
+
+  // 1. Clicking a glowing 3D Weakness Pin opens its Live CT + Band Slice Inspector!
+  if (!dropPinMode && pinMarkerMeshes.length > 0) {
+    const phits = raycaster.intersectObjects(pinMarkerMeshes, false);
+    if (phits.length > 0 && phits[0].object.userData.pin) {
+      const p = phits[0].object.userData.pin;
+      openSliceInspector(p.xyz[0], p.xyz[1], p.xyz[2], `${p.category}: ${p.note || p.feuille_id || 'pin'}`);
+      return;
+    }
+  }
+
+  // 2. Single-sheet view: support Drop Pin or Shift+Click for Live CT+Band Slice!
+  if (state.viewMode === 'single' && singleMesh) {
+    if (dropPinMode || e.shiftKey) {
+      const shits = raycaster.intersectObject(singleMesh, false);
+      if (shits.length > 0) {
+        const pt = shits[0].point;
+        if (e.shiftKey && !dropPinMode) {
+          openSliceInspector(pt.x, pt.y, pt.z, state.selectedFid || '3D point');
+        } else {
+          openPinPopover([pt.x, pt.y, pt.z], state.selectedFid, '3d');
+        }
+      }
+    }
+    return;
+  }
+
+  if (state.viewMode !== 'all' || !overviewMesh) return;
+
+  // 3. If Weak Fit overlay is active, check clicked 640^3 diagnostic cube
+  if (weakFitEnabled && weakFitMeshes.length > 0) {
+    const chits = raycaster.intersectObjects(weakFitMeshes, false);
+    if (chits.length > 0 && chits[0].object.userData.cube) {
+      const cube = chits[0].object.userData.cube;
+      const [b0, b1] = cube.bbox_xyz;
+      const mid = [(b0[0]+b1[0])*0.5, (b0[1]+b1[1])*0.5, (b0[2]+b1[2])*0.5];
+      if (dropPinMode) {
+        openPinPopover(mid, null, 'cube', cube.status === 'absent' ? 'absent_fit' : 'bent_region');
+      } else if (e.shiftKey) {
+        openSliceInspector(mid[0], mid[1], mid[2], `Cube (${cube.cube_id.join(',')})`);
+      } else {
+        showCubeDetail(cube);
+      }
+      return;
+    }
+  }
+
+  const hits = raycaster.intersectObject(overviewMesh, false);
+  for (const h of hits) {
+    if (!h.face) continue;
+    const fidx = state.overviewFeuilleIdx[h.face.a];
+    if (fidx < 4096 && visTexData[fidx * 4] < 128) continue; // skip hidden sheets
+    const rec = state.manifest.feuilles[fidx];
+    if (dropPinMode) {
+      openPinPopover([h.point.x, h.point.y, h.point.z], rec ? rec.id : null, '3d');
+      break;
+    }
+    if (e.shiftKey) {
+      openSliceInspector(h.point.x, h.point.y, h.point.z, rec ? rec.id : '3D point');
+      break;
+    }
+    if (rec) { selectSingleFeuille(rec.id); break; }
+  }
+});
+
+// =========================================================================
+// 2D Flat Unwrap + Live Studio Ink Canvas Viewer
+// =========================================================================
+const c2d = document.getElementById('canvas2d');
+const ctx2d = c2d.getContext('2d');
+const insp = {
+  fid: null,
+  ctImg: null,
+  seamsImg: null,
+  studioData: null, // ImageData of studio.png
+  compCanvas: document.createElement('canvas'),
+  zoom: 1, panX: 0, panY: 0,
+  dragging: false, lastX: 0, lastY: 0,
+};
+
+function loadImg(url) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+async function load2DInspector(fid) {
+  insp.fid = fid;
+  const rec = state.manifest?.feuilles.find(f => f.id === fid);
+  document.getElementById('insp-name').textContent = fid;
+  const signStr = (rec && rec.studio_best_sign != null) ? ` · sign ${rec.studio_best_sign > 0 ? '+1' : '-1'}` : '';
+  document.getElementById('insp-stats').textContent = rec
+    ? `${rec.n_cubes}c · ${rec.area_mm2.toFixed(1)} mm²` + (rec.has_studio ? ` · max ${rec.studio_max.toFixed(2)}${signStr}` : '')
+    : '';
+
+  const base = `/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(fid)}`;
+  const verQ = `?v=${encodeURIComponent(state.manifest?.studio_updated_utc || '0')}`;
+  const [ctImg, seamsImg, stImg] = await Promise.all([
+    loadImg(`${base}/ct.png${verQ}`),
+    loadImg(`${base}/unwrap_seams.png`),
+    loadImg(`${base}/studio.png${verQ}`),
+  ]);
+  if (insp.fid !== fid) return;
+
+  insp.ctImg = ctImg;
+  insp.seamsImg = seamsImg;
+  insp.studioData = null;
+  if (stImg) {
+    const tmp = document.createElement('canvas');
+    tmp.width = stImg.width; tmp.height = stImg.height;
+    const tctx = tmp.getContext('2d');
+    tctx.drawImage(stImg, 0, 0);
+    insp.studioData = tctx.getImageData(0, 0, stImg.width, stImg.height);
+  }
+  rebuild2DComposite();
+  fit2D();
+}
+
+function rebuild2DComposite() {
+  const baseImg = (state.layer2d === 'seams' && insp.seamsImg) ? insp.seamsImg : insp.ctImg;
+  const w = baseImg ? baseImg.width : (insp.studioData ? insp.studioData.width : 0);
+  const h = baseImg ? baseImg.height : (insp.studioData ? insp.studioData.height : 0);
+  insp.compCanvas.width = Math.max(1, w);
+  insp.compCanvas.height = Math.max(1, h);
+  const cc = insp.compCanvas.getContext('2d');
+  if (w === 0 || h === 0) { cc.clearRect(0, 0, 1, 1); render2D(); return; }
+
+  if (state.layer2d !== 'studio_only' && baseImg) {
+    cc.drawImage(baseImg, 0, 0, w, h);
+  } else {
+    cc.fillStyle = '#07090e';
+    cc.fillRect(0, 0, w, h);
+  }
+
+  if (insp.studioData && (state.studioOn || state.layer2d === 'studio_only')) {
+    const out = cc.getImageData(0, 0, w, h);
+    const dst = out.data;
+    const src = insp.studioData.data;
+    const sw = insp.studioData.width, sh = insp.studioData.height;
+    const lut = LUTS[state.colormap];
+    const thr = Math.round(state.inkThresh * 255);
+    const denom = Math.max(255 - thr, 1);
+    const op = state.layer2d === 'studio_only' ? 1.0 : state.inkOpacity;
+
+    for (let y = 0; y < h; y++) {
+      const sy = sh === h ? y : Math.min(sh - 1, Math.floor(y * sh / h));
+      for (let x = 0; x < w; x++) {
+        const sx = sw === w ? x : Math.min(sw - 1, Math.floor(x * sw / w));
+        const val = src[(sy * sw + sx) * 4]; // grayscale R channel (raw prob * 255)
+        if (val >= thr) {
+          const ramp = (val - thr) / denom;
+          const li = val * 3; // Direct Google Turbo LUT on probability p in [0, 1]
+          const a = state.layer2d === 'studio_only' ? 1.0 : op * (0.45 + 0.55 * ramp);
+          const di = (y * w + x) * 4;
+          dst[di]     = Math.round(dst[di]     * (1 - a) + lut[li]     * a);
+          dst[di + 1] = Math.round(dst[di + 1] * (1 - a) + lut[li + 1] * a);
+          dst[di + 2] = Math.round(dst[di + 2] * (1 - a) + lut[li + 2] * a);
+          dst[di + 3] = 255;
+        }
+      }
+    }
+    cc.putImageData(out, 0, 0);
+  }
+  render2D();
+}
+
+function fit2D() {
+  const wrap = document.getElementById('canvas2d-wrap');
+  const cw = wrap.clientWidth, ch = wrap.clientHeight;
+  const iw = insp.compCanvas.width, ih = insp.compCanvas.height;
+  insp.zoom = Math.min((cw - 16) / Math.max(iw, 1), (ch - 16) / Math.max(ih, 1));
+  insp.panX = (cw - iw * insp.zoom) * 0.5;
+  insp.panY = (ch - ih * insp.zoom) * 0.5;
+  render2D();
+}
+
+function render2D() {
+  const wrap = document.getElementById('canvas2d-wrap');
+  const cw = Math.max(1, wrap.clientWidth), ch = Math.max(1, wrap.clientHeight);
+  if (c2d.width !== cw || c2d.height !== ch) { c2d.width = cw; c2d.height = ch; }
+  ctx2d.fillStyle = '#05070b';
+  ctx2d.fillRect(0, 0, cw, ch);
+  if (!insp.ctImg && !insp.studioData) {
+    ctx2d.fillStyle = '#64748b';
+    ctx2d.font = '12px sans-serif';
+    ctx2d.fillText('No 2D CT / Studio unwrap available yet for this sheet.', 16, 28);
+    return;
+  }
+  ctx2d.imageSmoothingEnabled = insp.zoom < 2.0;
+  ctx2d.drawImage(
+    insp.compCanvas,
+    insp.panX, insp.panY,
+    insp.compCanvas.width * insp.zoom,
+    insp.compCanvas.height * insp.zoom
+  );
+}
+
+const wrap2d = document.getElementById('canvas2d-wrap');
+wrap2d.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = wrap2d.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+  const nz = Math.min(20, Math.max(0.05, insp.zoom * factor));
+  insp.panX = mx - (mx - insp.panX) * (nz / insp.zoom);
+  insp.panY = my - (my - insp.panY) * (nz / insp.zoom);
+  insp.zoom = nz;
+  render2D();
+}, { passive: false });
+let down2dPos = null;
+wrap2d.addEventListener('pointerdown', e => {
+  insp.dragging = true; insp.lastX = e.clientX; insp.lastY = e.clientY;
+  down2dPos = { x: e.clientX, y: e.clientY };
+});
+wrap2d.addEventListener('pointerup', e => {
+  if (!down2dPos || !dropPinMode || !insp.fid) return;
+  if (Math.hypot(e.clientX - down2dPos.x, e.clientY - down2dPos.y) > 4) return;
+  const rect = wrap2d.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const ix = (mx - insp.panX) / insp.zoom;
+  const iy = (my - insp.panY) / insp.zoom;
+  const u = Math.min(1, Math.max(0, ix / Math.max(insp.compCanvas.width - 1, 1)));
+  const v = Math.min(1, Math.max(0, iy / Math.max(insp.compCanvas.height - 1, 1)));
+  // Map 2D (u, v) to exact global L0 (x, y, z) via loaded singleMesh UVs (or sheet bbox center)
+  let xyz = null;
+  if (lastSingleMeshParsed && lastSingleMeshParsed.fid === insp.fid) {
+    let bestD = 1e9, bestI = 0;
+    const uvs = lastSingleMeshParsed.uvs;
+    const pos = lastSingleMeshParsed.positions;
+    for (let i = 0; i < lastSingleMeshParsed.nVerts; i++) {
+      const du = uvs[i*2] - u, dv = uvs[i*2+1] - v;
+      const d = du*du + dv*dv;
+      if (d < bestD) { bestD = d; bestI = i; }
+    }
+    xyz = [pos[bestI*3], pos[bestI*3+1], pos[bestI*3+2]];
+  } else {
+    const rec = state.manifest?.feuilles.find(f => f.id === insp.fid);
+    if (rec && rec.bbox) {
+      xyz = [
+        (rec.bbox[0][0] + rec.bbox[1][0]) * 0.5,
+        (rec.bbox[0][1] + rec.bbox[1][1]) * 0.5,
+        (rec.bbox[0][2] + rec.bbox[1][2]) * 0.5,
+      ];
+    }
+  }
+  if (xyz) openPinPopover(xyz, insp.fid, '2d', 'broken_ink_column');
+});
+window.addEventListener('pointerup', () => { insp.dragging = false; });
+wrap2d.addEventListener('pointermove', e => {
+  const rect = wrap2d.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (insp.dragging) {
+    insp.panX += e.clientX - insp.lastX;
+    insp.panY += e.clientY - insp.lastY;
+    insp.lastX = e.clientX; insp.lastY = e.clientY;
+    render2D();
+  }
+  const ix = Math.floor((mx - insp.panX) / insp.zoom);
+  const iy = Math.floor((my - insp.panY) / insp.zoom);
+  if (ix >= 0 && iy >= 0 && ix < insp.compCanvas.width && iy < insp.compCanvas.height) {
+    let sTxt = '';
+    if (insp.studioData) {
+      const sx = Math.min(insp.studioData.width - 1, Math.floor(ix * insp.studioData.width / insp.compCanvas.width));
+      const sy = Math.min(insp.studioData.height - 1, Math.floor(iy * insp.studioData.height / insp.compCanvas.height));
+      const p = insp.studioData.data[(sy * insp.studioData.width + sx) * 4] / 255;
+      sTxt = `Studio p=${p.toFixed(3)}`;
+    }
+    document.getElementById('r2d-pos').textContent = `px (${ix}, ${iy}) · ${(insp.zoom*100).toFixed(0)}%`;
+    document.getElementById('r2d-val').textContent = sTxt;
+  }
+});
+
+// =========================================================================
+// UI Wireup
+// =========================================================================
+document.getElementById('track-select').addEventListener('change', e => loadTrack(e.target.value));
+document.getElementById('mode-group').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  for (const b of document.querySelectorAll('#mode-group button')) b.classList.remove('active');
+  btn.classList.add('active');
+  state.colorMode = Number(btn.dataset.mode);
+  sharedUniforms.uColorMode.value = state.colorMode;
+});
+document.getElementById('btn-studio-toggle').addEventListener('click', e => {
+  state.studioOn = !state.studioOn;
+  sharedUniforms.uStudioOn.value = state.studioOn ? 1 : 0;
+  e.target.textContent = `Studio Ink: ${state.studioOn ? 'ON' : 'OFF'}`;
+  e.target.classList.toggle('ink-on', state.studioOn);
+  rebuild2DComposite();
+});
+document.getElementById('cmap-select').addEventListener('change', e => {
+  state.colormap = Number(e.target.value);
+  sharedUniforms.uColormap.value = state.colormap;
+  rebuild2DComposite();
+});
+document.getElementById('btn-all-surfaces').addEventListener('click', showAllSurfaces);
+document.getElementById('btn-toggle-insp').addEventListener('click', () => {
+  document.getElementById('app').classList.toggle('inspector-hidden');
+  resizeGL(); render2D();
+});
+document.getElementById('btn-bbox').addEventListener('click', e => {
+  e.target.classList.toggle('active');
+  if (bboxLines) bboxLines.visible = e.target.classList.contains('active');
+});
+document.getElementById('cam-group').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  for (const b of document.querySelectorAll('#cam-group button')) b.classList.remove('active');
+  btn.classList.add('active');
+  const box = (state.viewMode === 'single' && singleMesh)
+    ? new THREE.Box3().setFromObject(singleMesh)
+    : new THREE.Box3(state.bboxMin, state.bboxMax);
+  setCameraPreset(btn.dataset.cam, box.min, box.max);
+});
+document.getElementById('search-input').addEventListener('input', e => { state.search = e.target.value; renderSidebar(); });
+document.getElementById('sort-select').addEventListener('change', e => {
+  state.sortBy = e.target.value;
+  renderSidebar();
+  document.getElementById('card-list').scrollTop = 0;
+});
+document.getElementById('sl-min-area').addEventListener('input', e => {
+  state.minArea = Number(e.target.value);
+  document.getElementById('val-min-area').textContent = `${state.minArea} mm²`;
+  renderSidebar();
+});
+document.getElementById('sl-min-ink').addEventListener('input', e => {
+  state.minInk = Number(e.target.value);
+  document.getElementById('val-min-ink').textContent = state.minInk.toFixed(2);
+  renderSidebar();
+});
+document.getElementById('sl-opacity').addEventListener('input', e => {
+  state.inkOpacity = Number(e.target.value);
+  sharedUniforms.uStudioOpacity.value = state.inkOpacity;
+  document.getElementById('val-opacity').textContent = `${Math.round(state.inkOpacity * 100)}%`;
+  rebuild2DComposite();
+});
+document.getElementById('sl-thresh').addEventListener('input', e => {
+  state.inkThresh = Number(e.target.value);
+  sharedUniforms.uStudioThresh.value = state.inkThresh;
+  document.getElementById('val-thresh').textContent = state.inkThresh.toFixed(2);
+  document.getElementById('turbo-thr-tick').style.left = `${Math.round(state.inkThresh * 100)}%`;
+  document.getElementById('turbo-thr-lbl').textContent = `thr ${state.inkThresh.toFixed(2)}`;
+  rebuild2DComposite();
+});
+document.getElementById('layer2d-group').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  for (const b of document.querySelectorAll('#layer2d-group button')) b.classList.remove('active');
+  btn.classList.add('active');
+  state.layer2d = btn.dataset.l2d;
+  rebuild2DComposite();
+});
+document.getElementById('btn-2d-fit').addEventListener('click', fit2D);
+document.getElementById('btn-2d-1to1').addEventListener('click', () => { insp.zoom = 1.0; render2D(); });
+
+// =========================================================================
+// Weak-Fit / Absent-Fit 640^3 Cube Coverage Overlay
+// =========================================================================
+const WF_COLORS = {
+  absent:   { hex: 0xef4444, op: 0.34, edge: 0xfca5a5 },
+  weak:     { hex: 0xf97316, op: 0.24, edge: 0xfdba74 },
+  moderate: { hex: 0xeab308, op: 0.14, edge: 0xfef08a },
+  solid:    { hex: 0x22c55e, op: 0.08, edge: 0x86efac },
+};
+
+function clearWeakFitOverlay() {
+  if (weakFitGroup) {
+    scene.remove(weakFitGroup);
+    weakFitGroup.traverse(obj => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) obj.material.dispose();
+    });
+    weakFitGroup = null;
+  }
+  weakFitMeshes = [];
+  document.getElementById('cube-detail').classList.remove('open');
+}
+
+function showCubeDetail(c) {
+  const det = document.getElementById('cube-detail');
+  const txt = document.getElementById('cube-detail-txt');
+  const act = document.getElementById('cube-detail-actions');
+  const [b0, b1] = c.bbox_xyz;
+  const extTxt = c.n_extracted_fragments >= 0 ? ` · ext_frags=${c.n_extracted_fragments}` : '';
+  txt.innerHTML =
+    `<strong>Cube (${c.cube_id.join(',')}) · ${c.status.toUpperCase()}</strong><br>` +
+    `Z=[${b0[2]}..${b1[2]}], Y=[${b0[1]}..${b1[1]}], X=[${b0[0]}..${b1[0]}]<br>` +
+    `stitched=${c.stitched_area_mm2} mm² · sheets=${c.n_exported_sheets} (${c.mean_mm2_per_sheet} mm²/sh)${extTxt}`;
+  act.innerHTML = '';
+  const flyBtn = document.createElement('button');
+  flyBtn.textContent = 'Focus Cube';
+  flyBtn.className = 'accent';
+  flyBtn.onclick = () => setCameraPreset('frame068', new THREE.Vector3(...b0), new THREE.Vector3(...b1));
+  act.appendChild(flyBtn);
+  const slBtn = document.createElement('button');
+  slBtn.textContent = 'Inspect Slice';
+  slBtn.onclick = () => openSliceInspector(
+    (b0[0]+b1[0])*0.5, (b0[1]+b1[1])*0.5, (b0[2]+b1[2])*0.5,
+    `Cube (${c.cube_id.join(',')}) · ${c.status}`
+  );
+  act.appendChild(slBtn);
+  for (const sh of (c.top_sheets || []).slice(0, 3)) {
+    const sb = document.createElement('button');
+    sb.textContent = `${sh.id.replace('feuille_', 'f')} (${sh.area_mm2}mm²)`;
+    sb.onclick = () => selectSingleFeuille(sh.id);
+    act.appendChild(sb);
+  }
+  det.classList.add('open');
+}
+
+function renderWeakFitBoxes() {
+  clearWeakFitOverlay();
+  if (!weakFitEnabled || !weakFitData) return;
+  const c = weakFitData.counts || {};
+  document.getElementById('wf-absent').textContent = c.absent || 0;
+  document.getElementById('wf-weak').textContent = c.weak || 0;
+  document.getElementById('wf-mod').textContent = c.moderate || 0;
+  document.getElementById('wf-solid').textContent = c.solid || 0;
+
+  weakFitGroup = new THREE.Group();
+  for (const cube of (weakFitData.cubes || [])) {
+    if (weakFitFilter === 'issues' && cube.status !== 'absent' && cube.status !== 'weak') continue;
+    if (weakFitFilter === 'non_solid' && cube.status === 'solid') continue;
+    const cfg = WF_COLORS[cube.status] || WF_COLORS.weak;
+    const [b0, b1] = cube.bbox_xyz;
+    const sx = Math.max(10, b1[0] - b0[0]);
+    const sy = Math.max(10, b1[1] - b0[1]);
+    const sz = Math.max(10, b1[2] - b0[2]);
+    const cx = (b0[0] + b1[0]) * 0.5;
+    const cy = (b0[1] + b1[1]) * 0.5;
+    const cz = (b0[2] + b1[2]) * 0.5;
+
+    const geo = new THREE.BoxGeometry(sx, sy, sz);
+    const mat = new THREE.MeshBasicMaterial({
+      color: cfg.hex, transparent: true, opacity: cfg.op, depthWrite: false, side: THREE.DoubleSide,
+    });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.set(cx, cy, cz);
+    mesh.userData.cube = cube;
+    weakFitGroup.add(mesh);
+    weakFitMeshes.push(mesh);
+
+    const edges = new THREE.EdgesGeometry(geo);
+    const line = new THREE.LineSegments(
+      edges,
+      new THREE.LineBasicMaterial({ color: cfg.edge, transparent: true, opacity: 0.72 })
+    );
+    line.position.set(cx, cy, cz);
+    weakFitGroup.add(line);
+  }
+  scene.add(weakFitGroup);
+}
+
+async function loadAndRenderWeakFit() {
+  if (!state.trackId) return;
+  if (!weakFitData) {
+    const res = await fetch(`/api/track/${encodeURIComponent(state.trackId)}/cube_coverage.json`);
+    weakFitData = await res.json();
+  }
+  renderWeakFitBoxes();
+}
+
+document.getElementById('btn-weak-fit').addEventListener('click', async e => {
+  weakFitEnabled = !weakFitEnabled;
+  e.target.classList.toggle('warn-on', weakFitEnabled);
+  document.getElementById('cube-hud').classList.toggle('open', weakFitEnabled);
+  if (weakFitEnabled) {
+    if (state.viewMode !== 'all') showAllSurfaces();
+    await loadAndRenderWeakFit();
+  } else {
+    clearWeakFitOverlay();
+  }
+});
+document.getElementById('wf-filter').addEventListener('change', e => {
+  weakFitFilter = e.target.value;
+  renderWeakFitBoxes();
+});
+
+// =========================================================================
+// Qual Demo Reference Drawer
+// =========================================================================
+let refMetaCache = null;
+async function openQualRefDrawer() {
+  const drawer = document.getElementById('ref-drawer');
+  drawer.classList.toggle('open');
+  if (!drawer.classList.contains('open')) return;
+  if (!refMetaCache) {
+    const res = await fetch('/api/reference');
+    refMetaCache = await res.json();
+    const tabs = document.getElementById('ref-tabs');
+    tabs.innerHTML = '';
+    const frames = refMetaCache.frames || [];
+    frames.forEach((f, idx) => {
+      const btn = document.createElement('button');
+      btn.textContent = f.file.replace('.png', '');
+      btn.dataset.idx = String(idx);
+      if (idx === 0) btn.classList.add('active');
+      btn.onclick = () => selectRefFrame(idx);
+      tabs.appendChild(btn);
+    });
+    if (frames.length > 0) selectRefFrame(0);
+  }
+}
+function selectRefFrame(idx) {
+  if (!refMetaCache) return;
+  const frames = refMetaCache.frames || [];
+  const f = frames[idx];
+  if (!f) return;
+  for (const b of document.querySelectorAll('#ref-tabs button')) {
+    b.classList.toggle('active', Number(b.dataset.idx) === idx);
+  }
+  const img = document.getElementById('ref-main-img');
+  const cap = document.getElementById('ref-caption');
+  if (f.available) {
+    img.style.display = 'block';
+    img.src = f.url;
+    cap.textContent = `${f.title} — ${f.caption}`;
+  } else {
+    img.style.display = 'none';
+    cap.textContent = `${f.title} — PNG not yet synced to --ref-dir (${f.file}).`;
+  }
+}
+document.getElementById('btn-qual-ref').addEventListener('click', openQualRefDrawer);
+document.getElementById('btn-ref-close').addEventListener('click', () => {
+  document.getElementById('ref-drawer').classList.remove('open');
+});
+
+// =========================================================================
+// Track Ablation Summary Modal
+// =========================================================================
+async function loadAblationTable() {
+  const body = document.getElementById('ab-body');
+  body.textContent = 'Loading track ablation metrics…';
+  const res = await fetch('/api/ablation');
+  const data = await res.json();
+  const q = data.qual_reference || {};
+  const rows = data.tracks || [];
+
+  const tbl = document.createElement('table');
+  tbl.className = 'ab-tbl';
+  tbl.innerHTML = `
+    <thead>
+      <tr>
+        <th>Track / Baseline</th>
+        <th>Sheets</th>
+        <th>Top-422 cm²</th>
+        <th>Top-600 cm²</th>
+        <th>mm²/cube</th>
+        <th>v/mm²</th>
+        <th>Top Sheet</th>
+        <th>Studio Scored</th>
+        <th>Ink &gt;0.5 mm²</th>
+        <th>Top Studio Ink Sheets (Click to Jump)</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  `;
+  const tb = tbl.querySelector('tbody');
+
+  // Pinned Qual Demo Reference row
+  const qTr = document.createElement('tr');
+  qTr.className = 'qual-row';
+  qTr.innerHTML = `
+    <td>★ ${q.label || 'Qual Demo Reference'}</td>
+    <td>${q.n_feuilles || 422}</td>
+    <td>—</td>
+    <td>—</td>
+    <td>${q.mean_mm2_per_cube || 35.9}</td>
+    <td>${q.median_verts_per_mm2 || 121}</td>
+    <td>${q.top_feuille_cm2 || 27.15} cm² (${q.top_feuille_cubes || 76}c)</td>
+    <td>—</td>
+    <td>—</td>
+    <td style="color:#93c5fd">Target morphology &amp; fill benchmark (Z=9600..15360)</td>
+  `;
+  tb.appendChild(qTr);
+
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    tr.className = 'track-row' + (r.id === state.trackId ? ' cur' : '');
+    const tdChips = document.createElement('td');
+    const chipsDiv = document.createElement('div');
+    chipsDiv.className = 'ink-chips';
+    if ((r.top10_ink_sheets || []).length === 0) {
+      chipsDiv.innerHTML = '<span style="color:var(--muted)">Studio pending</span>';
+    } else {
+      for (const sh of r.top10_ink_sheets.slice(0, 6)) {
+        const sp = document.createElement('span');
+        sp.className = 'ink-chip';
+        sp.textContent = `${sh.id.replace('feuille_', 'f')}: ${sh.ink_mm2}mm²`;
+        sp.title = `${sh.id} · ink>0.5=${sh.ink_mm2} mm² · p99=${sh.p99} · area=${sh.area_cm2} cm² (${sh.n_cubes}c)`;
+        sp.onclick = async ev => {
+          ev.stopPropagation();
+          document.getElementById('ablation-modal').classList.remove('open');
+          if (state.trackId !== r.id) {
+            document.getElementById('track-select').value = r.id;
+            await loadTrack(r.id);
+          }
+          await selectSingleFeuille(sh.id);
+        };
+        chipsDiv.appendChild(sp);
+      }
+    }
+    tdChips.appendChild(chipsDiv);
+
+    tr.innerHTML = `
+      <td><strong>${r.label}</strong></td>
+      <td>${r.n_feuilles}</td>
+      <td>${r.area_top422_cm2.toFixed(1)}</td>
+      <td>${r.area_top600_cm2.toFixed(1)}</td>
+      <td>${r.mean_mm2_per_cube.toFixed(1)}</td>
+      <td>${r.median_verts_per_mm2.toFixed(1)}</td>
+      <td>${r.top_feuille_cm2.toFixed(2)} cm² (${r.top_feuille_cubes}c)</td>
+      <td>${r.n_studio_scored} / ${r.n_feuilles}</td>
+      <td>${r.total_studio_ink_mm2.toFixed(1)}</td>
+    `;
+    tr.appendChild(tdChips);
+    tr.onclick = async () => {
+      document.getElementById('ablation-modal').classList.remove('open');
+      if (state.trackId !== r.id) {
+        document.getElementById('track-select').value = r.id;
+        await loadTrack(r.id);
+      }
+    };
+    tb.appendChild(tr);
+  }
+  body.innerHTML = '';
+  body.appendChild(tbl);
+}
+
+document.getElementById('btn-ablation').addEventListener('click', () => {
+  document.getElementById('ablation-modal').classList.add('open');
+  loadAblationTable();
+});
+document.getElementById('btn-ab-refresh').addEventListener('click', loadAblationTable);
+document.getElementById('btn-ab-close').addEventListener('click', () => {
+  document.getElementById('ablation-modal').classList.remove('open');
+});
+document.getElementById('ablation-modal').addEventListener('click', e => {
+  if (e.target.id === 'ablation-modal') e.target.classList.remove('open');
+});
+
+// =========================================================================
+// Scroll-Agnostic Branding & 4-Metric Iteration Scorecard
+// =========================================================================
+function updateScrollBranding() {
+  const sc = state.manifest?.scroll || 'Scroll';
+  document.getElementById('brand-scroll').textContent = sc;
+  document.title = `${sc} — Surface Fit & Studio Ink Workbench`;
+}
+
+function updateScorecard() {
+  const sc = state.manifest?.scorecard;
+  if (!sc) return;
+  document.getElementById('sc-ink-val').textContent = `${sc.total_ink_cm2.toFixed(2)} cm²`;
+  document.getElementById('sc-ink-sub').textContent = `${sc.n_studio_scored} scored`;
+  document.getElementById('sc-cov-val').textContent = `${sc.top422_area_cm2.toFixed(0)} / ${sc.total_area_cm2.toFixed(0)} cm²`;
+  document.getElementById('sc-cov-sub').textContent = `${sc.mean_mm2_per_cube.toFixed(1)} mm²/cube`;
+  document.getElementById('sc-cont-val').textContent = `${sc.top_sheet_cm2.toFixed(2)} cm² (${sc.top_sheet_cubes}c)`;
+  document.getElementById('sc-cont-sub').textContent = sc.top_sheet_id ? sc.top_sheet_id.replace('feuille_', 'f') : 'top sheet';
+  document.getElementById('sc-pur-val').textContent = `${sc.purity_pct.toFixed(1)}%`;
+  document.getElementById('sc-pur-sub').textContent = `${sc.n_pure}/${sc.n_feuilles} clean`;
+}
+
+document.getElementById('sc-ink-card').addEventListener('click', openInkGallery);
+document.getElementById('sc-cont-card').addEventListener('click', () => {
+  const topId = state.manifest?.scorecard?.top_sheet_id;
+  if (topId) selectSingleFeuille(topId);
+});
+
+// =========================================================================
+// First-Letters Ink Gallery / Leaderboard Modal
+// =========================================================================
+function openInkGallery() {
+  document.getElementById('gallery-modal').classList.add('open');
+  renderInkGallery();
+}
+
+function renderInkGallery() {
+  const grid = document.getElementById('gal-grid');
+  if (!state.manifest) { grid.textContent = 'No track loaded.'; return; }
+  const mode = document.getElementById('gal-sort').value;
+  document.getElementById('gal-title').textContent =
+    `First-Letters Ink Gallery · ${state.manifest.label} (${state.manifest.n_studio_scored} Studio scored)`;
+
+  const sheets = [...state.manifest.feuilles].filter(f => f.has_studio || f.has_unwrap);
+  if (mode === 'p99') sheets.sort((a, b) => (b.studio_p99 - a.studio_p99) || (b.studio_ink_mm2 - a.studio_ink_mm2));
+  else if (mode === 'area') sheets.sort((a, b) => b.area_mm2 - a.area_mm2);
+  else sheets.sort((a, b) => (b.studio_ink_mm2 - a.studio_ink_mm2) || (b.studio_p99 - a.studio_p99) || (b.area_mm2 - a.area_mm2));
+
+  grid.innerHTML = '';
+  const top = sheets.slice(0, 60);
+  if (top.length === 0) {
+    grid.innerHTML = '<div style="color:var(--muted); padding:16px;">No CT or Studio overlays available yet for this track.</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const verQ = encodeURIComponent(state.manifest.studio_updated_utc || '0');
+  const thr = state.inkThresh.toFixed(2);
+  top.forEach((f, idx) => {
+    const tile = document.createElement('div');
+    tile.className = 'gal-tile';
+    const thumbUrl = `/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(f.id)}/thumb_overlay.png?size=360&thresh=${thr}&v=turbo2_${verQ}`;
+    const inkTxt = f.has_studio
+      ? `<span style="color:#fb923c">${f.studio_ink_mm2.toFixed(1)} mm²</span>`
+      : `<span style="color:var(--muted)">pending</span>`;
+    tile.innerHTML = `
+      <img class="gal-thumb" loading="lazy" src="${thumbUrl}" alt="${f.id}" />
+      <div class="gal-meta">
+        <div class="gal-top"><span>#${idx + 1} ${f.id}</span>${inkTxt}</div>
+        <div style="display:flex; justify-content:space-between; color:var(--muted);">
+          <span>${f.area_cm2.toFixed(2)} cm² (${f.n_cubes}c)</span>
+          <span>${f.has_studio ? 'p99 ' + f.studio_p99.toFixed(2) : 'CT only'}</span>
+        </div>
+      </div>
+    `;
+    tile.onclick = () => {
+      document.getElementById('gallery-modal').classList.remove('open');
+      selectSingleFeuille(f.id);
+    };
+    frag.appendChild(tile);
+  });
+  grid.appendChild(frag);
+}
+
+document.getElementById('btn-ink-gallery').addEventListener('click', openInkGallery);
+document.getElementById('gal-sort').addEventListener('change', renderInkGallery);
+document.getElementById('btn-gal-close').addEventListener('click', () => {
+  document.getElementById('gallery-modal').classList.remove('open');
+});
+document.getElementById('gallery-modal').addEventListener('click', e => {
+  if (e.target.id === 'gallery-modal') e.target.classList.remove('open');
+});
+
+// =========================================================================
+// Click-to-Pin Weakness Triage (3D Markers + Drawer + Persistence)
+// =========================================================================
+const PIN_HEX = {
+  absent_fit: 0xef4444,
+  bent_region: 0xf97316,
+  sheet_jump: 0xd946ef,
+  broken_ink_column: 0xfacc15,
+  crust_bleed: 0x3b82f6,
+  other: 0x94a3b8,
+};
+
+function setDropPinMode(on) {
+  dropPinMode = Boolean(on);
+  document.getElementById('btn-drop-pin').classList.toggle('pin-on', dropPinMode);
+  document.getElementById('btn-2d-pin').classList.toggle('pin-on', dropPinMode);
+  glCanvas.style.cursor = dropPinMode ? 'crosshair' : '';
+}
+document.getElementById('btn-drop-pin').addEventListener('click', () => setDropPinMode(!dropPinMode));
+document.getElementById('btn-2d-pin').addEventListener('click', () => setDropPinMode(!dropPinMode));
+
+function openPinPopover(xyz, feuilleId, source = '3d', defaultCat = 'absent_fit') {
+  pendingPin = {
+    xyz: xyz.map(v => Math.round(v * 10) / 10),
+    feuille_id: feuilleId || null,
+    source,
+    category: defaultCat,
+  };
+  document.getElementById('pp-coords').textContent =
+    `L0 (X=${Math.round(xyz[0])}, Y=${Math.round(xyz[1])}, Z=${Math.round(xyz[2])})` +
+    (feuilleId ? ` · ${feuilleId}` : '') + ` · ${state.trackId}`;
+  for (const b of document.querySelectorAll('#pp-cats button')) {
+    b.classList.toggle('active', b.dataset.cat === defaultCat);
+  }
+  document.getElementById('pp-note').value = '';
+  document.getElementById('pin-popover').classList.add('open');
+  document.getElementById('pp-note').focus();
+}
+
+document.getElementById('pp-cats').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn || !pendingPin) return;
+  pendingPin.category = btn.dataset.cat;
+  for (const b of document.querySelectorAll('#pp-cats button')) b.classList.remove('active');
+  btn.classList.add('active');
+});
+document.getElementById('btn-pp-cancel').addEventListener('click', () => {
+  document.getElementById('pin-popover').classList.remove('open');
+  pendingPin = null;
+});
+document.getElementById('btn-pp-slice').addEventListener('click', () => {
+  if (!pendingPin) return;
+  const [x, y, z] = pendingPin.xyz;
+  document.getElementById('pin-popover').classList.remove('open');
+  openSliceInspector(x, y, z, pendingPin.feuille_id || 'Pin preview');
+});
+document.getElementById('btn-pp-save').addEventListener('click', async () => {
+  if (!pendingPin) return;
+  const payload = {
+    track_id: state.trackId || '',
+    scroll: state.manifest?.scroll || '',
+    feuille_id: pendingPin.feuille_id,
+    xyz: pendingPin.xyz,
+    category: pendingPin.category,
+    note: document.getElementById('pp-note').value.trim(),
+    source: pendingPin.source,
+  };
+  const res = await fetch('/api/pins', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (res.ok) {
+    document.getElementById('pin-popover').classList.remove('open');
+    pendingPin = null;
+    await loadPins();
+  }
+});
+
+async function loadPins() {
+  try {
+    const res = await fetch('/api/pins');
+    const data = await res.json();
+    allPins = data.pins || [];
+    document.getElementById('pins-count').textContent = String(allPins.length);
+    render3DPins();
+    renderPinsDrawer();
+  } catch (e) { /* silent */ }
+}
+
+function render3DPins() {
+  if (pinMarkersGroup) {
+    scene.remove(pinMarkersGroup);
+    pinMarkersGroup.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
+    pinMarkersGroup = null;
+  }
+  pinMarkerMeshes = [];
+  const active = allPins.filter(p => !state.trackId || p.track_id === state.trackId);
+  if (active.length === 0) return;
+
+  pinMarkersGroup = new THREE.Group();
+  const radius = Math.max(28, state.bboxMax.distanceTo(state.bboxMin) * 0.0085);
+  for (const p of active) {
+    const hex = PIN_HEX[p.category] || PIN_HEX.other;
+    const sphere = new THREE.Mesh(
+      new THREE.SphereGeometry(radius, 14, 14),
+      new THREE.MeshBasicMaterial({ color: hex })
+    );
+    sphere.position.set(p.xyz[0], p.xyz[1], p.xyz[2]);
+    sphere.userData.pin = p;
+    pinMarkersGroup.add(sphere);
+    pinMarkerMeshes.push(sphere);
+
+    const halo = new THREE.Mesh(
+      new THREE.SphereGeometry(radius * 1.75, 12, 12),
+      new THREE.MeshBasicMaterial({ color: hex, transparent: true, opacity: 0.28, wireframe: true })
+    );
+    halo.position.copy(sphere.position);
+    pinMarkersGroup.add(halo);
+  }
+  scene.add(pinMarkersGroup);
+}
+
+function renderPinsDrawer() {
+  const listEl = document.getElementById('pins-list');
+  const scope = document.getElementById('pins-scope').value;
+  const shown = scope === 'all' ? allPins : allPins.filter(p => p.track_id === state.trackId);
+  listEl.innerHTML = '';
+  if (shown.length === 0) {
+    listEl.innerHTML = '<div style="color:var(--muted); padding:10px;">No pins yet. Enable <strong>Drop Pin</strong> and click any 3D surface, weak cube, or 2D unwrap point.</div>';
+    return;
+  }
+  for (const p of [...shown].reverse()) {
+    const div = document.createElement('div');
+    div.className = 'pin-item';
+    div.innerHTML = `
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <span class="pin-cat ${p.category}">${p.category}</span>
+        <span style="font-size:10px; color:var(--muted);">${p.track_id}${p.feuille_id ? ' · ' + p.feuille_id.replace('feuille_', 'f') : ''}</span>
+      </div>
+      <div style="font-size:11px; color:#93c5fd;">X=${Math.round(p.xyz[0])} Y=${Math.round(p.xyz[1])} Z=${Math.round(p.xyz[2])}</div>
+      ${p.note ? `<div style="font-size:11px; color:#e2e8f0;">${p.note.replace(/</g, '&lt;')}</div>` : ''}
+      <div class="row" style="margin-top:2px;">
+        <button class="accent" data-act="slice">Slice</button>
+        <button data-act="fly">Fly</button>
+        <button data-act="del" style="margin-left:auto;">Del</button>
+      </div>
+    `;
+    div.querySelector('[data-act="slice"]').onclick = () =>
+      openSliceInspector(p.xyz[0], p.xyz[1], p.xyz[2], `${p.category}: ${p.note || p.id}`);
+    div.querySelector('[data-act="fly"]').onclick = () => {
+      const pt = new THREE.Vector3(p.xyz[0], p.xyz[1], p.xyz[2]);
+      const d = new THREE.Vector3(380, 380, 380);
+      setCameraPreset('frame068', pt.clone().sub(d), pt.clone().add(d));
+    };
+    div.querySelector('[data-act="del"]').onclick = async () => {
+      await fetch(`/api/pins/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+      await loadPins();
+    };
+    listEl.appendChild(div);
+  }
+}
+
+document.getElementById('btn-pins-drawer').addEventListener('click', () => {
+  document.getElementById('pins-drawer').classList.toggle('open');
+  renderPinsDrawer();
+});
+document.getElementById('btn-pins-close').addEventListener('click', () => {
+  document.getElementById('pins-drawer').classList.remove('open');
+});
+document.getElementById('pins-scope').addEventListener('change', renderPinsDrawer);
+document.getElementById('btn-pins-export').addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify({ schema_version: 1, pins: allPins }, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${(state.manifest?.scroll || 'scroll').toLowerCase()}_weakness_pins.json`;
+  a.click();
+});
+
+// =========================================================================
+// Live CT + atlas-mini-h Band 3-Panel Slice Inspector
+// =========================================================================
+const sliceState = { x: 0, y: 0, z: 0, plane: 'xy', size: 512, label: '' };
+
+function openSliceInspector(x, y, z, label = '') {
+  sliceState.x = Math.round(x);
+  sliceState.y = Math.round(y);
+  sliceState.z = Math.round(z);
+  sliceState.label = label;
+  document.getElementById('slice-modal').classList.add('open');
+  refreshSliceImage();
+}
+
+async function refreshSliceImage() {
+  const { x, y, z, plane, size, label } = sliceState;
+  document.getElementById('slice-title').textContent =
+    `Live CT + Band Slice (${plane.toUpperCase()}) @ X=${x} Y=${y} Z=${z}` + (label ? ` · ${label}` : '');
+  const statusEl = document.getElementById('slice-status');
+  statusEl.textContent = 'Fetching CT + Band slice…';
+  const url = `/api/slice?track=${encodeURIComponent(state.trackId || '')}&x=${x}&y=${y}&z=${z}&plane=${plane}&size=${size}&t=${Date.now()}`;
+  try {
+    const res = await fetch(url);
+    if (!res.ok) { statusEl.textContent = `Slice error (${res.status})`; return; }
+    const hasCt = res.headers.get('X-Slice-Has-CT') === '1';
+    const hasBd = res.headers.get('X-Slice-Has-Band') === '1';
+    const blob = await res.blob();
+    const img = document.getElementById('slice-img');
+    if (img.dataset.objUrl) URL.revokeObjectURL(img.dataset.objUrl);
+    const objUrl = URL.createObjectURL(blob);
+    img.dataset.objUrl = objUrl;
+    img.src = objUrl;
+    statusEl.textContent = `CT: ${hasCt ? 'OK' : 'unavailable'} · Band: ${hasBd ? 'OK' : 'unavailable'}`;
+  } catch (e) {
+    statusEl.textContent = 'Error loading slice: ' + e;
+  }
+}
+
+document.getElementById('btn-slice-center').addEventListener('click', () => {
+  const c = new THREE.Vector3().addVectors(state.bboxMin, state.bboxMax).multiplyScalar(0.5);
+  openSliceInspector(c.x, c.y, c.z, 'Volume Center');
+});
+document.getElementById('slice-plane-group').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  for (const b of document.querySelectorAll('#slice-plane-group button')) b.classList.remove('active');
+  btn.classList.add('active');
+  sliceState.plane = btn.dataset.plane;
+  refreshSliceImage();
+});
+document.getElementById('slice-step-group').addEventListener('click', e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  const d = Number(btn.dataset.step);
+  if (sliceState.plane === 'xy') sliceState.z += d;
+  else if (sliceState.plane === 'xz') sliceState.y += d;
+  else sliceState.x += d;
+  refreshSliceImage();
+});
+document.getElementById('slice-size').addEventListener('change', e => {
+  sliceState.size = Number(e.target.value);
+  refreshSliceImage();
+});
+document.getElementById('btn-slice-pin').addEventListener('click', () => {
+  document.getElementById('slice-modal').classList.remove('open');
+  openPinPopover([sliceState.x, sliceState.y, sliceState.z], state.selectedFid, 'slice', 'absent_fit');
+});
+document.getElementById('btn-slice-close').addEventListener('click', () => {
+  document.getElementById('slice-modal').classList.remove('open');
+});
+document.getElementById('slice-modal').addEventListener('click', e => {
+  if (e.target.id === 'slice-modal') e.target.classList.remove('open');
+});
+
+// =========================================================================
+// Draggable Pane Dividers (Left Sidebar <-> 3D <-> 2D Flattened Papyrus)
+// + 1-Click Expand / Restore 2D Toggle (localStorage Persisted)
+// =========================================================================
+const appEl = document.getElementById('app');
+const DEFAULT_SIDEBAR_W = 300;
+const DEFAULT_INSPECTOR_W = 500;
+let paneSidebarW = DEFAULT_SIDEBAR_W;
+let paneInspectorW = DEFAULT_INSPECTOR_W;
+let is2DExpanded = false;
+let savedInspectorBeforeExpand = DEFAULT_INSPECTOR_W;
+
+function applyPaneWidths(sidebarW, inspectorW, refit2d = false) {
+  const vw = Math.max(800, window.innerWidth);
+  paneSidebarW = Math.round(Math.min(Math.min(520, vw * 0.38), Math.max(200, sidebarW)));
+  const maxInsp = Math.max(320, Math.min(vw * 0.78, vw - paneSidebarW - 220));
+  paneInspectorW = Math.round(Math.min(maxInsp, Math.max(260, inspectorW)));
+  appEl.style.setProperty('--sidebar-w', `${paneSidebarW}px`);
+  appEl.style.setProperty('--inspector-w', `${paneInspectorW}px`);
+  resizeGL();
+  if (refit2d) fit2D();
+  else render2D();
+}
+
+function initPaneLayout() {
+  try {
+    const sw = Number(localStorage.getItem('dash_sidebar_w'));
+    const iw = Number(localStorage.getItem('dash_inspector_w'));
+    applyPaneWidths(
+      Number.isFinite(sw) && sw >= 200 ? sw : DEFAULT_SIDEBAR_W,
+      Number.isFinite(iw) && iw >= 260 ? iw : DEFAULT_INSPECTOR_W,
+      false
+    );
+  } catch (e) {
+    applyPaneWidths(DEFAULT_SIDEBAR_W, DEFAULT_INSPECTOR_W, false);
+  }
+}
+
+function bindSplitter(el, side) {
+  el.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    el.classList.add('dragging');
+    el.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    const startSw = paneSidebarW;
+    const startIw = paneInspectorW;
+
+    const onMove = ev => {
+      const dx = ev.clientX - startX;
+      if (side === 'left') {
+        applyPaneWidths(startSw + dx, paneInspectorW, false);
+      } else {
+        is2DExpanded = false;
+        document.getElementById('btn-2d-expand').textContent = 'Expand 2D';
+        applyPaneWidths(paneSidebarW, startIw - dx, false);
+      }
+    };
+    const onUp = ev => {
+      el.classList.remove('dragging');
+      try { el.releasePointerCapture(ev.pointerId); } catch (_) {}
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      try {
+        localStorage.setItem('dash_sidebar_w', String(paneSidebarW));
+        localStorage.setItem('dash_inspector_w', String(paneInspectorW));
+      } catch (_) {}
+      resizeGL();
+      fit2D();
+    };
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+  });
+
+  el.addEventListener('dblclick', () => {
+    if (side === 'left') {
+      applyPaneWidths(DEFAULT_SIDEBAR_W, paneInspectorW, true);
+      try { localStorage.setItem('dash_sidebar_w', String(paneSidebarW)); } catch (_) {}
+    } else {
+      is2DExpanded = false;
+      document.getElementById('btn-2d-expand').textContent = 'Expand 2D';
+      applyPaneWidths(paneSidebarW, DEFAULT_INSPECTOR_W, true);
+      try { localStorage.setItem('dash_inspector_w', String(paneInspectorW)); } catch (_) {}
+    }
+  });
+}
+
+bindSplitter(document.getElementById('splitter-left'), 'left');
+bindSplitter(document.getElementById('splitter-right'), 'right');
+document.getElementById('btn-2d-expand').addEventListener('click', e => {
+  appEl.classList.remove('inspector-hidden');
+  if (!is2DExpanded) {
+    savedInspectorBeforeExpand = paneInspectorW;
+    const targetW = Math.round(window.innerWidth * 0.72);
+    applyPaneWidths(paneSidebarW, targetW, true);
+    is2DExpanded = true;
+    e.target.textContent = 'Restore 2D';
+  } else {
+    applyPaneWidths(paneSidebarW, savedInspectorBeforeExpand, true);
+    is2DExpanded = false;
+    e.target.textContent = 'Expand 2D';
+  }
+});
+window.addEventListener('resize', () => applyPaneWidths(paneSidebarW, paneInspectorW, false));
+initPaneLayout();
+
+// =========================================================================
+// Boot
+// =========================================================================
+async function boot() {
+  const res = await fetch('/api/tracks');
+  const data = await res.json();
+  state.tracks = data.tracks || [];
+  const sel = document.getElementById('track-select');
+  sel.innerHTML = '';
+  for (const t of state.tracks) {
+    const opt = document.createElement('option');
+    opt.value = t.id;
+    opt.textContent = formatTrackOption(t);
+    sel.appendChild(opt);
+  }
+  if (state.tracks.length > 0) {
+    // Prefer the highest-priority track that already has Studio Ink scores!
+    const initialTrack = state.tracks.find(t => t.n_studio_scored > 0) || state.tracks[0];
+    sel.value = initialTrack.id;
+    await loadTrack(initialTrack.id);
+  } else {
+    setLoading('No Stage 2 export tracks found under --runs-dir.');
+  }
+}
+boot().catch(err => setLoading('Error loading dashboard: ' + err));
+</script>
+</body>
+</html>

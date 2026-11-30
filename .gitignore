@@ -1,0 +1,45 @@
+# Third-party clones, runtime outputs, datasets, weights, environments
+repos/
+runs/
+datasets/
+weights/
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+
+# Secrets & credentials
+*.pem
+*key*
+.env
+.env.*
+
+# Heavy binary, media, and scientific volume/mesh/model files
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.mov
+*.tif
+*.tiff
+*.ply
+*.obj
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.zarr/
+*.npz
+*.npy
+
+# Raw evidence dumps (keep only clean research & verification docs/scripts)
+evidence/scroll/
+evidence/discord/*
+!evidence/discord/findings.md
+evidence/verify/*
+!evidence/verify/final_report.md
+!evidence/verify/checklist.md
+!evidence/verify/verify_tifxyz.py
+!evidence/verify/verify_stage1_adversarial.py

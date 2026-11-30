@@ -1,0 +1,1084 @@
+"""Conflict-free cross-cube raccord stitcher -> assembled global `feuilles`.
+
+Matches per-cube extracted fragments across every face-adjacent cube pair
+(sharing a 2*halo = 64-vx overlap zone [-halo, +halo] across their common face):
+  1. Parallel (`--jobs N`) KDTree mutual nearest neighbors in each shared overlap strip
+     with lazy `.npz` face-strip loading (~30-100x faster on 64-core GH200!):
+     - median & 75th-percentile symmetric distance <= tol_vx (default 4.0 vx)
+     - mean |n_A · n_B| >= min_normal_dot (default 0.90)
+     - minimum overlap support (>= min_matched_voxels, default 120, and
+       >= min_overlap_recall, default 0.25, on the smaller border strip)
+  2. Optional Stage 1B 2-vx Embedding Seam Oracle integration:
+     - `--dump-candidates <json>`: exports all geometrically passing cross-cube
+       candidate seams (`seam_id`, `midpoint_xyz`, `points_a_xyz`, `points_b_xyz`
+       within ±48 vx of midpoint) for `score_seams_embed.py` (centered 128^3 GPU
+       embedding oracle).
+     - `--embed-seams <json>`: ingests `seam_embed_scores.json` (`embed_dist`,
+       `embed_prob`, `status`), rejecting sheet-skip seams (`embed_dist > max_embed_dist`,
+       default 1.8) and boosting confident same-sheet seams (`embed_dist < boost_embed_dist`,
+       default 0.8) BEFORE 1-to-1 mutual-best reciprocity and Union-Find ordering!
+  3. 1-to-1 mutual-best-match reciprocity per shared face (rejects 1-to-2 merges).
+  4. Control-loop global assembly (descending-score Union-Find):
+     - Constraint A: Hard same-cube normal-stacking cannot-link check.
+     - Constraint B: Cross-face contradictory parallel-offset seam check.
+     - Constraint C: Indirect reciprocal partner conflict check.
+  5. Spanning-tree BFS normal orientation propagation across every `feuille`
+     so all constituent fragments share a globally consistent outward normal sign.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import time
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+
+# Positive neighbor offsets so each undirected shared face is visited once
+POS_FACES = (
+    ((1, 0, 0), "+Z", "-Z"),
+    ((0, 1, 0), "+Y", "-Y"),
+    ((0, 0, 1), "+X", "-X"),
+)
+
+
+def _init_single_thread_blas() -> None:
+    """Prevent BLAS/OpenMP thread oversubscription inside ProcessPoolExecutor workers."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    try:
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(limits=1)
+    except Exception:
+        pass
+
+
+def _decode_normals(nrm_i8: np.ndarray) -> np.ndarray:
+    n = nrm_i8.astype(np.float32) / 127.0
+    l = np.linalg.norm(n, axis=1, keepdims=True)
+    return n / np.maximum(l, 1e-6)
+
+
+def _sample_points_near_midpoint(
+    pos: np.ndarray,
+    midpoint: np.ndarray,
+    half_win: float = 48.0,
+    max_pts: int = 64,
+) -> List[List[float]]:
+    """Select up to `max_pts` spatially well-distributed L0 (x, y, z) points within
+    `±half_win` voxels of `midpoint` along every axis (fits cleanly in 128^3 window)."""
+    if len(pos) == 0:
+        return []
+    in_win = np.all(np.abs(pos - midpoint[None, :]) <= half_win, axis=1)
+    pts = pos[in_win]
+    if len(pts) == 0:
+        d2 = np.sum((pos - midpoint[None, :]) ** 2, axis=1)
+        order = np.argsort(d2)[: min(max_pts, len(pos))]
+        pts = pos[order]
+    elif len(pts) > max_pts:
+        key = (
+            np.floor(pts[:, 2] / 4.0) * 1e6
+            + np.floor(pts[:, 1] / 4.0) * 1e3
+            + np.floor(pts[:, 0] / 4.0)
+        )
+        order = np.argsort(key)
+        idx = np.linspace(0, len(pts) - 1, max_pts, dtype=np.int32)
+        pts = pts[order[idx]]
+    return [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)] for p in pts]
+
+
+def _score_face_pair(
+    pos_a: np.ndarray,
+    nrm_a: np.ndarray,
+    wt_a: np.ndarray,
+    tree_a: cKDTree,
+    pos_b: np.ndarray,
+    nrm_b: np.ndarray,
+    wt_b: np.ndarray,
+    tree_b: cKDTree,
+    tol_vx: float,
+    min_normal_dot: float,
+    min_matched_voxels: int,
+    min_overlap_recall: float,
+    search_gate: float,
+    corner_min_voxels: int = 50,
+    collect_geometry: bool = False,
+) -> Tuple[Dict[str, Any] | None, bool, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Score candidate fragment pair (A, B) across a shared overlap strip."""
+    d_ab, nn_ab = tree_b.query(pos_a, distance_upper_bound=search_gate)
+    valid_a = nn_ab < len(pos_b)
+    if not np.any(valid_a):
+        return None, False, None, None
+
+    d_ba, nn_ba = tree_a.query(pos_b, distance_upper_bound=search_gate)
+    ia_cand = np.flatnonzero(valid_a)
+    ib_cand = nn_ab[ia_cand]
+    mutual_mask = nn_ba[ib_cand] == ia_cand
+    if not np.any(mutual_mask):
+        return None, False, None, None
+
+    ia = ia_cand[mutual_mask]
+    ib = ib_cand[mutual_mask]
+    dists = d_ab[ia]
+    dots = np.sum(nrm_a[ia] * nrm_b[ib], axis=1)
+    abs_dots = np.abs(dots)
+    w_pair = np.minimum(wt_a[ia].astype(np.int32), wt_b[ib].astype(np.int32))
+
+    diff = pos_b[ib] - pos_a[ia]
+    n_disp = np.abs(np.sum(diff * nrm_a[ia], axis=1))
+    lat_disp = np.sqrt(np.maximum(dists * dists - n_disp * n_disp, 0.0))
+
+    par_mask = (abs_dots >= 0.80) & (lat_disp <= max(3.0, 0.75 * tol_vx)) & (n_disp > tol_vx)
+    par_voxels = int(w_pair[par_mask].sum())
+    total_a = int(wt_a.sum())
+    total_b = int(wt_b.sum())
+    min_border = max(min(total_a, total_b), 1)
+    is_contradiction = (
+        par_voxels >= max(min_matched_voxels // 2, 40)
+        and (par_voxels / min_border) >= 0.15
+        and float(np.median(dists)) > tol_vx
+    )
+
+    med_dist = float(np.median(dists))
+    p75_dist = float(np.percentile(dists, 75))
+    mean_abs_dot = float(abs_dots.mean())
+
+    in_tol = (dists <= tol_vx) & (abs_dots >= min_normal_dot * 0.92)
+    matched_voxels = int(w_pair[in_tol].sum())
+    recall = float(matched_voxels) / float(min_border)
+
+    std_ok = (
+        med_dist <= tol_vx
+        and p75_dist <= tol_vx
+        and mean_abs_dot >= min_normal_dot
+        and matched_voxels >= min_matched_voxels
+        and recall >= min_overlap_recall
+    )
+    corner_ok = (
+        (not std_ok)
+        and corner_min_voxels > 0
+        and corner_min_voxels < min_matched_voxels
+        and med_dist <= min(2.5, 0.75 * tol_vx)
+        and p75_dist <= min(3.0, tol_vx)
+        and mean_abs_dot >= max(min_normal_dot, 0.93)
+        and matched_voxels >= corner_min_voxels
+        and recall >= max(0.20, min_overlap_recall * 0.80)
+    )
+
+    if std_ok or corner_ok:
+        ia_m = ia[in_tol]
+        ib_m = ib[in_tol]
+        sign_ab = 1 if float(dots[in_tol].mean()) >= 0.0 else -1
+        score = (matched_voxels * recall * mean_abs_dot) / (1.0 + med_dist)
+        res: Dict[str, Any] = {
+            "score": float(score),
+            "geom_score": float(score),
+            "median_dist_vx": round(med_dist, 4),
+            "p75_dist_vx": round(p75_dist, 4),
+            "mean_abs_dot": round(mean_abs_dot, 4),
+            "matched_voxels": int(matched_voxels),
+            "overlap_recall": round(recall, 4),
+            "sign_ab": int(sign_ab),
+            "is_corner": bool(corner_ok),
+        }
+        if collect_geometry:
+            mids = 0.5 * (pos_a[ia_m] + pos_b[ib_m])
+            mid_xyz = np.median(mids, axis=0).astype(np.float32)
+            res["_midpoint_xyz"] = mid_xyz
+        return res, False, ia_m, ib_m
+    return None, is_contradiction, None, None
+
+
+def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
+    """Evaluate all overlapping fragment pairs across one shared cube face lazily.
+
+    Runs independently per shared face so ProcessPoolExecutor scales linearly
+    across 64 CPU cores with bit-exact deterministic ordering.
+    """
+    cid_a = tuple(job["cid_a"])
+    cid_b = tuple(job["cid_b"])
+    fa_name = job["fa_name"]
+    fb_name = job["fb_name"]
+    frags_a: List[Tuple[int, int]] = job["frags_a"]  # (fid_a, ua)
+    frags_b: List[Tuple[int, int]] = job["frags_b"]  # (fid_b, ub)
+    tol_vx = float(job["tol_vx"])
+    min_normal_dot = float(job["min_normal_dot"])
+    min_matched_voxels = int(job["min_matched_voxels"])
+    min_overlap_recall = float(job["min_overlap_recall"])
+    search_gate = float(job["search_gate"])
+    corner_min_voxels = int(job["corner_min_voxels"])
+    allow_one_to_many = bool(job["allow_one_to_many"])
+    max_strip_overlap = float(job["max_strip_overlap"])
+    cl_a_set: Set[Tuple[int, int]] = set(job["cl_a_pairs"])
+    cl_b_set: Set[Tuple[int, int]] = set(job["cl_b_pairs"])
+    want_dump = bool(job["want_dump"])
+    embed_scores_face: Optional[Dict[str, Dict[str, Any]]] = job["embed_scores_face"]
+    max_embed_dist = float(job["max_embed_dist"])
+    boost_embed_dist = float(job["boost_embed_dist"])
+
+    contra_pairs: List[Tuple[int, int]] = []
+    dumped: List[Dict[str, Any]] = []
+    face_matches: List[Tuple[int, int, Dict[str, Any], np.ndarray, np.ndarray]] = []
+    n_embed_scored = 0
+    n_embed_rejected = 0
+    n_embed_boosted = 0
+
+    # Lazy .npz reads: only decompress strip arrays for THIS face!
+    with np.load(job["file_a"], allow_pickle=False) as da, np.load(job["file_b"], allow_pickle=False) as db:
+        # Load strips + AABBs first; build KDTrees lazily only for fragments that overlap at least 1 partner
+        list_a: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for fid_a, ua in frags_a:
+            pos = da[f"f{fid_a}_strip_{fa_name}_pos"]
+            if len(pos) == 0:
+                continue
+            nrm = _decode_normals(da[f"f{fid_a}_strip_{fa_name}_nrm"])
+            wt = da[f"f{fid_a}_strip_{fa_name}_wt"]
+            list_a.append((fid_a, ua, pos, nrm, wt, pos.min(axis=0), pos.max(axis=0)))
+
+        list_b: List[Tuple[int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for fid_b, ub in frags_b:
+            pos = db[f"f{fid_b}_strip_{fb_name}_pos"]
+            if len(pos) == 0:
+                continue
+            nrm = _decode_normals(db[f"f{fid_b}_strip_{fb_name}_nrm"])
+            wt = db[f"f{fid_b}_strip_{fb_name}_wt"]
+            list_b.append((fid_b, ub, pos, nrm, wt, pos.min(axis=0), pos.max(axis=0)))
+
+        if not list_a or not list_b:
+            return {
+                "edges": [],
+                "partners": [],
+                "contra_pairs": [],
+                "dumped": [],
+                "embed_counts": (0, 0, 0),
+                "n_one_to_many": 0,
+            }
+
+        # Vectorized AABB overlap prefilter (eliminates 95%+ of non-overlapping pairs in <1 ms!)
+        mina_arr = np.stack([x[5] for x in list_a], axis=0)  # (Na, 3)
+        maxa_arr = np.stack([x[6] for x in list_a], axis=0)
+        minb_arr = np.stack([x[5] for x in list_b], axis=0)  # (Nb, 3)
+        maxb_arr = np.stack([x[6] for x in list_b], axis=0)
+
+        ov = (
+            (mina_arr[:, None, 0] <= maxb_arr[None, :, 0] + search_gate)
+            & (minb_arr[None, :, 0] <= maxa_arr[:, None, 0] + search_gate)
+            & (mina_arr[:, None, 1] <= maxb_arr[None, :, 1] + search_gate)
+            & (minb_arr[None, :, 1] <= maxa_arr[:, None, 1] + search_gate)
+            & (mina_arr[:, None, 2] <= maxb_arr[None, :, 2] + search_gate)
+            & (minb_arr[None, :, 2] <= maxa_arr[:, None, 2] + search_gate)
+        )
+        ov_ia, ov_ib = np.nonzero(ov)
+        if len(ov_ia) == 0:
+            return {
+                "edges": [],
+                "partners": [],
+                "contra_pairs": [],
+                "dumped": [],
+                "embed_counts": (0, 0, 0),
+                "n_one_to_many": 0,
+            }
+
+        trees_a: Dict[int, cKDTree] = {}
+        trees_b: Dict[int, cKDTree] = {}
+
+        for idx_a, idx_b in zip(ov_ia.tolist(), ov_ib.tolist()):
+            fid_a, ua, pa, na, wa, _, _ = list_a[idx_a]
+            fid_b, ub, pb, nb, wb, _, _ = list_b[idx_b]
+            ta = trees_a.get(idx_a)
+            if ta is None:
+                ta = cKDTree(pa)
+                trees_a[idx_a] = ta
+            tb = trees_b.get(idx_b)
+            if tb is None:
+                tb = cKDTree(pb)
+                trees_b[idx_b] = tb
+
+            info, is_contra, ia_m, ib_m = _score_face_pair(
+                pa, na, wa, ta, pb, nb, wb, tb,
+                tol_vx=tol_vx,
+                min_normal_dot=min_normal_dot,
+                min_matched_voxels=min_matched_voxels,
+                min_overlap_recall=min_overlap_recall,
+                search_gate=search_gate,
+                corner_min_voxels=corner_min_voxels,
+                collect_geometry=want_dump,
+            )
+            if is_contra:
+                contra_pairs.append((ua, ub))
+            elif info is not None:
+                seam_id = (
+                    f"{cid_a[0]}_{cid_a[1]}_{cid_a[2]}:{fid_a}"
+                    f"__{cid_b[0]}_{cid_b[1]}_{cid_b[2]}:{fid_b}"
+                )
+                info["seam_id"] = seam_id
+
+                if want_dump:
+                    mid_xyz = info.pop("_midpoint_xyz")
+                    ca_key = f"f{fid_a}_core_pos"
+                    cb_key = f"f{fid_b}_core_pos"
+                    pts_a_src = da[ca_key] if ca_key in da.files else pa
+                    pts_b_src = db[cb_key] if cb_key in db.files else pb
+                    pts_a = _sample_points_near_midpoint(pts_a_src, mid_xyz, half_win=48.0, max_pts=64)
+                    pts_b = _sample_points_near_midpoint(pts_b_src, mid_xyz, half_win=48.0, max_pts=64)
+                    if len(pts_a) < 8:
+                        pts_a = _sample_points_near_midpoint(pa, mid_xyz, half_win=48.0, max_pts=64)
+                    if len(pts_b) < 8:
+                        pts_b = _sample_points_near_midpoint(pb, mid_xyz, half_win=48.0, max_pts=64)
+                    dumped.append(
+                        {
+                            "seam_id": seam_id,
+                            "u": int(ua),
+                            "v": int(ub),
+                            "cube_a": list(cid_a),
+                            "frag_a": int(fid_a),
+                            "cube_b": list(cid_b),
+                            "frag_b": int(fid_b),
+                            "face_a": fa_name,
+                            "face_b": fb_name,
+                            "geom_score": round(float(info["geom_score"]), 4),
+                            "median_dist_vx": info["median_dist_vx"],
+                            "p75_dist_vx": info["p75_dist_vx"],
+                            "mean_abs_dot": info["mean_abs_dot"],
+                            "matched_voxels": info["matched_voxels"],
+                            "overlap_recall": info["overlap_recall"],
+                            "midpoint_xyz": [round(float(v), 2) for v in mid_xyz.tolist()],
+                            "points_a_xyz": pts_a,
+                            "points_b_xyz": pts_b,
+                        }
+                    )
+
+                if embed_scores_face is not None:
+                    es = embed_scores_face.get(seam_id)
+                    if es is not None and es.get("status", "ok") == "ok":
+                        n_embed_scored += 1
+                        e_dist = float(es["embed_dist"])
+                        e_prob = float(es.get("embed_prob", np.exp(-0.5 * e_dist * e_dist)))
+                        info["embed_dist"] = round(e_dist, 4)
+                        info["embed_prob"] = round(e_prob, 4)
+                        eff_max_ed = min(1.2, max_embed_dist) if info.get("is_corner") else max_embed_dist
+                        if e_dist > eff_max_ed:
+                            n_embed_rejected += 1
+                            if e_dist > max_embed_dist:
+                                contra_pairs.append((ua, ub))
+                            continue
+                        if e_dist < boost_embed_dist:
+                            n_embed_boosted += 1
+                            info["score"] = float(info["geom_score"]) * (1.5 + e_prob)
+                        else:
+                            info["score"] = float(info["geom_score"]) * max(0.25, e_prob)
+
+                face_matches.append((ua, ub, info, ia_m, ib_m))
+
+    # Face edge selection: conflict-free spatially-disjoint 1-to-many (or legacy strict 1-to-1)
+    edges: List[Dict[str, Any]] = []
+    partners: List[Tuple[int, str, int]] = []
+    n_one_to_many = 0
+    if face_matches:
+        if allow_one_to_many:
+            face_matches.sort(key=lambda item: (-item[2]["score"], item[0], item[1]))
+            used_a: Dict[int, Set[int]] = {}
+            used_b: Dict[int, Set[int]] = {}
+            partners_a: Dict[int, List[int]] = {}
+            partners_b: Dict[int, List[int]] = {}
+
+            for ua, ub, info, ia_m, ib_m in face_matches:
+                pa_list = partners_a.get(ua)
+                if pa_list:
+                    # Reject if ub normal-stacks with any already-accepted partner of ua in Cube B
+                    if any((min(ub, ob), max(ub, ob)) in cl_b_set for ob in pa_list):
+                        continue
+                pb_list = partners_b.get(ub)
+                if pb_list:
+                    # Reject if ua normal-stacks with any already-accepted partner of ub in Cube A
+                    if any((min(ua, oa), max(ua, oa)) in cl_a_set for oa in pb_list):
+                        continue
+
+                ia_list = ia_m.tolist()
+                ib_list = ib_m.tolist()
+                ua_used = used_a.get(ua)
+                if ua_used and ia_list:
+                    ov_a = sum(1 for k in ia_list if k in ua_used) / float(len(ia_list))
+                    if ov_a > max_strip_overlap:
+                        continue
+                ub_used = used_b.get(ub)
+                if ub_used and ib_list:
+                    ov_b = sum(1 for k in ib_list if k in ub_used) / float(len(ib_list))
+                    if ov_b > max_strip_overlap:
+                        continue
+
+                # Safe spatially-disjoint non-conflicting match!
+                is_secondary = bool(pa_list or pb_list)
+                if is_secondary:
+                    # Require tighter geometric & oracle purity on secondary 1-to-many partners
+                    # so cracked halves stitch cleanly without ever pulling in a neighboring wrap!
+                    if (
+                        float(info["median_dist_vx"]) > min(2.5, 0.75 * tol_vx)
+                        or float(info["mean_abs_dot"]) < max(min_normal_dot, 0.93)
+                    ):
+                        continue
+                    if "embed_dist" in info and float(info["embed_dist"]) > min(1.2, max_embed_dist):
+                        continue
+                    n_one_to_many += 1
+                if not pa_list:
+                    partners.append((ua, fa_name, ub))
+                if not pb_list:
+                    partners.append((ub, fb_name, ua))
+                partners_a.setdefault(ua, []).append(ub)
+                partners_b.setdefault(ub, []).append(ua)
+                used_a.setdefault(ua, set()).update(ia_list)
+                used_b.setdefault(ub, set()).update(ib_list)
+                edges.append(
+                    {
+                        "u": ua,
+                        "v": ub,
+                        "cube_a": list(cid_a),
+                        "cube_b": list(cid_b),
+                        "face_a": fa_name,
+                        "face_b": fb_name,
+                        **info,
+                    }
+                )
+        else:
+            best_for_a: Dict[int, Tuple[float, int, Dict[str, Any]]] = {}
+            best_for_b: Dict[int, Tuple[float, int, Dict[str, Any]]] = {}
+            for ua, ub, info, _, _ in face_matches:
+                sc = info["score"]
+                if ua not in best_for_a or sc > best_for_a[ua][0]:
+                    best_for_a[ua] = (sc, ub, info)
+                if ub not in best_for_b or sc > best_for_b[ub][0]:
+                    best_for_b[ub] = (sc, ua, info)
+
+            for ua, (_, ub, info) in best_for_a.items():
+                if ub in best_for_b and best_for_b[ub][1] == ua:
+                    partners.append((ua, fa_name, ub))
+                    partners.append((ub, fb_name, ua))
+                    edges.append(
+                        {
+                            "u": ua,
+                            "v": ub,
+                            "cube_a": list(cid_a),
+                            "cube_b": list(cid_b),
+                            "face_a": fa_name,
+                            "face_b": fb_name,
+                            **info,
+                        }
+                    )
+
+    return {
+        "edges": edges,
+        "partners": partners,
+        "contra_pairs": contra_pairs,
+        "dumped": dumped,
+        "embed_counts": (n_embed_scored, n_embed_rejected, n_embed_boosted),
+        "n_one_to_many": n_one_to_many,
+    }
+
+
+def _load_embed_seam_scores(path: str | Path) -> Dict[str, Dict[str, Any]]:
+    """Load `seam_embed_scores.json` produced by `stage1b_embed/score_seams_embed.py`."""
+    with open(path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    raw = payload.get("scores", payload)
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if isinstance(v, dict):
+                out[str(k)] = v
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and "seam_id" in item:
+                out[str(item["seam_id"])] = item
+    return out
+
+
+def _group_embed_scores_by_face(
+    embed_scores: Dict[str, Dict[str, Any]]
+) -> Dict[Tuple[str, str], Dict[str, Dict[str, Any]]]:
+    """Group `seam_id` entries by `(cube_a_str, cube_b_str)` so each face worker
+    only pickles its own tiny score subset."""
+    grouped: Dict[Tuple[str, str], Dict[str, Dict[str, Any]]] = {}
+    for sid, val in embed_scores.items():
+        if "__" not in sid:
+            continue
+        left, right = sid.split("__", 1)
+        ca_s = left.split(":", 1)[0]
+        cb_s = right.split(":", 1)[0]
+        grouped.setdefault((ca_s, cb_s), {})[sid] = val
+    return grouped
+
+
+def stitch_extracted_cubes(
+    extract_dir: str | Path,
+    out_dir: str | Path,
+    tol_vx: float = 4.0,
+    min_normal_dot: float = 0.90,
+    min_matched_voxels: int = 120,
+    min_overlap_recall: float = 0.25,
+    search_gate: float = 12.0,
+    corner_min_voxels: int = 50,
+    allow_one_to_many: bool = True,
+    max_strip_overlap: float = 0.05,
+    min_cannot_link_hits: int = 12,
+    dump_candidates_path: Optional[str | Path] = None,
+    dump_min_feuille_area_mm2: float = 0.0,
+    embed_seams_path: Optional[str | Path] = None,
+    max_embed_dist: float = 1.8,
+    boost_embed_dist: float = 0.8,
+    workers: int = 1,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Assemble per-cube fragments into conflict-free global `feuilles`."""
+    t0 = time.perf_counter()
+    ext_p = Path(extract_dir)
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+
+    with open(ext_p / "extract_manifest.json", "r", encoding="utf-8") as f:
+        ext_manifest = json.load(f)
+
+    embed_scores = _load_embed_seam_scores(embed_seams_path) if embed_seams_path else None
+    embed_by_face = _group_embed_scores_by_face(embed_scores) if embed_scores is not None else None
+    if verbose and embed_scores is not None:
+        print(
+            f"[stitch] loaded {len(embed_scores)} Stage 1B seam embedding scores from {embed_seams_path}",
+            flush=True,
+        )
+
+    # 1. Index all non-empty cubes (read ONLY meta_json lazily — super fast!)
+    cube_files: Dict[Tuple[int, int, int], Path] = {}
+    cube_metas: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    frag_info: List[Dict[str, Any]] = []
+    cube_fid_to_uid: Dict[Tuple[Tuple[int, int, int], int], int] = {}
+
+    cannot_link_adj: Dict[int, Set[int]] = {}
+    face_contradictions: Dict[int, Set[int]] = {}
+
+    for rec in ext_manifest["cubes"]:
+        if rec["n_fragments"] <= 0:
+            continue
+        cid = tuple(int(v) for v in rec["cube_id"])
+        cpath = ext_p / rec["file"]
+        with np.load(cpath, allow_pickle=False) as d:
+            cmeta = json.loads(str(d["meta_json"]))
+        cube_files[cid] = cpath
+        cube_metas[cid] = cmeta
+        for fm in cmeta["fragments"]:
+            uid = len(frag_info)
+            fid = int(fm["frag_id"])
+            cube_fid_to_uid[(cid, fid)] = uid
+            frag_info.append(
+                {
+                    "uid": uid,
+                    "cube_id": list(cid),
+                    "cube_file": rec["file"],
+                    "frag_id": fid,
+                    "n_core_voxels": int(fm["n_core_voxels"]),
+                    "area_vx2": float(fm["area_vx2"]),
+                    "area_mm2": float(fm["area_mm2"]),
+                    "bbox_xyz_min": fm["bbox_xyz_min"],
+                    "bbox_xyz_max": fm["bbox_xyz_max"],
+                    "face_voxel_counts": fm["face_voxel_counts"],
+                }
+            )
+            cannot_link_adj[uid] = set()
+            face_contradictions[uid] = set()
+
+        for pair in cmeta.get("cannot_link_pairs", []):
+            fa, fb = int(pair[0]), int(pair[1])
+            ua = cube_fid_to_uid[(cid, fa)]
+            ub = cube_fid_to_uid[(cid, fb)]
+            cannot_link_adj[ua].add(ub)
+            cannot_link_adj[ub].add(ua)
+
+    n_uids = len(frag_info)
+    # On real scroll volumes (n_uids > 200), optionally prune ultra-weak stray cannot-link pairs
+    if min_cannot_link_hits > 0 and n_uids > 200:
+        cannot_link_adj = {u: set() for u in range(n_uids)}
+        for cid, cmeta in cube_metas.items():
+            for pair in cmeta.get("cannot_link_pairs", []):
+                if len(pair) >= 3 and int(pair[2]) < min_cannot_link_hits:
+                    continue
+                fa, fb = int(pair[0]), int(pair[1])
+                ua = cube_fid_to_uid[(cid, fa)]
+                ub = cube_fid_to_uid[(cid, fb)]
+                cannot_link_adj[ua].add(ub)
+                cannot_link_adj[ub].add(ua)
+
+    # Pre-index per-cube cannot-link uid pairs so face workers enforce 1-to-many safety
+    cube_cl_pairs: Dict[Tuple[int, int, int], List[Tuple[int, int]]] = {}
+    for cid, cmeta in cube_metas.items():
+        plist: List[Tuple[int, int]] = []
+        for pair in cmeta.get("cannot_link_pairs", []):
+            if min_cannot_link_hits > 0 and n_uids > 200 and len(pair) >= 3 and int(pair[2]) < min_cannot_link_hits:
+                continue
+            ua = cube_fid_to_uid[(cid, int(pair[0]))]
+            ub = cube_fid_to_uid[(cid, int(pair[1]))]
+            plist.append((min(ua, ub), max(ua, ub)))
+        cube_cl_pairs[cid] = plist
+    if verbose:
+        n_cl = sum(len(s) for s in cannot_link_adj.values()) // 2
+        print(
+            f"[stitch] loaded {len(cube_files)} non-empty cubes, {n_uids} fragments, "
+            f"{n_cl} within-cube normal-stacking cannot-link pairs (workers={workers})",
+            flush=True,
+        )
+
+    # 2. Build deterministic list of independent shared-face jobs
+    want_dump = dump_candidates_path is not None
+    face_jobs: List[Dict[str, Any]] = []
+    sorted_cids = sorted(cube_files.keys())
+    for cid_a in sorted_cids:
+        meta_a = cube_metas[cid_a]
+        ca_str = f"{cid_a[0]}_{cid_a[1]}_{cid_a[2]}"
+        for (dz, dy, dx), fa_name, fb_name in POS_FACES:
+            cid_b = (cid_a[0] + dz, cid_a[1] + dy, cid_a[2] + dx)
+            if cid_b not in cube_files:
+                continue
+            meta_b = cube_metas[cid_b]
+            frags_a = [
+                (int(fm["frag_id"]), cube_fid_to_uid[(cid_a, int(fm["frag_id"]))])
+                for fm in meta_a["fragments"]
+                if fm["face_voxel_counts"].get(fa_name, 0) > 0
+            ]
+            frags_b = [
+                (int(fm["frag_id"]), cube_fid_to_uid[(cid_b, int(fm["frag_id"]))])
+                for fm in meta_b["fragments"]
+                if fm["face_voxel_counts"].get(fb_name, 0) > 0
+            ]
+            if not frags_a or not frags_b:
+                continue
+            cb_str = f"{cid_b[0]}_{cid_b[1]}_{cid_b[2]}"
+            es_face = embed_by_face.get((ca_str, cb_str), {}) if embed_by_face is not None else None
+            face_jobs.append(
+                {
+                    "cid_a": cid_a,
+                    "cid_b": cid_b,
+                    "fa_name": fa_name,
+                    "fb_name": fb_name,
+                    "file_a": str(cube_files[cid_a]),
+                    "file_b": str(cube_files[cid_b]),
+                    "frags_a": frags_a,
+                    "frags_b": frags_b,
+                    "tol_vx": tol_vx,
+                    "min_normal_dot": min_normal_dot,
+                    "min_matched_voxels": min_matched_voxels,
+                    "min_overlap_recall": min_overlap_recall,
+                    "search_gate": search_gate,
+                    "corner_min_voxels": corner_min_voxels,
+                    "allow_one_to_many": allow_one_to_many,
+                    "max_strip_overlap": max_strip_overlap,
+                    "cl_a_pairs": cube_cl_pairs.get(cid_a, []),
+                    "cl_b_pairs": cube_cl_pairs.get(cid_b, []),
+                    "want_dump": want_dump,
+                    "embed_scores_face": es_face,
+                    "max_embed_dist": max_embed_dist,
+                    "boost_embed_dist": boost_embed_dist,
+                }
+            )
+
+    n_faces_evaluated = len(face_jobs)
+    candidate_edges: List[Dict[str, Any]] = []
+    dumped_candidates: List[Dict[str, Any]] = []
+    face_best_partner: Dict[Tuple[int, str], int] = {}
+    n_contradictions = 0
+    n_embed_scored = 0
+    n_embed_rejected = 0
+    n_embed_boosted = 0
+    n_one_to_many_edges = 0
+
+    t_faces = time.perf_counter()
+    if workers > 1 and n_faces_evaluated > 1:
+        with ProcessPoolExecutor(
+            max_workers=workers, initializer=_init_single_thread_blas
+        ) as ex:
+            results_iter = ex.map(_eval_shared_face_worker, face_jobs, chunksize=max(1, min(8, n_faces_evaluated // (workers * 4) + 1)))
+            for idx_f, res in enumerate(results_iter, start=1):
+                candidate_edges.extend(res["edges"])
+                dumped_candidates.extend(res["dumped"])
+                for u_p, fname_p, v_p in res["partners"]:
+                    face_best_partner[(u_p, fname_p)] = v_p
+                for ua, ub in res["contra_pairs"]:
+                    face_contradictions[ua].add(ub)
+                    face_contradictions[ub].add(ua)
+                n_contradictions += len(res["contra_pairs"])
+                es_c, er_c, eb_c = res["embed_counts"]
+                n_embed_scored += es_c
+                n_embed_rejected += er_c
+                n_embed_boosted += eb_c
+                n_one_to_many_edges += int(res.get("n_one_to_many", 0))
+                if verbose and n_faces_evaluated >= 50 and (idx_f % 100 == 0 or idx_f == n_faces_evaluated):
+                    print(
+                        f"[stitch] faces [{idx_f}/{n_faces_evaluated}] "
+                        f"({100.0 * idx_f / n_faces_evaluated:.1f}%) in {time.perf_counter() - t_faces:.1f}s "
+                        f"| edges={len(candidate_edges)} (1-to-many={n_one_to_many_edges})",
+                        flush=True,
+                    )
+    else:
+        for idx_f, job in enumerate(face_jobs, start=1):
+            res = _eval_shared_face_worker(job)
+            candidate_edges.extend(res["edges"])
+            dumped_candidates.extend(res["dumped"])
+            for u_p, fname_p, v_p in res["partners"]:
+                face_best_partner[(u_p, fname_p)] = v_p
+            for ua, ub in res["contra_pairs"]:
+                face_contradictions[ua].add(ub)
+                face_contradictions[ub].add(ua)
+            n_contradictions += len(res["contra_pairs"])
+            es_c, er_c, eb_c = res["embed_counts"]
+            n_embed_scored += es_c
+            n_embed_rejected += er_c
+            n_embed_boosted += eb_c
+            n_one_to_many_edges += int(res.get("n_one_to_many", 0))
+            if verbose and n_faces_evaluated >= 50 and (idx_f % 100 == 0 or idx_f == n_faces_evaluated):
+                print(
+                    f"[stitch] faces [{idx_f}/{n_faces_evaluated}] "
+                    f"({100.0 * idx_f / n_faces_evaluated:.1f}%) in {time.perf_counter() - t_faces:.1f}s "
+                    f"| edges={len(candidate_edges)} (1-to-many={n_one_to_many_edges})",
+                    flush=True,
+                )
+
+    candidate_edges.sort(key=lambda e: -e["score"])
+
+    # 3. Control-Loop Global Assembly (Descending-Score Union-Find with Hard Constraints)
+    parent = list(range(n_uids))
+    comp_members: Dict[int, List[int]] = {u: [u] for u in range(n_uids)}
+    comp_member_sets: Dict[int, Set[int]] = {u: {u} for u in range(n_uids)}
+    comp_cubes: Dict[int, Dict[Tuple[int, int, int], Set[int]]] = {
+        u: {tuple(frag_info[u]["cube_id"]): {u}} for u in range(n_uids)
+    }
+
+    def find(x: int) -> int:
+        r = x
+        while parent[r] != r:
+            r = parent[r]
+        while parent[x] != r:
+            nxt = parent[x]
+            parent[x] = r
+            x = nxt
+        return r
+
+    accepted_edges: List[Dict[str, Any]] = []
+    loop_edges: List[Dict[str, Any]] = []
+    rejected_same_cube_stack = 0
+    rejected_face_contradiction = 0
+    rejected_partner_conflict = 0
+
+    for edge in candidate_edges:
+        u = edge["u"]
+        v = edge["v"]
+        ru = find(u)
+        rv = find(v)
+        if ru == rv:
+            loop_edges.append(edge)
+            continue
+
+        small_r, big_r = (ru, rv) if len(comp_members[ru]) <= len(comp_members[rv]) else (rv, ru)
+        small_m = comp_members[small_r]
+        big_cubes = comp_cubes[big_r]
+        big_m_set = comp_member_sets[big_r]
+
+        # Constraint A: Same-cube normal-stacking cannot-link check
+        conflict = False
+        for a in small_m:
+            ca = tuple(frag_info[a]["cube_id"])
+            if ca in big_cubes:
+                cl_a = cannot_link_adj[a]
+                if cl_a and not cl_a.isdisjoint(big_cubes[ca]):
+                    conflict = True
+                    break
+        if conflict:
+            rejected_same_cube_stack += 1
+            continue
+
+        # Constraint B: Cross-face contradictory seam check (parallel offset or embed veto)
+        for a in small_m:
+            fc_a = face_contradictions[a]
+            if fc_a and not fc_a.isdisjoint(big_m_set):
+                conflict = True
+                break
+        if conflict:
+            rejected_face_contradiction += 1
+            continue
+
+        # Constraint C: Indirect partner contradiction check
+        # Skip indirect heuristic ONLY when GPU embedding oracle explicitly confirms same sheet
+        # (direct Constraints A & B above remain 100% unconditional & hard!).
+        if float(edge.get("embed_dist", 99.0)) >= boost_embed_dist:
+            for a in small_m:
+                for fname in ("-Z", "+Z", "-Y", "+Y", "-X", "+X"):
+                    w = face_best_partner.get((a, fname))
+                    if w is None or w in big_m_set:
+                        continue
+                    cw = tuple(frag_info[w]["cube_id"])
+                    if cw in big_cubes:
+                        cl_w = cannot_link_adj[w]
+                        if cl_w and not cl_w.isdisjoint(big_cubes[cw]):
+                            conflict = True
+                            break
+                if conflict:
+                    break
+            if conflict:
+                rejected_partner_conflict += 1
+                continue
+
+        # Safe to merge!
+        parent[small_r] = big_r
+        comp_members[big_r].extend(small_m)
+        big_m_set.update(small_m)
+        for cid_k, uids_k in comp_cubes[small_r].items():
+            big_cubes.setdefault(cid_k, set()).update(uids_k)
+        del comp_members[small_r]
+        del comp_member_sets[small_r]
+        del comp_cubes[small_r]
+        accepted_edges.append(edge)
+
+    # 4. Build adjacency of accepted edges & propagate consistent global normal signs via BFS
+    adj: Dict[int, List[Tuple[int, int, Dict[str, Any]]]] = {u: [] for u in range(n_uids)}
+    for edge in accepted_edges:
+        u, v, s = edge["u"], edge["v"], edge["sign_ab"]
+        adj[u].append((v, s, edge))
+        adj[v].append((u, s, edge))
+
+    comp_edges: Dict[int, List[Dict[str, Any]]] = {}
+    for edge in accepted_edges + loop_edges:
+        r = find(edge["u"])
+        comp_edges.setdefault(r, []).append(edge)
+
+    feuilles_raw: List[Dict[str, Any]] = []
+    for root, members in comp_members.items():
+        seed = max(members, key=lambda uid: frag_info[uid]["area_mm2"])
+        normal_signs: Dict[int, int] = {seed: 1}
+        q = deque([seed])
+        while q:
+            cur = q.popleft()
+            cur_s = normal_signs[cur]
+            for nxt, rel_s, _ in adj[cur]:
+                if nxt not in normal_signs:
+                    normal_signs[nxt] = cur_s * rel_s
+                    q.append(nxt)
+
+        f_edges = comp_edges.get(root, [])
+        loop_sign_conflicts = 0
+        for e in f_edges:
+            if normal_signs[e["u"]] * normal_signs[e["v"]] != e["sign_ab"]:
+                loop_sign_conflicts += 1
+
+        uniq_cubes = {tuple(frag_info[u]["cube_id"]) for u in members}
+        area_mm2 = sum(frag_info[u]["area_mm2"] for u in members)
+        area_vx2 = sum(frag_info[u]["area_vx2"] for u in members)
+        n_voxels = sum(frag_info[u]["n_core_voxels"] for u in members)
+
+        bmin = np.min([frag_info[u]["bbox_xyz_min"] for u in members], axis=0).tolist()
+        bmax = np.max([frag_info[u]["bbox_xyz_max"] for u in members], axis=0).tolist()
+        seam_meds = [e["median_dist_vx"] for e in f_edges]
+        seam_dots = [e["mean_abs_dot"] for e in f_edges]
+
+        feuilles_raw.append(
+            {
+                "n_cubes": len(uniq_cubes),
+                "n_fragments": len(members),
+                "area_mm2": round(float(area_mm2), 4),
+                "area_cm2": round(float(area_mm2) / 100.0, 5),
+                "area_vx2": round(float(area_vx2), 2),
+                "n_voxels": int(n_voxels),
+                "bbox_xyz_min": [round(v, 2) for v in bmin],
+                "bbox_xyz_max": [round(v, 2) for v in bmax],
+                "n_seams": len(f_edges),
+                "seam_median_err_vx": round(float(np.median(seam_meds)), 4) if seam_meds else 0.0,
+                "seam_max_err_vx": round(float(max(seam_meds)), 4) if seam_meds else 0.0,
+                "seam_mean_normal_dot": round(float(np.mean(seam_dots)), 4) if seam_dots else 1.0,
+                "loop_sign_conflicts": int(loop_sign_conflicts),
+                "fragments": [
+                    {
+                        "uid": int(u),
+                        "cube_id": frag_info[u]["cube_id"],
+                        "cube_file": frag_info[u]["cube_file"],
+                        "frag_id": frag_info[u]["frag_id"],
+                        "normal_sign": int(normal_signs[u]),
+                        "area_mm2": frag_info[u]["area_mm2"],
+                        "n_core_voxels": frag_info[u]["n_core_voxels"],
+                    }
+                    for u in sorted(members)
+                ],
+                "seams": f_edges,
+            }
+        )
+
+    feuilles_raw.sort(key=lambda d: (-d["area_mm2"], -d["n_voxels"]))
+    feuilles: List[Dict[str, Any]] = []
+    for idx, fdict in enumerate(feuilles_raw, start=1):
+        entry = {"name": f"feuille_{idx:03d}", "rank": idx, **fdict}
+        feuilles.append(entry)
+
+    if want_dump:
+        cand_out = dumped_candidates
+        if dump_min_feuille_area_mm2 > 0.0:
+            root_area: Dict[int, float] = {
+                root: sum(frag_info[u]["area_mm2"] for u in members)
+                for root, members in comp_members.items()
+            }
+            cand_out = [
+                c for c in dumped_candidates
+                if max(root_area[find(c["u"])], root_area[find(c["v"])]) >= dump_min_feuille_area_mm2
+            ]
+        # Spatially sort candidates by 128^3 L0 chunk so score_seams_embed.py hits S3/LRU chunk cache!
+        cand_out.sort(
+            key=lambda c: (
+                int(c["midpoint_xyz"][2] // 128.0),
+                int(c["midpoint_xyz"][1] // 128.0),
+                int(c["midpoint_xyz"][0] // 128.0),
+                c["seam_id"],
+            )
+        )
+        cand_p = Path(dump_candidates_path)
+        cand_p.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = cand_p.with_suffix(".tmp.json")
+        cand_payload = {
+            "schema_version": 1,
+            "extract_dir": str(ext_p),
+            "scan_url": ext_manifest.get("scan_url"),
+            "voxel_um": float(ext_manifest["voxel_um"]),
+            "origin_zyx": ext_manifest["origin_zyx"],
+            "phase_zyx": ext_manifest.get("phase_zyx", [0, 0, 0]),
+            "cube_size": int(ext_manifest["cube_size"]),
+            "halo": int(ext_manifest["halo"]),
+            "dump_min_feuille_area_mm2": float(dump_min_feuille_area_mm2),
+            "n_candidates_raw": len(dumped_candidates),
+            "n_candidates": len(cand_out),
+            "candidates": cand_out,
+        }
+        with open(tmp_p, "w", encoding="utf-8") as cf:
+            json.dump(cand_payload, cf)
+        os.replace(tmp_p, cand_p)
+        if verbose:
+            print(
+                f"[stitch] dumped {len(cand_out)}/{len(dumped_candidates)} spatially-sorted "
+                f"candidate seams (min_feuille_area={dump_min_feuille_area_mm2:.1f} mm^2) -> {cand_p}",
+                flush=True,
+            )
+
+    result = {
+        "extract_dir": str(ext_p),
+        "scan_url": ext_manifest.get("scan_url"),
+        "origin_zyx": ext_manifest["origin_zyx"],
+        "phase_zyx": ext_manifest.get("phase_zyx", [0, 0, 0]),
+        "shape_zyx": ext_manifest["shape_zyx"],
+        "voxel_um": float(ext_manifest["voxel_um"]),
+        "cube_size": int(ext_manifest["cube_size"]),
+        "halo": int(ext_manifest["halo"]),
+        "params": {
+            "tol_vx": tol_vx,
+            "min_normal_dot": min_normal_dot,
+            "min_matched_voxels": min_matched_voxels,
+            "min_overlap_recall": min_overlap_recall,
+            "search_gate": search_gate,
+            "corner_min_voxels": corner_min_voxels,
+            "allow_one_to_many": allow_one_to_many,
+            "max_strip_overlap": max_strip_overlap,
+            "min_cannot_link_hits": min_cannot_link_hits,
+            "embed_seams_path": str(embed_seams_path) if embed_seams_path else None,
+            "max_embed_dist": max_embed_dist,
+            "boost_embed_dist": boost_embed_dist,
+            "workers": workers,
+        },
+        "summary": {
+            "n_cubes_nonempty": len(cube_files),
+            "n_fragments_input": n_uids,
+            "n_faces_evaluated": n_faces_evaluated,
+            "n_reciprocal_edges": len(candidate_edges),
+            "n_one_to_many_edges": n_one_to_many_edges,
+            "n_accepted_tree_edges": len(accepted_edges),
+            "n_loop_closure_edges": len(loop_edges),
+            "n_face_contradictions_detected": n_contradictions,
+            "n_embed_scored": n_embed_scored,
+            "n_embed_rejected": n_embed_rejected,
+            "n_embed_boosted": n_embed_boosted,
+            "n_rejected_same_cube_stack": rejected_same_cube_stack,
+            "n_rejected_face_contradiction": rejected_face_contradiction,
+            "n_rejected_partner_conflict": rejected_partner_conflict,
+            "n_feuilles": len(feuilles),
+            "total_area_cm2": round(sum(d["area_mm2"] for d in feuilles) / 100.0, 4),
+            "top_feuille_area_mm2": feuilles[0]["area_mm2"] if feuilles else 0.0,
+            "top_feuille_cubes": feuilles[0]["n_cubes"] if feuilles else 0,
+            "elapsed_s": round(time.perf_counter() - t0, 3),
+        },
+        "feuilles": feuilles,
+    }
+
+    with open(out_p / "feuilles_manifest.json", "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2)
+
+    if verbose:
+        print(
+            f"[stitch] done in {result['summary']['elapsed_s']:.2f}s: "
+            f"{len(feuilles)} feuilles, total_area={result['summary']['total_area_cm2']:.2f} cm^2, "
+            f"accepted={len(accepted_edges)}+{len(loop_edges)} seams, "
+            f"embed(scored={n_embed_scored}, rej={n_embed_rejected}, boost={n_embed_boosted}), "
+            f"rejected(stack={rejected_same_cube_stack}, face={rejected_face_contradiction}, "
+            f"partner={rejected_partner_conflict})",
+            flush=True,
+        )
+        for fd in feuilles[:10]:
+            print(
+                f"  {fd['name']}: {fd['n_cubes']} cubes ({fd['n_fragments']} frags) | "
+                f"{fd['area_mm2']:.1f} mm^2 | seam_med={fd['seam_median_err_vx']:.2f} vx",
+                flush=True,
+            )
+
+    return result
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Conflict-free cross-cube raccord stitcher.")
+    ap.add_argument("--extract-dir", required=True, help="Directory produced by extract_fragments.py")
+    ap.add_argument("--out", required=True, help="Output directory for feuilles_manifest.json")
+    ap.add_argument("--tol-vx", type=float, default=4.0, help="Cross-cube raccord distance tolerance in vx (default: 4.0)")
+    ap.add_argument("--min-normal-dot", type=float, default=0.90, help="Min mean |n_A · n_B| (default: 0.90)")
+    ap.add_argument("--min-matched-voxels", type=int, default=120, help="Min mutually matched voxels in strip (default: 120)")
+    ap.add_argument("--min-recall", type=float, default=0.25, help="Min overlap-strip recall on smaller border (default: 0.25)")
+    ap.add_argument("--search-gate", type=float, default=12.0, help="Max KDTree query radius in vx (default: 12.0)")
+    ap.add_argument("--corner-min-voxels", type=int, default=50, help="Min matched voxels for tight oblique corner seams (default: 50; 0 to disable)")
+    ap.add_argument("--strict-one-to-one", action="store_true", help="Disable conflict-free 1-to-many stitching (revert to strict 1-to-1 reciprocity)")
+    ap.add_argument("--max-strip-overlap", type=float, default=0.05, help="Max strip overlap fraction for 1-to-many secondary partners (default: 0.05)")
+    ap.add_argument("--min-cannot-link-hits", type=int, default=12, help="Min within-cube ray hits for cannot-link pruning on real cubes (default: 12)")
+    ap.add_argument("--dump-candidates", type=str, default=None, help="Dump candidate seams JSON for Stage 1B score_seams_embed.py")
+    ap.add_argument("--dump-min-feuille-area-mm2", type=float, default=0.0, help="Only dump candidate seams incident to geometric feuilles >= this area in mm^2 (default: 0.0 = all)")
+    ap.add_argument("--embed-seams", type=str, default=None, help="Ingest Stage 1B seam_embed_scores.json to veto skips & boost matches")
+    ap.add_argument("--max-embed-dist", type=float, default=1.8, help="Reject seams with embed_dist > max_embed_dist (default: 1.8)")
+    ap.add_argument("--boost-embed-dist", type=float, default=0.8, help="Boost seams with embed_dist < boost_embed_dist (default: 0.8)")
+    ap.add_argument("--jobs", "--workers", dest="workers", type=int, default=1, help="Parallel worker processes across shared cube faces (default: 1)")
+    args = ap.parse_args()
+
+    stitch_extracted_cubes(
+        extract_dir=args.extract_dir,
+        out_dir=args.out,
+        tol_vx=args.tol_vx,
+        min_normal_dot=args.min_normal_dot,
+        min_matched_voxels=args.min_matched_voxels,
+        min_overlap_recall=args.min_recall,
+        search_gate=args.search_gate,
+        corner_min_voxels=args.corner_min_voxels,
+        allow_one_to_many=not args.strict_one_to_one,
+        max_strip_overlap=args.max_strip_overlap,
+        min_cannot_link_hits=args.min_cannot_link_hits,
+        dump_candidates_path=args.dump_candidates,
+        dump_min_feuille_area_mm2=args.dump_min_feuille_area_mm2,
+        embed_seams_path=args.embed_seams,
+        max_embed_dist=args.max_embed_dist,
+        boost_embed_dist=args.boost_embed_dist,
+        workers=args.workers,
+    )
+
+
+if __name__ == "__main__":
+    main()
