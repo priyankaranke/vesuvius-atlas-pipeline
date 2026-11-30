@@ -32,7 +32,7 @@ import json
 import os
 import time
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -119,10 +119,12 @@ def _score_face_pair(
     if not np.any(valid_a):
         return None, False, None, None
 
-    d_ba, nn_ba = tree_a.query(pos_b, distance_upper_bound=search_gate)
+    # Query tree_a ONLY at the unique pos_b indices actually matched by pos_a (100% bit-identical!)
     ia_cand = np.flatnonzero(valid_a)
     ib_cand = nn_ab[ia_cand]
-    mutual_mask = nn_ba[ib_cand] == ia_cand
+    uniq_ib, inv_ib = np.unique(ib_cand, return_inverse=True)
+    _d_ba, nn_ba_u = tree_a.query(pos_b[uniq_ib], distance_upper_bound=search_gate)
+    mutual_mask = nn_ba_u[inv_ib] == ia_cand
     if not np.any(mutual_mask):
         return None, False, None, None
 
@@ -296,11 +298,11 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             fid_b, ub, pb, nb, wb, _, _ = list_b[idx_b]
             ta = trees_a.get(idx_a)
             if ta is None:
-                ta = cKDTree(pa)
+                ta = cKDTree(pa, compact_nodes=False, balanced_tree=False)
                 trees_a[idx_a] = ta
             tb = trees_b.get(idx_b)
             if tb is None:
-                tb = cKDTree(pb)
+                tb = cKDTree(pb, compact_nodes=False, balanced_tree=False)
                 trees_b[idx_b] = tb
 
             info, is_contra, ia_m, ib_m = _score_face_pair(
@@ -386,8 +388,10 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     if face_matches:
         if allow_one_to_many:
             face_matches.sort(key=lambda item: (-item[2]["score"], item[0], item[1]))
-            used_a: Dict[int, Set[int]] = {}
-            used_b: Dict[int, Set[int]] = {}
+            len_a_by_u = {x[1]: len(x[2]) for x in list_a}
+            len_b_by_u = {x[1]: len(x[2]) for x in list_b}
+            used_a: Dict[int, np.ndarray] = {}
+            used_b: Dict[int, np.ndarray] = {}
             partners_a: Dict[int, List[int]] = {}
             partners_b: Dict[int, List[int]] = {}
 
@@ -403,16 +407,14 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                     if any((min(ua, oa), max(ua, oa)) in cl_a_set for oa in pb_list):
                         continue
 
-                ia_list = ia_m.tolist()
-                ib_list = ib_m.tolist()
                 ua_used = used_a.get(ua)
-                if ua_used and ia_list:
-                    ov_a = sum(1 for k in ia_list if k in ua_used) / float(len(ia_list))
+                if ua_used is not None and ia_m.size > 0:
+                    ov_a = float(np.count_nonzero(ua_used[ia_m])) / float(ia_m.size)
                     if ov_a > max_strip_overlap:
                         continue
                 ub_used = used_b.get(ub)
-                if ub_used and ib_list:
-                    ov_b = sum(1 for k in ib_list if k in ub_used) / float(len(ib_list))
+                if ub_used is not None and ib_m.size > 0:
+                    ov_b = float(np.count_nonzero(ub_used[ib_m])) / float(ib_m.size)
                     if ov_b > max_strip_overlap:
                         continue
 
@@ -435,8 +437,16 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                     partners.append((ub, fb_name, ua))
                 partners_a.setdefault(ua, []).append(ub)
                 partners_b.setdefault(ub, []).append(ua)
-                used_a.setdefault(ua, set()).update(ia_list)
-                used_b.setdefault(ub, set()).update(ib_list)
+                if ua_used is None:
+                    ua_used = np.zeros(len_a_by_u[ua], dtype=bool)
+                    used_a[ua] = ua_used
+                if ia_m.size > 0:
+                    ua_used[ia_m] = True
+                if ub_used is None:
+                    ub_used = np.zeros(len_b_by_u[ub], dtype=bool)
+                    used_b[ub] = ub_used
+                if ib_m.size > 0:
+                    ub_used[ib_m] = True
                 edges.append(
                     {
                         "u": ua,
@@ -563,13 +573,22 @@ def stitch_extracted_cubes(
     cannot_link_adj: Dict[int, Set[int]] = {}
     face_contradictions: Dict[int, Set[int]] = {}
 
-    for rec in ext_manifest["cubes"]:
-        if rec["n_fragments"] <= 0:
-            continue
+    nonempty_recs = [rec for rec in ext_manifest["cubes"] if rec["n_fragments"] > 0]
+
+    def _read_cube_meta(rec: Dict[str, Any]) -> Tuple[Tuple[int, int, int], Path, Dict[str, Any], Dict[str, Any]]:
         cid = tuple(int(v) for v in rec["cube_id"])
         cpath = ext_p / rec["file"]
         with np.load(cpath, allow_pickle=False) as d:
             cmeta = json.loads(str(d["meta_json"]))
+        return cid, cpath, cmeta, rec
+
+    if len(nonempty_recs) > 4:
+        with ThreadPoolExecutor(max_workers=min(32, len(nonempty_recs))) as meta_ex:
+            loaded_cubes = list(meta_ex.map(_read_cube_meta, nonempty_recs))
+    else:
+        loaded_cubes = [_read_cube_meta(r) for r in nonempty_recs]
+
+    for cid, cpath, cmeta, rec in loaded_cubes:
         cube_files[cid] = cpath
         cube_metas[cid] = cmeta
         for fm in cmeta["fragments"]:
@@ -750,11 +769,21 @@ def stitch_extracted_cubes(
     candidate_edges.sort(key=lambda e: -e["score"])
 
     # 3. Control-Loop Global Assembly (Descending-Score Union-Find with Hard Constraints)
+    frag_cube_id: List[Tuple[int, int, int]] = [tuple(fi["cube_id"]) for fi in frag_info]
+    partner_adj: List[List[Tuple[int, Tuple[int, int, int]]]] = [[] for _ in range(n_uids)]
+    for a_u in range(n_uids):
+        p_list: List[Tuple[int, Tuple[int, int, int]]] = []
+        for fname in ("-Z", "+Z", "-Y", "+Y", "-X", "+X"):
+            w = face_best_partner.get((a_u, fname))
+            if w is not None:
+                p_list.append((w, frag_cube_id[w]))
+        partner_adj[a_u] = p_list
+
     parent = list(range(n_uids))
     comp_members: Dict[int, List[int]] = {u: [u] for u in range(n_uids)}
     comp_member_sets: Dict[int, Set[int]] = {u: {u} for u in range(n_uids)}
     comp_cubes: Dict[int, Dict[Tuple[int, int, int], Set[int]]] = {
-        u: {tuple(frag_info[u]["cube_id"]): {u}} for u in range(n_uids)
+        u: {frag_cube_id[u]: {u}} for u in range(n_uids)
     }
 
     def find(x: int) -> int:
@@ -790,10 +819,11 @@ def stitch_extracted_cubes(
         # Constraint A: Same-cube normal-stacking cannot-link check
         conflict = False
         for a in small_m:
-            ca = tuple(frag_info[a]["cube_id"])
-            if ca in big_cubes:
+            ca = frag_cube_id[a]
+            bc = big_cubes.get(ca)
+            if bc is not None:
                 cl_a = cannot_link_adj[a]
-                if cl_a and not cl_a.isdisjoint(big_cubes[ca]):
+                if cl_a and not cl_a.isdisjoint(bc):
                     conflict = True
                     break
         if conflict:
@@ -815,14 +845,13 @@ def stitch_extracted_cubes(
         # (direct Constraints A & B above remain 100% unconditional & hard!).
         if float(edge.get("embed_dist", 99.0)) >= boost_embed_dist:
             for a in small_m:
-                for fname in ("-Z", "+Z", "-Y", "+Y", "-X", "+X"):
-                    w = face_best_partner.get((a, fname))
-                    if w is None or w in big_m_set:
+                for w, cw in partner_adj[a]:
+                    if w in big_m_set:
                         continue
-                    cw = tuple(frag_info[w]["cube_id"])
-                    if cw in big_cubes:
+                    bc = big_cubes.get(cw)
+                    if bc is not None:
                         cl_w = cannot_link_adj[w]
-                        if cl_w and not cl_w.isdisjoint(big_cubes[cw]):
+                        if cl_w and not cl_w.isdisjoint(bc):
                             conflict = True
                             break
                 if conflict:

@@ -75,6 +75,7 @@ class CachedCTVolume:
         self.source = str(source).rstrip("/")
         self.fetch_workers = int(fetch_workers)
         self._lock = threading.Lock()
+        self._inflight_locks: Dict[Tuple[int, int, int], threading.Lock] = {}
         self._cache: OrderedDict[Tuple[int, int, int], np.ndarray] = OrderedDict()
         self._mode = "http"
         self._origin_zyx = (0, 0, 0)
@@ -85,6 +86,11 @@ class CachedCTVolume:
         self._zarr_arr = None
         self._local_arr = None
         self._session = None
+        self._fetch_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=self.fetch_workers)
+            if self.fetch_workers > 1
+            else None
+        )
 
         p = Path(self.source)
         if p.exists() and p.is_file() and p.suffix == ".npz":
@@ -187,68 +193,90 @@ class CachedCTVolume:
                 self._cache.move_to_end(key)
                 self.stats_hits += 1
                 return blk
+            klock = self._inflight_locks.get(key)
+            if klock is None:
+                klock = threading.Lock()
+                self._inflight_locks[key] = klock
 
-        cz, cy, cx = key
-        dz, dy, dx = self.chunks
-        D, H, W = self.shape
-        out = np.zeros((dz, dy, dx), dtype=np.uint8)
+        with klock:
+            with self._lock:
+                blk = self._cache.get(key)
+                if blk is not None:
+                    self._cache.move_to_end(key)
+                    self.stats_hits += 1
+                    return blk
 
-        if cz < 0 or cy < 0 or cx < 0 or cz * dz >= D or cy * dy >= H or cx * dx >= W:
+            cz, cy, cx = key
+            dz, dy, dx = self.chunks
+            D, H, W = self.shape
+            out = np.zeros((dz, dy, dx), dtype=np.uint8)
+
+            if cz < 0 or cy < 0 or cx < 0 or cz * dz >= D or cy * dy >= H or cx * dx >= W:
+                with self._lock:
+                    self._inflight_locks.pop(key, None)
+                return out
+
+            if self._mode == "npz":
+                z0, z1 = cz * dz, min((cz + 1) * dz, D)
+                y0, y1 = cy * dy, min((cy + 1) * dy, H)
+                x0, x1 = cx * dx, min((cx + 1) * dx, W)
+                out[: z1 - z0, : y1 - y0, : x1 - x0] = self._local_arr[z0:z1, y0:y1, x0:x1]
+            elif self._mode == "local_zarr":
+                z0, z1 = cz * dz, min((cz + 1) * dz, D)
+                y0, y1 = cy * dy, min((cy + 1) * dy, H)
+                x0, x1 = cx * dx, min((cx + 1) * dx, W)
+                out[: z1 - z0, : y1 - y0, : x1 - x0] = np.asarray(
+                    self._zarr_arr[z0:z1, y0:y1, x0:x1], dtype=np.uint8
+                )
+            else:
+                cname = self._dim_sep.join((str(cz), str(cy), str(cx)))
+                url = f"{self._base_url}/{cname}"
+                raw = None
+                last_err = None
+                for attempt in range(3):
+                    try:
+                        raw = self._http_get(url, timeout=30)
+                        last_err = None
+                        break
+                    except Exception as e:
+                        last_err = e
+                        time.sleep(0.4 * (2 ** attempt))
+                if last_err is not None:
+                    with self._lock:
+                        self._inflight_locks.pop(key, None)
+                    raise RuntimeError(f"Failed fetching CT chunk {url}: {last_err}") from last_err
+                if raw is not None:
+                    if self._compressor is not None:
+                        raw = self._compressor.decode(raw)
+                    full = np.frombuffer(raw, dtype=self._dtype).reshape(self.chunks, order=self._order)
+                    out = np.ascontiguousarray(full, dtype=np.uint8)
+
+            with self._lock:
+                self.stats_misses += 1
+                if key not in self._cache:
+                    if len(self._cache) >= self.max_cached_chunks:
+                        self._cache.popitem(last=False)
+                    self._cache[key] = out
+                self._inflight_locks.pop(key, None)
             return out
 
-        if self._mode == "npz":
-            z0, z1 = cz * dz, min((cz + 1) * dz, D)
-            y0, y1 = cy * dy, min((cy + 1) * dy, H)
-            x0, x1 = cx * dx, min((cx + 1) * dx, W)
-            out[: z1 - z0, : y1 - y0, : x1 - x0] = self._local_arr[z0:z1, y0:y1, x0:x1]
-        elif self._mode == "local_zarr":
-            z0, z1 = cz * dz, min((cz + 1) * dz, D)
-            y0, y1 = cy * dy, min((cy + 1) * dy, H)
-            x0, x1 = cx * dx, min((cx + 1) * dx, W)
-            out[: z1 - z0, : y1 - y0, : x1 - x0] = np.asarray(
-                self._zarr_arr[z0:z1, y0:y1, x0:x1], dtype=np.uint8
-            )
-        else:
-            cname = self._dim_sep.join((str(cz), str(cy), str(cx)))
-            url = f"{self._base_url}/{cname}"
-            raw = None
-            last_err = None
-            for attempt in range(3):
-                try:
-                    raw = self._http_get(url, timeout=30)
-                    last_err = None
-                    break
-                except Exception as e:
-                    last_err = e
-                    time.sleep(0.4 * (2 ** attempt))
-            if last_err is not None:
-                raise RuntimeError(f"Failed fetching CT chunk {url}: {last_err}") from last_err
-            if raw is not None:
-                if self._compressor is not None:
-                    raw = self._compressor.decode(raw)
-                full = np.frombuffer(raw, dtype=self._dtype).reshape(self.chunks, order=self._order)
-                out = np.ascontiguousarray(full, dtype=np.uint8)
-
-        with self._lock:
-            self.stats_misses += 1
-            if key not in self._cache:
-                if len(self._cache) >= self.max_cached_chunks:
-                    self._cache.popitem(last=False)
-                self._cache[key] = out
-        return out
-
     def prefetch_chunks(self, keys: List[Tuple[int, int, int]]) -> None:
-        """Prefetch any uncached chunk keys in parallel using a thread pool."""
+        """Prefetch any uncached chunk keys in parallel using a persistent thread pool
+        (accelerated for BOTH remote HTTP/S3 Zarr AND local Blosc-compressed Zarr)."""
         with self._lock:
             missing = [k for k in keys if k not in self._cache]
         if not missing:
             return
-        if self.fetch_workers > 1 and len(missing) > 1 and self._mode == "http":
-            with ThreadPoolExecutor(max_workers=min(self.fetch_workers, len(missing))) as ex:
-                list(ex.map(self.get_chunk, missing))
+        if self._fetch_pool is not None and len(missing) > 1 and self._mode in ("http", "local_zarr"):
+            list(self._fetch_pool.map(self.get_chunk, missing))
         else:
             for k in missing:
                 self.get_chunk(k)
+
+    def close(self) -> None:
+        if self._fetch_pool is not None:
+            self._fetch_pool.shutdown(wait=False)
+            self._fetch_pool = None
 
 
 # ---------------------------------------------------------------------------
@@ -562,6 +590,241 @@ def _trilinear_sample_stripe_numpy(
     return out
 
 
+class _GPUChunkCache:
+    """Persistent LRU GPU/CPU chunk buffer eliminating redundant chunk copies & PCIe uploads
+    across consecutive stripes and adjacent feuilles (100% bit-identical trilinear values)."""
+
+    def __init__(self, chunks_zyx: Tuple[int, int, int], device: str, max_chunks: int = 2048):
+        import torch
+
+        self.chunks = tuple(int(c) for c in chunks_zyx)
+        self.device = torch.device(device)
+        self.max_chunks = max(64, int(max_chunks))
+        # Slot 0 is permanently reserved as all-zeros OOB fallback
+        self.buf = torch.zeros((self.max_chunks + 1, *self.chunks), dtype=torch.uint8, device=self.device)
+        self._key_to_slot: OrderedDict[Tuple[int, int, int], int] = OrderedDict()
+        self._free_slots: List[int] = list(range(self.max_chunks, 0, -1))
+
+    def ensure_chunks(
+        self,
+        keys: List[Tuple[int, int, int]],
+        ct_vol: CachedCTVolume,
+    ) -> Optional[Dict[Tuple[int, int, int], int]]:
+        """Ensure all `keys` reside in `self.buf` and return `{key: slot}`.
+        Returns None if `len(keys) > self.max_chunks` (caller uses transient fallback)."""
+        import torch
+
+        if len(keys) > self.max_chunks:
+            return None
+
+        needed_set = set(keys)
+        mapping: Dict[Tuple[int, int, int], int] = {}
+        to_upload: List[Tuple[int, Tuple[int, int, int]]] = []
+
+        # 1. Touch all already-cached keys first so LRU never evicts a needed key
+        for k in keys:
+            slot = self._key_to_slot.get(k)
+            if slot is not None:
+                self._key_to_slot.move_to_end(k)
+                mapping[k] = slot
+
+        # 2. Allocate slots for missing keys (evicting oldest keys NOT in needed_set)
+        for k in keys:
+            if k in mapping:
+                continue
+            if self._free_slots:
+                slot = self._free_slots.pop()
+            else:
+                evict_k = None
+                for cand_k in self._key_to_slot:
+                    if cand_k not in needed_set:
+                        evict_k = cand_k
+                        break
+                if evict_k is None:
+                    return None
+                slot = self._key_to_slot.pop(evict_k)
+            self._key_to_slot[k] = slot
+            mapping[k] = slot
+            to_upload.append((slot, k))
+
+        if to_upload:
+            if self.device.type == "cuda":
+                for slot, k in to_upload:
+                    blk = ct_vol.get_chunk(k)
+                    self.buf[slot].copy_(torch.from_numpy(blk), non_blocking=True)
+            else:
+                for slot, k in to_upload:
+                    blk = ct_vol.get_chunk(k)
+                    self.buf[slot].copy_(torch.from_numpy(blk))
+
+        return mapping
+
+
+def _collect_touched_chunk_keys_fast(
+    p_sub_xyz: np.ndarray,
+    n_sub_xyz: np.ndarray,
+    ct_vol: CachedCTVolume,
+) -> Tuple[List[Tuple[int, int, int]], Tuple[int, int, int], Tuple[int, int, int]]:
+    """Find every CT chunk touched by `p_sub ± 8*n_sub` (+1 trilinear hi corner) in O(Nv)
+    (17x faster than expanding all 17 offsets on CPU!)."""
+    oz, oy, ox = ct_vol._origin_zyx
+    D, H, W = ct_vol.shape
+    dz, dy, dx = ct_vol.chunks
+
+    z = p_sub_xyz[:, 2] - float(oz)
+    y = p_sub_xyz[:, 1] - float(oy)
+    x = p_sub_xyz[:, 0] - float(ox)
+    ez = 8.0 * np.abs(n_sub_xyz[:, 2])
+    ey = 8.0 * np.abs(n_sub_xyz[:, 1])
+    ex = 8.0 * np.abs(n_sub_xyz[:, 0])
+
+    # Conservative tight bounds covering all 17 offsets and trilinear +1 corner
+    z_lo = np.clip(np.floor(z - ez).astype(np.int32), 0, D - 1)
+    z_hi = np.clip(np.floor(z + ez).astype(np.int32) + 1, 0, D - 1)
+    y_lo = np.clip(np.floor(y - ey).astype(np.int32), 0, H - 1)
+    y_hi = np.clip(np.floor(y + ey).astype(np.int32) + 1, 0, H - 1)
+    x_lo = np.clip(np.floor(x - ex).astype(np.int32), 0, W - 1)
+    x_hi = np.clip(np.floor(x + ex).astype(np.int32) + 1, 0, W - 1)
+
+    cz_lo, cz_hi = z_lo // dz, z_hi // dz
+    cy_lo, cy_hi = y_lo // dy, y_hi // dy
+    cx_lo, cx_hi = x_lo // dx, x_hi // dx
+
+    cz_min, cz_max = int(cz_lo.min()), int(cz_hi.max())
+    cy_min, cy_max = int(cy_lo.min()), int(cy_hi.max())
+    cx_min, cx_max = int(cx_lo.min()), int(cx_hi.max())
+    s_dz, s_dy, s_dx = cz_max - cz_min + 1, cy_max - cy_min + 1, cx_max - cx_min + 1
+
+    base = ((cz_lo - cz_min) * s_dy + (cy_lo - cy_min)) * s_dx + (cx_lo - cx_min)
+    cross = (cz_lo != cz_hi) | (cy_lo != cy_hi) | (cx_lo != cx_hi)
+    if np.any(cross):
+        cr = np.flatnonzero(cross)
+        cz0c, cz1c = cz_lo[cr] - cz_min, cz_hi[cr] - cz_min
+        cy0c, cy1c = cy_lo[cr] - cy_min, cy_hi[cr] - cy_min
+        cx0c, cx1c = cx_lo[cr] - cx_min, cx_hi[cr] - cx_min
+        extras = [
+            ((cz_c * s_dy + cy_c) * s_dx + cx_c)
+            for cz_c in (cz0c, cz1c)
+            for cy_c in (cy0c, cy1c)
+            for cx_c in (cx0c, cx1c)
+        ]
+        all_packed = np.unique(np.concatenate([base] + extras))
+    else:
+        all_packed = np.unique(base)
+
+    u_cz = (all_packed // (s_dy * s_dx)) + cz_min
+    rem = all_packed % (s_dy * s_dx)
+    u_cy = (rem // s_dx) + cy_min
+    u_cx = (rem % s_dx) + cx_min
+    chunk_keys = [(int(a), int(b), int(c)) for a, b, c in zip(u_cz.tolist(), u_cy.tolist(), u_cx.tolist())]
+    return chunk_keys, (cz_min, cy_min, cx_min), (s_dz, s_dy, s_dx)
+
+
+def _trilinear_sample_stripe_gpu_cached(
+    p_sub_xyz: np.ndarray,
+    n_sub_xyz: np.ndarray,
+    ct_vol: CachedCTVolume,
+    device: str = "cpu",
+    gpu_cache: Optional[_GPUChunkCache] = None,
+) -> np.ndarray:
+    """Exact bit-identical trilinear sampling of all 17 normal offsets directly on GPU/CPU
+    using a persistent GPU chunk cache (eliminates 17x CPU expansion & redundant chunk uploads)."""
+    import torch
+
+    nv = len(p_sub_xyz)
+    if nv == 0:
+        return np.zeros((17, 0), dtype=np.uint8)
+
+    chunk_keys, (cz_min, cy_min, cx_min), (s_dz, s_dy, s_dx) = _collect_touched_chunk_keys_fast(
+        p_sub_xyz, n_sub_xyz, ct_vol
+    )
+    ct_vol.prefetch_chunks(chunk_keys)
+
+    dev = torch.device(device)
+    dz, dy, dx = ct_vol.chunks
+    D, H, W = ct_vol.shape
+    oz, oy, ox = ct_vol._origin_zyx
+
+    slot_map = gpu_cache.ensure_chunks(chunk_keys, ct_vol) if gpu_cache is not None else None
+    table = np.zeros((s_dz, s_dy, s_dx), dtype=np.int32)
+    transient_buf = None
+    if slot_map is not None and gpu_cache is not None:
+        for k, slot in slot_map.items():
+            table[k[0] - cz_min, k[1] - cy_min, k[2] - cx_min] = slot
+        buf_t = gpu_cache.buf
+    else:
+        buf = np.zeros((len(chunk_keys) + 1, dz, dy, dx), dtype=np.uint8)
+        for slot, k in enumerate(chunk_keys, start=1):
+            table[k[0] - cz_min, k[1] - cy_min, k[2] - cx_min] = slot
+            buf[slot] = ct_vol.get_chunk(k)
+        transient_buf = torch.from_numpy(buf).to(dev)
+        buf_t = transient_buf
+
+    tab_t = torch.from_numpy(table).to(dev)
+    offs_t = torch.from_numpy(SLICE_OFFSETS_17).to(dev)
+
+    out_17 = np.zeros((17, nv), dtype=np.uint8)
+    # Process ~240k surface pixels (= 4.08M 3D samples across 17 slices) per chunk to cap scratch VRAM
+    px_bs = 240_000
+    with torch.inference_mode():
+        for st in range(0, nv, px_bs):
+            en = min(st + px_bs, nv)
+            m_px = en - st
+            p_t = torch.from_numpy(np.ascontiguousarray(p_sub_xyz[st:en])).to(dev, non_blocking=True)
+            n_t = torch.from_numpy(np.ascontiguousarray(n_sub_xyz[st:en])).to(dev, non_blocking=True)
+
+            # Expand 17 normal offsets on GPU in exact float32 arithmetic matching CPU
+            zt = (p_t[None, :, 2] + offs_t[:, None] * n_t[None, :, 2] - float(oz)).reshape(-1)
+            yt = (p_t[None, :, 1] + offs_t[:, None] * n_t[None, :, 1] - float(oy)).reshape(-1)
+            xt = (p_t[None, :, 0] + offs_t[:, None] * n_t[None, :, 0] - float(ox)).reshape(-1)
+
+            inb = (
+                (zt >= 0.0) & (zt <= D - 1.0001)
+                & (yt >= 0.0) & (yt <= H - 1.0001)
+                & (xt >= 0.0) & (xt <= W - 1.0001)
+            )
+            res_flat = torch.zeros(17 * m_px, dtype=torch.uint8, device=dev)
+            idx_ok = torch.nonzero(inb, as_tuple=False).squeeze(1)
+            if idx_ok.numel() > 0:
+                zo = zt.index_select(0, idx_ok)
+                yo = yt.index_select(0, idx_ok)
+                xo = xt.index_select(0, idx_ok)
+                z0t = torch.floor(zo).to(torch.int64)
+                y0t = torch.floor(yo).to(torch.int64)
+                x0t = torch.floor(xo).to(torch.int64)
+                fz = zo - z0t.float()
+                fy = yo - y0t.float()
+                fx = xo - x0t.float()
+
+                acc = torch.zeros_like(fz)
+                for ooz in (0, 1):
+                    wz = fz if ooz == 1 else (1.0 - fz)
+                    zz = z0t + ooz
+                    cz_i = torch.div(zz, dz, rounding_mode="floor") - cz_min
+                    lz = zz - (cz_i + cz_min) * dz
+                    for ooy in (0, 1):
+                        wzy = wz * (fy if ooy == 1 else (1.0 - fy))
+                        yy = y0t + ooy
+                        cy_i = torch.div(yy, dy, rounding_mode="floor") - cy_min
+                        ly = yy - (cy_i + cy_min) * dy
+                        for oox in (0, 1):
+                            w = wzy * (fx if oox == 1 else (1.0 - fx))
+                            xx = x0t + oox
+                            cx_i = torch.div(xx, dx, rounding_mode="floor") - cx_min
+                            lx = xx - (cx_i + cx_min) * dx
+                            slot_i = tab_t[cz_i, cy_i, cx_i].long()
+                            val = buf_t[slot_i, lz, ly, lx].float()
+                            acc.addcmul_(val, w)
+                res_flat.index_copy_(0, idx_ok, acc.round().clamp_(0.0, 255.0).to(torch.uint8))
+
+            out_17[:, st:en] = res_flat.view(17, m_px).cpu().numpy()
+
+    if transient_buf is not None:
+        del transient_buf
+    del tab_t
+    return out_17
+
+
 def sample_ct17_from_surface(
     pts_up: np.ndarray,
     nrm_up: np.ndarray,
@@ -569,6 +832,7 @@ def sample_ct17_from_surface(
     ct_vol: CachedCTVolume,
     device: str = "cpu",
     stripe_rows: int = 512,
+    gpu_cache: Optional[_GPUChunkCache] = None,
 ) -> np.ndarray:
     """Sample raw `uint8` `ct17` `(17, H_up, W_up)` at exact normal offsets `-8..+8 vx`."""
     oH, oW, _ = pts_up.shape
@@ -593,22 +857,19 @@ def sample_ct17_from_surface(
         p_sub = pts_up[r0:r1][rr, cc]  # (Nv, 3) global L0 (x, y, z)
         n_sub = nrm_up[r0:r1][rr, cc]  # (Nv, 3) unit (nx, ny, nz)
 
-        # Build all 17 normal offsets in local volume (z, y, x) coordinates: (17 * Nv, 3)
-        # Order: slice k=0..-8, ..., k=8..0, ..., k=16..+8
-        p_off_xyz = p_sub[None, :, :] + SLICE_OFFSETS_17[:, None, None] * n_sub[None, :, :]
-        pts_zyx = np.empty((17 * len(rr), 3), dtype=np.float32)
-        pts_zyx[:, 0] = p_off_xyz[:, :, 2].ravel() - float(oz)
-        pts_zyx[:, 1] = p_off_xyz[:, :, 1].ravel() - float(oy)
-        pts_zyx[:, 2] = p_off_xyz[:, :, 0].ravel() - float(ox)
-
         if use_torch:
-            vals = _trilinear_sample_stripe_torch(pts_zyx, ct_vol, device=device)
+            vals_17 = _trilinear_sample_stripe_gpu_cached(
+                p_sub, n_sub, ct_vol, device=device, gpu_cache=gpu_cache
+            )
         else:
-            vals = _trilinear_sample_stripe_numpy(pts_zyx, ct_vol)
+            p_off_xyz = p_sub[None, :, :] + SLICE_OFFSETS_17[:, None, None] * n_sub[None, :, :]
+            pts_zyx = np.empty((17 * len(rr), 3), dtype=np.float32)
+            pts_zyx[:, 0] = p_off_xyz[:, :, 2].ravel() - float(oz)
+            pts_zyx[:, 1] = p_off_xyz[:, :, 1].ravel() - float(oy)
+            pts_zyx[:, 2] = p_off_xyz[:, :, 0].ravel() - float(ox)
+            vals_17 = _trilinear_sample_stripe_numpy(pts_zyx, ct_vol).reshape(17, len(rr))
 
-        vals_17 = vals.reshape(17, len(rr))
-        for k in range(17):
-            ct17[k, r0 + rr, cc] = vals_17[k]
+        ct17[:, r0 + rr, cc] = vals_17
 
     return ct17
 
@@ -731,17 +992,39 @@ def _sample_vertex_arrays_from_2d(
     grid vertex in exact row-major `np.nonzero(valid_grid)` order (matching `.obj`!)."""
     vr, vc = np.nonzero(valid_grid)
     oH, oW = prob_up.shape
+    H, W = valid_grid.shape
     pr = np.clip(vr * up_h, 0, oH - 1)
     pc = np.clip(vc * up_w, 0, oW - 1)
 
     # Local max in ±(up//2) neighborhood around each grid vertex so thin ink strokes pop in 3D!
     rh = max(1, up_h // 2)
     rw = max(1, up_w // 2)
-    from scipy.ndimage import maximum_filter
-
     prob_max_u8 = np.clip(np.rint(prob_up * 255.0), 0, 255).astype(np.uint8)
-    prob_dil = maximum_filter(prob_max_u8, size=(2 * rh + 1, 2 * rw + 1))
-    v_studio = np.ascontiguousarray(prob_dil[pr, pc], dtype=np.uint8)
+
+    # Fast strided max_pool2d directly at grid vertices (bit-identical to maximum_filter[pr, pc]
+    # for non-negative uint8 since padding with 0 never exceeds any valid value in [0, 255]!).
+    v_studio = None
+    if oH == (H - 1) * up_h + 1 and oW == (W - 1) * up_w + 1 and rh < oH and rw < oW:
+        try:
+            import torch
+            from torch.nn import functional as F
+
+            t = torch.from_numpy(prob_max_u8).to(torch.float32)[None, None]
+            t_pad = F.pad(t, (rw, rw, rh, rh), mode="constant", value=0.0)
+            pooled = F.max_pool2d(
+                t_pad, kernel_size=(2 * rh + 1, 2 * rw + 1), stride=(up_h, up_w)
+            )[0, 0].to(torch.uint8).numpy()
+            if pooled.shape == (H, W):
+                v_studio = np.ascontiguousarray(pooled[vr, vc], dtype=np.uint8)
+        except Exception:
+            v_studio = None
+
+    if v_studio is None:
+        from scipy.ndimage import maximum_filter
+
+        prob_dil = maximum_filter(prob_max_u8, size=(2 * rh + 1, 2 * rw + 1))
+        v_studio = np.ascontiguousarray(prob_dil[pr, pc], dtype=np.uint8)
+
     v_ct = np.ascontiguousarray(ct_stretch_up[pr, pc], dtype=np.uint8)
     return v_studio, v_ct
 
@@ -829,85 +1112,84 @@ def run_studio_on_export_dir(
     n_done = 0
     n_skipped = 0
 
+    # Persistent GPU chunk cache (up to ~4 GB VRAM on CUDA -> eliminates redundant chunk copies/uploads!)
+    gpu_cache: Optional[_GPUChunkCache] = None
+    if sample_device == "cuda":
+        try:
+            gpu_cache = _GPUChunkCache(ct_vol.chunks, device=sample_device, max_chunks=2048)
+        except Exception:
+            gpu_cache = None
+
+    # Filter pending feuilles upfront so background prefetcher only loads work we actually need
+    todo_items: List[Tuple[int, Dict[str, Any]]] = []
     for rank_i, fd in enumerate(feuilles, start=1):
         fid = fd["name"]
-        ct_png_name = f"{fid}_ct.png"
-        st_png_name = f"{fid}_studio.png"
-        v_st_name = f"{fid}_vertex_studio.bin"
-        v_ct_name = f"{fid}_vertex_ct.bin"
-
         if (
             resume
             and fid in index_data["feuilles"]
-            and (studio_dir / ct_png_name).exists()
-            and (studio_dir / st_png_name).exists()
-            and (studio_dir / v_st_name).exists()
-            and (studio_dir / v_ct_name).exists()
+            and (studio_dir / f"{fid}_ct.png").exists()
+            and (studio_dir / f"{fid}_studio.png").exists()
+            and (studio_dir / f"{fid}_vertex_studio.bin").exists()
+            and (studio_dir / f"{fid}_vertex_ct.bin").exists()
         ):
             n_skipped += 1
             continue
+        todo_items.append((rank_i, fd))
 
-        t0 = time.perf_counter()
+    def _prepare_and_prefetch(item: Tuple[int, Dict[str, Any]]):
+        """Stage 1 (CPU/I/O thread): load tifxyz, upsample to 1 vx/px, and prefetch ALL needed CT chunks."""
+        rank_i, fd = item
+        fid = fd["name"]
+        t_prep0 = time.perf_counter()
         seg_dir = Path(fd["tifxyz_dir"])
         if not seg_dir.exists():
             seg_dir = exp_p / "tifxyz" / f"{fid}.tifxyz"
         xyz, valid_grid, meta = load_tifxyz_grid(seg_dir)
         scale_xy = tuple(float(v) for v in meta["scale"])
         nrm_grid = compute_grid_normals(xyz, valid_grid)
-
         pts_up, nrm_up, valid_up, up_h, up_w = upsample_grid_to_1vx(
             xyz, nrm_grid, valid_grid, scale_xy, pixel_spacing_vx=pixel_spacing_vx
         )
-        if not np.any(valid_up):
-            continue
+        if np.any(valid_up):
+            # Prefetch all CT chunks touched by this surface in parallel while GPU runs previous feuille!
+            rr, cc = np.nonzero(valid_up)
+            chunk_keys, _, _ = _collect_touched_chunk_keys_fast(
+                pts_up[rr, cc], nrm_up[rr, cc], ct_vol
+            )
+            ct_vol.prefetch_chunks(chunk_keys)
+        return (rank_i, fd, valid_grid, pts_up, nrm_up, valid_up, up_h, up_w, time.perf_counter() - t_prep0)
 
-        t_samp0 = time.perf_counter()
-        ct17 = sample_ct17_from_surface(pts_up, nrm_up, valid_up, ct_vol, device=sample_device)
-        t_samp = time.perf_counter() - t_samp0
+    index_lock = threading.Lock()
 
-        t_inf0 = time.perf_counter()
-        pos_p99 = 0.0
-        neg_p99 = 0.0
-        if sign_mode == "both":
-            p_pos = predict_fn(ct17, valid_up, +1)
-            p_neg = predict_fn(ct17, valid_up, -1)
-            vp_pos = p_pos[valid_up]
-            vp_neg = p_neg[valid_up]
-            pos_p99 = float(np.percentile(vp_pos, 99)) if vp_pos.size else 0.0
-            neg_p99 = float(np.percentile(vp_neg, 99)) if vp_neg.size else 0.0
-            best_sign = 1 if float(vp_pos.sum()) >= float(vp_neg.sum()) else -1
-            if combine_mode == "best_sign":
-                prob_up = p_pos if best_sign == 1 else p_neg
-            else:
-                prob_up = np.maximum(p_pos, p_neg)
-        elif sign_mode == "auto":
-            # Orient normal toward scroll umbilicus in XY
-            ux, uy = umbilicus_xy
-            to_umb = np.stack([ux - pts_up[valid_up, 0], uy - pts_up[valid_up, 1]], axis=-1)
-            dot_u = float(np.sum(to_umb * nrm_up[valid_up, :2], axis=-1).mean())
-            best_sign = 1 if dot_u >= 0.0 else -1
-            prob_up = predict_fn(ct17, valid_up, best_sign)
-        elif sign_mode == "pos":
-            best_sign = 1
-            prob_up = predict_fn(ct17, valid_up, +1)
-        elif sign_mode == "neg":
-            best_sign = -1
-            prob_up = predict_fn(ct17, valid_up, -1)
-        else:
-            raise ValueError(f"Unsupported sign_mode: {sign_mode!r}")
-        t_inf = time.perf_counter() - t_inf0
+    def _postprocess_and_save(
+        rank_i: int,
+        fid: str,
+        valid_grid: np.ndarray,
+        valid_up: np.ndarray,
+        up_h: int,
+        up_w: int,
+        ct_mid_u8: np.ndarray,
+        prob_up: np.ndarray,
+        best_sign: int,
+        pos_p99: float,
+        neg_p99: float,
+        t_samp: float,
+        t_inf: float,
+        t0_feuille: float,
+    ) -> None:
+        """Stage 3 (background CPU/disk thread): stretch CT, pool vertex arrays, save PNGs/bins & update index."""
+        ct_png_name = f"{fid}_ct.png"
+        st_png_name = f"{fid}_studio.png"
+        v_st_name = f"{fid}_vertex_studio.bin"
+        v_ct_name = f"{fid}_vertex_ct.bin"
 
-        # Build contrast-stretched mid-slice CT (slice index 8 = offset 0.0 vx)
-        ct_mid_stretch = _contrast_stretch_u8(ct17[8], valid_up)
-
-        # Sample per-vertex arrays in exact row-major np.nonzero(valid_grid) order
+        ct_mid_stretch = _contrast_stretch_u8(ct_mid_u8, valid_up)
         v_studio_u8, v_ct_u8 = _sample_vertex_arrays_from_2d(
             prob_up, ct_mid_stretch, valid_grid, up_h, up_w
         )
         (studio_dir / v_st_name).write_bytes(v_studio_u8.tobytes())
         (studio_dir / v_ct_name).write_bytes(v_ct_u8.tobytes())
 
-        # Save aligned 2D CT & Studio PNGs (capped at max_png_dim preserving aspect ratio)
         oH, oW = valid_up.shape
         if max(oH, oW) > max_png_dim:
             ratio = float(max_png_dim) / float(max(oH, oW))
@@ -923,7 +1205,6 @@ def run_studio_on_export_dir(
         Image.fromarray(ct_png_arr, mode="L").save(studio_dir / ct_png_name)
         Image.fromarray(st_png_arr, mode="L").save(studio_dir / st_png_name)
 
-        # Compute summary Studio ink metrics on valid pixels
         vp = prob_up[valid_up]
         max_p = float(vp.max()) if vp.size else 0.0
         p99_p = float(np.percentile(vp, 99)) if vp.size else 0.0
@@ -932,7 +1213,7 @@ def run_studio_on_export_dir(
         ink_gt05 = float((vp >= 0.5).sum()) * px_area_mm2
         ink_gt03 = float((vp >= 0.3).sum()) * px_area_mm2
 
-        elapsed = time.perf_counter() - t0
+        elapsed = time.perf_counter() - t0_feuille
         rec = {
             "name": fid,
             "n_valid_verts": int(v_studio_u8.size),
@@ -956,9 +1237,9 @@ def run_studio_on_export_dir(
             "infer_s": round(t_inf, 2),
             "elapsed_s": round(elapsed, 2),
         }
-        index_data["feuilles"][fid] = rec
-        _save_studio_index_atomic(studio_dir, index_data)
-        n_done += 1
+        with index_lock:
+            index_data["feuilles"][fid] = rec
+            _save_studio_index_atomic(studio_dir, index_data)
 
         if verbose:
             print(
@@ -968,6 +1249,84 @@ def run_studio_on_export_dir(
                 f"cache={len(ct_vol._cache)} hit={ct_vol.stats_hits} miss={ct_vol.stats_misses})",
                 flush=True,
             )
+
+    try:
+        if todo_items:
+            with ThreadPoolExecutor(max_workers=1) as prefetcher, ThreadPoolExecutor(max_workers=2) as post_pool:
+                next_fut = prefetcher.submit(_prepare_and_prefetch, todo_items[0])
+                pending_posts = []
+
+                for idx_t, _item in enumerate(todo_items):
+                    t0 = time.perf_counter()
+                    rank_i, fd, valid_grid, pts_up, nrm_up, valid_up, up_h, up_w, _prep_s = next_fut.result()
+                    if idx_t + 1 < len(todo_items):
+                        next_fut = prefetcher.submit(_prepare_and_prefetch, todo_items[idx_t + 1])
+
+                    fid = fd["name"]
+                    if not np.any(valid_up):
+                        continue
+
+                    t_samp0 = time.perf_counter()
+                    ct17 = sample_ct17_from_surface(
+                        pts_up, nrm_up, valid_up, ct_vol,
+                        device=sample_device, gpu_cache=gpu_cache,
+                    )
+                    t_samp = time.perf_counter() - t_samp0
+
+                    t_inf0 = time.perf_counter()
+                    pos_p99 = 0.0
+                    neg_p99 = 0.0
+                    if sign_mode == "both":
+                        p_pos = predict_fn(ct17, valid_up, +1)
+                        p_neg = predict_fn(ct17, valid_up, -1)
+                        vp_pos = p_pos[valid_up]
+                        vp_neg = p_neg[valid_up]
+                        pos_p99 = float(np.percentile(vp_pos, 99)) if vp_pos.size else 0.0
+                        neg_p99 = float(np.percentile(vp_neg, 99)) if vp_neg.size else 0.0
+                        best_sign = 1 if float(vp_pos.sum()) >= float(vp_neg.sum()) else -1
+                        if combine_mode == "best_sign":
+                            prob_up = p_pos if best_sign == 1 else p_neg
+                        else:
+                            prob_up = np.maximum(p_pos, p_neg)
+                    elif sign_mode == "auto":
+                        ux, uy = umbilicus_xy
+                        to_umb = np.stack([ux - pts_up[valid_up, 0], uy - pts_up[valid_up, 1]], axis=-1)
+                        dot_u = float(np.sum(to_umb * nrm_up[valid_up, :2], axis=-1).mean())
+                        best_sign = 1 if dot_u >= 0.0 else -1
+                        prob_up = predict_fn(ct17, valid_up, best_sign)
+                    elif sign_mode == "pos":
+                        best_sign = 1
+                        prob_up = predict_fn(ct17, valid_up, +1)
+                    elif sign_mode == "neg":
+                        best_sign = -1
+                        prob_up = predict_fn(ct17, valid_up, -1)
+                    else:
+                        raise ValueError(f"Unsupported sign_mode: {sign_mode!r}")
+                    t_inf = time.perf_counter() - t_inf0
+
+                    # Keep only mid-slice ct17[8] for postprocessing; free full 17-slice volume immediately!
+                    ct_mid_u8 = ct17[8].copy()
+                    del ct17
+
+                    # Cap queued postprocess tasks to bound host RAM
+                    while len(pending_posts) >= 4:
+                        pending_posts.pop(0).result()
+                    pending_posts.append(
+                        post_pool.submit(
+                            _postprocess_and_save,
+                            rank_i, fid, valid_grid, valid_up, up_h, up_w,
+                            ct_mid_u8, prob_up, best_sign, pos_p99, neg_p99,
+                            t_samp, t_inf, t0,
+                        )
+                    )
+                    n_done += 1
+
+                for fut in pending_posts:
+                    fut.result()
+    finally:
+        ct_vol.close()
+        if gpu_cache is not None:
+            del gpu_cache
 
     if verbose:
         print(

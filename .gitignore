@@ -7,6 +7,10 @@ weights/
 __pycache__/
 *.pyc
 *.pyo
+*.so
+*.dylib
+*.o
+*.log
 .DS_Store
 
 # Secrets & credentials

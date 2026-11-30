@@ -424,6 +424,7 @@ class RollingSlabAccumulator:
         cz0: int,
         cz1: int,
         ct_strip: np.ndarray,
+        gpu_strip_hook: Callable[[int, int, torch.Tensor, torch.Tensor], None] | None = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Finalize `[cz0, cz1)` into `(band_u8, normal_i8, mask_u8)` and clear its ring slots."""
         z_indices = np.arange(cz0, cz1, dtype=np.int64)
@@ -446,9 +447,8 @@ class RollingSlabAccumulator:
             first_len = self.z_buf - s_start
             clear_slices = [slice(s_start, self.z_buf), slice(0, dz - first_len)]
 
-        mask_bool_t = (
-            torch.from_numpy(np.ascontiguousarray(ct_strip)).to(self.accum_device) > self.ct_threshold
-        )
+        ct_strip_t = torch.from_numpy(np.ascontiguousarray(ct_strip)).to(self.accum_device, non_blocking=True)
+        mask_bool_t = ct_strip_t > self.ct_threshold
         valid_t = mask_bool_t & (w > 1e-8)
 
         band_u8_t = torch.zeros((dz, self.sy, self.sx), dtype=torch.uint8, device=self.accum_device)
@@ -482,6 +482,9 @@ class RollingSlabAccumulator:
             self.s6[:, cs].zero_()
         self.slot_z[slots_np] = -1
 
+        if gpu_strip_hook is not None:
+            gpu_strip_hook(cz0, cz1, band_u8_t, ct_strip_t)
+
         return (
             band_u8_t.cpu().numpy(),
             normal_i8_t.cpu().numpy(),
@@ -493,6 +496,7 @@ class RollingSlabAccumulator:
         next_tz: int | None,
         ct_core_provider: Callable[[int, int], np.ndarray],
         write_callback: Callable[[int, int, np.ndarray, np.ndarray, np.ndarray], None],
+        gpu_strip_hook: Callable[[int, int, torch.Tensor, torch.Tensor], None] | None = None,
     ) -> int:
         """Flush all Z-strips that cannot receive weight from `next_tz` (or all if `next_tz is None`).
 
@@ -509,7 +513,9 @@ class RollingSlabAccumulator:
                 if eff_next_lo < cz1:
                     break
             ct_strip = ct_core_provider(cz0, cz1)
-            band_u8, normal_i8, mask_u8 = self._finalize_strip(cz0, cz1, ct_strip)
+            band_u8, normal_i8, mask_u8 = self._finalize_strip(
+                cz0, cz1, ct_strip, gpu_strip_hook=gpu_strip_hook
+            )
             write_callback(cz0, cz1, band_u8, normal_i8, mask_u8)
             self.next_flush_z = cz1
             flushed += cz1 - cz0

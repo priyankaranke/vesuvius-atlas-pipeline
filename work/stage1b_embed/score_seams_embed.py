@@ -159,6 +159,49 @@ def _geom_signature(low_xyz: Tuple[int, int, int], pts_a_xyz: np.ndarray, pts_b_
     return h.hexdigest()
 
 
+@torch.inference_mode()
+def score_seam_from_embedding_tensor(
+    emb_flat: torch.Tensor,
+    ua: np.ndarray,
+    ub: np.ndarray,
+    *,
+    sigma: float = DEFAULT_AFFINITY_SIGMA,
+) -> dict:
+    """GPU-native scoring directly on flattened `(D, 64^3)` float32 embedding tensor (zero full-tensor D2H copy!)."""
+    na, nb = int(ua.size), int(ub.size)
+    if na < 2 or nb < 2:
+        return {
+            "embed_dist": float("nan"),
+            "embed_prob": 0.5,
+            "sigma_a": float("nan"),
+            "sigma_b": float("nan"),
+            "n_valid_a": na,
+            "n_valid_b": nb,
+            "status": "insufficient_points",
+        }
+    dev = emb_flat.device
+    idx_all = torch.from_numpy(np.concatenate([ua, ub]).astype(np.int64, copy=False)).to(dev, non_blocking=True)
+    e_all = emb_flat.index_select(1, idx_all)  # (D, na+nb)
+    ea = e_all[:, :na]
+    eb = e_all[:, na:]
+    mu_a = ea.mean(dim=1)
+    mu_b = eb.mean(dim=1)
+    dist_t = torch.linalg.vector_norm(mu_a - mu_b)
+    sig_a_t = torch.linalg.vector_norm(ea - mu_a[:, None], dim=0).mean()
+    sig_b_t = torch.linalg.vector_norm(eb - mu_b[:, None], dim=0).mean()
+    dist, sig_a, sig_b = torch.stack((dist_t, sig_a_t, sig_b_t)).cpu().tolist()
+    prob = float(np.exp(-(dist * dist) / (2.0 * sigma * sigma)))
+    return {
+        "embed_dist": float(dist),
+        "embed_prob": prob,
+        "sigma_a": float(sig_a),
+        "sigma_b": float(sig_b),
+        "n_valid_a": na,
+        "n_valid_b": nb,
+        "status": "ok",
+    }
+
+
 def score_seam_from_embedding(
     emb_64: np.ndarray,
     low_xyz: Tuple[int, int, int],
@@ -261,7 +304,9 @@ def _write_scores_atomic(
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--candidates", type=Path, required=True, help="seam_candidates.json from stitch_raccords --dump-candidates")
-    p.add_argument("--head-checkpoint", required=True, help="Trained embed2vx_best.pt checkpoint")
+    p.add_argument("--head-checkpoint", default=None, help="Trained embed2vx_best.pt checkpoint (for atlas-mini-h)")
+    p.add_argument("--atlas-large-checkpoint", default=None, help="Optional joint atlas-large checkpoint (.pt)")
+    p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "atlas_large"), default="auto")
     p.add_argument("--output", type=Path, required=True, help="Output seam_embed_scores.json")
     p.add_argument("--scan-url", default=None, help="Override CT Zarr URL/path (defaults to candidates.json scan_url)")
     p.add_argument("--atlas-repo", default="/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h")
@@ -275,6 +320,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--reuse-scores", type=Path, default=None, help="Optional prior seam_embed_scores.json (e.g. demo_slab) to reuse identical-geometry seams")
     p.add_argument("--resume", action="store_true", help="Resume from existing --output file if present")
     p.add_argument("--checkpoint-every", type=int, default=5000, help="Atomic checkpoint interval (seams)")
+    p.add_argument("--compile", action="store_true", help="Enable torch.compile on embedding model")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
     return p.parse_args(argv)
@@ -282,6 +328,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+    if not args.head_checkpoint and not args.atlas_large_checkpoint:
+        raise ValueError("Specify either --head-checkpoint or --atlas-large-checkpoint")
+    ckpt_label = str(args.atlas_large_checkpoint or args.head_checkpoint)
+
     payload = json.loads(args.candidates.read_text(encoding="utf-8"))
     cands = payload.get("candidates", [])
     scan_url = args.scan_url or payload.get("scan_url")
@@ -290,7 +340,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"[seam_oracle] Scoring {len(cands):,} candidate seams from {args.candidates}...", flush=True)
     if not cands:
-        _write_scores_atomic(args.output, {}, head_checkpoint=args.head_checkpoint, sigma=args.sigma)
+        _write_scores_atomic(args.output, {}, head_checkpoint=ckpt_label, sigma=args.sigma)
         return 0
 
     reader = ZarrCTReader(scan_url, use_l4_mask=False)
@@ -312,9 +362,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 reuse_by_sig[sig] = rec
         print(f"[seam_oracle] Loaded {len(reuse_by_sig):,} reusable geometry signatures from {args.reuse_scores}", flush=True)
 
-    # Pre-compute centered window origins & geometry signatures, filter already-scored/reused
-    items = []
+    # Pre-compute centered window origins, 2-vx linear indices & geometry signatures;
+    # group seams sharing the EXACT same 128^3 `low_xyz` window so GPU runs ONCE per unique window!
+    win_groups: Dict[Tuple[int, int, int], List[Tuple[dict, np.ndarray, np.ndarray, str]]] = {}
     n_reused = 0
+    n_to_score = 0
     for c in cands:
         sid = c["seam_id"]
         if sid in scores:
@@ -323,7 +375,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         low_xyz = _centered_even_low_xyz(mid, vol_shape)
         pa = _candidate_points(c, "a")
         pb = _candidate_points(c, "b")
-        sig = _geom_signature(low_xyz, pa, pb)
+        ua = _unique_2vx_lin(low_xyz, pa)
+        ub = _unique_2vx_lin(low_xyz, pb)
+        ba, bb = ua.tobytes(), ub.tobytes()
+        if bb < ba:
+            ba, bb = bb, ba
+        h = hashlib.blake2b(digest_size=12)
+        h.update(f"{low_xyz[0]},{low_xyz[1]},{low_xyz[2]}|".encode("ascii"))
+        h.update(ba)
+        h.update(b"|")
+        h.update(bb)
+        sig = h.hexdigest()
+
         if sig in reuse_by_sig:
             rec = dict(reuse_by_sig[sig])
             if "u" in c:
@@ -333,81 +396,104 @@ def main(argv: Optional[List[str]] = None) -> int:
             scores[sid] = rec
             n_reused += 1
             continue
-        items.append((c, low_xyz, pa, pb, sig))
+        win_groups.setdefault(low_xyz, []).append((c, ua, ub, sig))
+        n_to_score += 1
 
     if n_reused:
         print(f"[seam_oracle] Reused {n_reused:,} identical-geometry seams (0 GPU work!)", flush=True)
 
-    if not items:
-        out_obj = _write_scores_atomic(args.output, scores, head_checkpoint=args.head_checkpoint, sigma=args.sigma)
+    if n_to_score == 0:
+        out_obj = _write_scores_atomic(args.output, scores, head_checkpoint=ckpt_label, sigma=args.sigma)
         print(f"[seam_oracle] All {len(scores):,} seams already scored -> {args.output}", flush=True)
         return 0
 
-    # Spatial sort by 128^3 chunk coordinates so adjacent batches achieve >99% RAM cache hit rate!
-    items.sort(key=lambda it: (it[1][2] // 128, it[1][1] // 128, it[1][0] // 128, it[1][2], it[1][1], it[1][0]))
+    # Spatial sort unique 128^3 windows by chunk coords so adjacent batches achieve >99% RAM cache hit rate!
+    uniq_windows = sorted(
+        win_groups.items(),
+        key=lambda kv: (kv[0][2] // 128, kv[0][1] // 128, kv[0][0] // 128, kv[0][2], kv[0][1], kv[0][0]),
+    )
+    if len(uniq_windows) < n_to_score:
+        print(
+            f"[seam_oracle] Deduplicated {n_to_score:,} seams -> {len(uniq_windows):,} unique 128^3 windows "
+            f"({100.0 * (1.0 - len(uniq_windows) / n_to_score):.1f}% fewer GPU forwards!)",
+            flush=True,
+        )
 
     device = torch.device(args.device)
-    model = load_atlas_embed_model(
+    from fused_model import load_fused_model
+
+    model, model_info = load_fused_model(
+        model_type=args.model_type,
+        atlas_large_checkpoint=args.atlas_large_checkpoint,
         atlas_repo=args.atlas_repo,
         dinovol_path=args.dinovol_path,
         weights_path=args.weights_path,
         base_checkpoint=args.base_checkpoint,
         head_checkpoint=args.head_checkpoint,
         device=device,
-    ).eval()
+        compile_model=args.compile,
+    )
+    print(f"[seam_oracle] Loaded unified model: {model_info}", flush=True)
 
     bs = args.batch_size
-    batches = [items[i : i + bs] for i in range(0, len(items), bs)]
+    batches = [uniq_windows[i : i + bs] for i in range(0, len(uniq_windows), bs)]
 
     t0 = time.perf_counter()
     scored_now = 0
     last_ckpt = 0
+    use_pin = device.type == "cuda"
 
     with ThreadPoolExecutor(max_workers=args.workers) as fetch_pool, ThreadPoolExecutor(max_workers=1) as batch_prefetcher:
-        def _load_batch(b_items):
-            ct_list = list(fetch_pool.map(lambda it: cached_reader.fetch_window_128(it[1]), b_items))
-            return np.stack(ct_list, axis=0)
+        def _load_batch(b_wins):
+            ct_list = list(fetch_pool.map(lambda kv: cached_reader.fetch_window_128(kv[0]), b_wins))
+            arr = np.stack(ct_list, axis=0)
+            t_host = torch.from_numpy(np.ascontiguousarray(arr))
+            if use_pin:
+                t_host = t_host.pin_memory()
+            return t_host
 
         next_fut = batch_prefetcher.submit(_load_batch, batches[0])
-        for b_idx, batch_items in enumerate(batches):
-            ct_batch = next_fut.result()
+        for b_idx, batch_wins in enumerate(batches):
+            t_host = next_fut.result()
             if b_idx + 1 < len(batches):
                 next_fut = batch_prefetcher.submit(_load_batch, batches[b_idx + 1])
 
-            t_in = torch.from_numpy(np.ascontiguousarray(ct_batch)).to(device, non_blocking=True)
+            t_in = t_host.to(device, non_blocking=True)
             with torch.inference_mode():
                 if not args.no_bf16 and device.type == "cuda":
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        emb = model(t_in)
+                        _b, _n, emb = model(t_in)
                 else:
-                    emb = model(t_in)
-            emb_np = emb.float().cpu().numpy()
+                    _b, _n, emb = model(t_in)
+                emb_f = emb.float()
+                d_dim = emb_f.shape[1]
+                for i, (_low_xyz, seam_list) in enumerate(batch_wins):
+                    emb_flat = emb_f[i].reshape(d_dim, -1)
+                    for cand, ua, ub, sig in seam_list:
+                        res = score_seam_from_embedding_tensor(emb_flat, ua, ub, sigma=args.sigma)
+                        res["geom_sig"] = sig
+                        if "u" in cand:
+                            res["u"] = cand["u"]
+                        if "v" in cand:
+                            res["v"] = cand["v"]
+                        scores[cand["seam_id"]] = res
+                        scored_now += 1
 
-            for i, (cand, low_xyz, pa, pb, sig) in enumerate(batch_items):
-                res = score_seam_from_embedding(emb_np[i], low_xyz, pa, pb, sigma=args.sigma)
-                res["geom_sig"] = sig
-                if "u" in cand:
-                    res["u"] = cand["u"]
-                if "v" in cand:
-                    res["v"] = cand["v"]
-                scores[cand["seam_id"]] = res
-
-            scored_now += len(batch_items)
             if (b_idx + 1) % 20 == 0 or b_idx + 1 == len(batches):
                 dt = time.perf_counter() - t0
                 rate = scored_now / max(dt, 1e-6)
-                eta_m = (len(items) - scored_now) / max(rate, 1e-6) / 60.0
+                eta_m = (n_to_score - scored_now) / max(rate, 1e-6) / 60.0
                 hit_pct = 100.0 * cached_reader.hits / max(cached_reader.hits + cached_reader.misses, 1)
                 print(
-                    f"[seam_oracle] {scored_now:,}/{len(items):,} seams ({rate:.1f} seams/s, eta={eta_m:.1f}m, "
+                    f"[seam_oracle] {scored_now:,}/{n_to_score:,} seams ({rate:.1f} seams/s, eta={eta_m:.1f}m, "
                     f"chunk_cache_hit={hit_pct:.1f}%, uniq_chunks={cached_reader.misses:,})",
                     flush=True,
                 )
             if args.checkpoint_every > 0 and (scored_now - last_ckpt) >= args.checkpoint_every:
-                _write_scores_atomic(args.output, scores, head_checkpoint=args.head_checkpoint, sigma=args.sigma)
+                _write_scores_atomic(args.output, scores, head_checkpoint=ckpt_label, sigma=args.sigma)
                 last_ckpt = scored_now
 
-    out_obj = _write_scores_atomic(args.output, scores, head_checkpoint=args.head_checkpoint, sigma=args.sigma)
+    out_obj = _write_scores_atomic(args.output, scores, head_checkpoint=ckpt_label, sigma=args.sigma)
     print(
         f"[seam_oracle] DONE in {time.perf_counter() - t0:.1f}s | ok={out_obj['n_ok']:,}/{out_obj['n_total']:,} "
         f"| median_dist={out_obj['median_embed_dist']:.3f} | uniq_chunks={cached_reader.misses:,} -> {args.output}",

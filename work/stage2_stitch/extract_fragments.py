@@ -35,13 +35,22 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from numba import njit, prange
+try:
+    from numba import njit, prange
+except ImportError:
+    def njit(fn=None, *args, **kwargs):  # type: ignore
+        return fn if fn is not None else (lambda f: f)
+
+    prange = range  # type: ignore
+
+import stage2_accel as _cpp_accel
 
 from io_utils import (
     FACE_NAMES,
@@ -52,6 +61,20 @@ from io_utils import (
     open_prediction_volume,
     save_cube_fragments,
 )
+
+
+def _init_single_thread_blas() -> None:
+    """Prevent BLAS/OpenMP thread oversubscription inside ProcessPoolExecutor workers."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    try:
+        from threadpoolctl import threadpool_limits
+
+        threadpool_limits(limits=1)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -770,6 +793,8 @@ def _conflict_aware_uf(
         return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.uint8)
     if len(eu) == 0:
         return np.arange(n_nodes, dtype=np.int32), np.zeros(n_nodes, dtype=np.uint8)
+    if _cpp_accel.is_available():
+        return _cpp_accel.conflict_aware_uf_cpp(n_nodes, eu, ev, ew, cu, cv, edot=edot)
 
     order = np.argsort(-ew, kind="mergesort")
     eu_s = eu[order]
@@ -1312,7 +1337,10 @@ def _voxel_bin_points(
     ijk -= mn
     span = ijk.max(axis=0) + 1
     keys = (ijk[:, 0] * span[1] + ijk[:, 1]) * span[2] + ijk[:, 2]
-    order = np.argsort(keys, kind="mergesort")
+    if _cpp_accel.is_available() and len(keys) >= 64:
+        order = _cpp_accel.radix_argsort_u64_cpp(keys)
+    else:
+        order = np.argsort(keys, kind="mergesort")
     keys_s = keys[order]
     uniq_mask = np.empty(len(keys_s), dtype=bool)
     uniq_mask[0] = True
@@ -1338,6 +1366,8 @@ def _compute_surface_area_vx2(zyx: np.ndarray, nrm_xyz: np.ndarray) -> float:
     """Accurate 3D digital surface area in vx^2."""
     if len(zyx) == 0:
         return 0.0
+    if _cpp_accel.is_available():
+        return _cpp_accel.compute_surface_area_vx2_cpp(zyx, nrm_xyz)
     abs_n = np.abs(nrm_xyz)
     dom = np.argmax(abs_n, axis=1)  # 0=X, 1=Y, 2=Z
     max_n = abs_n[np.arange(len(zyx)), dom]
@@ -1402,6 +1432,25 @@ def _rescue_orphan_superpatches(
     """
     if n_patches <= 1 or len(sp_u_all) == 0:
         return 0
+    if _cpp_accel.is_available():
+        return _cpp_accel.rescue_orphan_superpatches_cpp(
+            n_patches=n_patches,
+            p_sizes=p_sizes,
+            patch_to_comp=patch_to_comp,
+            patch_flip=patch_flip,
+            sp_u_all=sp_u_all,
+            sp_v_all=sp_v_all,
+            ecounts_all=ecounts_all,
+            sum_q_all=sum_q_all,
+            sum_d_all=sum_d_all,
+            sum_a_all=sum_a_all,
+            sp_cu=sp_cu,
+            sp_cv=sp_cv,
+            has_aff=has_aff,
+            aff_min_sp=aff_min_sp,
+            min_rescue_contacts=min_rescue_contacts,
+            max_orphan_voxels=max_orphan_voxels,
+        )
 
     n_comps = int(patch_to_comp.max()) + 1
     comp_members: Dict[int, List[int]] = {}
@@ -1548,11 +1597,13 @@ def extract_cube_from_arrays(
     aff_min_cc: float = 0.55,
     aff_min_sp: float = 0.65,
     aff_boost: float = 0.95,
+    n_threads: int = 0,
 ) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
     """Extract strictly single-sheet fragments from one cube (core + halo) via
     hysteresis directional NMS + hierarchical `micro_size^3` -> macro-cube
     conflict-aware super-patch assembly + Pass-2 orphan micro-patch rescue."""
     t0 = time.perf_counter()
+    use_cpp = _cpp_accel.is_available()
     seed_thr_u8 = int(round(band_thr * 255.0))
     eff_low = band_thr if (band_thr_low is None or band_thr_low >= band_thr) else float(band_thr_low)
     thr_low_u8 = int(round(eff_low * 255.0))
@@ -1580,42 +1631,72 @@ def extract_cube_from_arrays(
     lcx0, lcx1 = cx0 - rx0, cx1 - rx0
 
     # 1. Hysteresis 3D Directional NMS along ±normal (extract thin ridges down to thr_low_u8)
-    keep, delta_i8, z_cnt = _nms_pass1_count(band_u8, normal_i8, thr_low_u8)
-    z_offsets = np.zeros(D, dtype=np.int64)
-    if D > 1:
-        np.cumsum(z_cnt[:-1], out=z_offsets[1:])
-    total_n = int(z_cnt.sum())
+    occ_bits: Optional[np.ndarray] = None
+    if use_cpp:
+        total_n, ridge_idx, occ_bits, zyx, pos_xyz, nrm_xyz, bval = _cpp_accel.nms_extract_cpp(
+            band_u8, normal_i8, thr_low_u8, min_voxels, n_threads=n_threads
+        )
+        if total_n < min_voxels or ridge_idx is None:
+            meta = {
+                "cube_id": list(cube_id),
+                "read_origin_zyx": list(read_origin_zyx),
+                "core_bounds_zyx": list(core_bounds_zyx),
+                "halo": int(halo),
+                "voxel_um": float(voxel_um),
+                "n_ridge_voxels": total_n,
+                "n_micro_patches": 0,
+                "n_fragments": 0,
+                "n_splits": 0,
+                "fragments": [],
+                "cannot_link_pairs": [],
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+            return meta, {}
+    else:
+        keep, delta_i8, z_cnt = _nms_pass1_count(band_u8, normal_i8, thr_low_u8)
+        z_offsets = np.zeros(D, dtype=np.int64)
+        if D > 1:
+            np.cumsum(z_cnt[:-1], out=z_offsets[1:])
+        total_n = int(z_cnt.sum())
 
-    if total_n < min_voxels:
-        meta = {
-            "cube_id": list(cube_id),
-            "read_origin_zyx": list(read_origin_zyx),
-            "core_bounds_zyx": list(core_bounds_zyx),
-            "halo": int(halo),
-            "voxel_um": float(voxel_um),
-            "n_ridge_voxels": total_n,
-            "n_micro_patches": 0,
-            "n_fragments": 0,
-            "n_splits": 0,
-            "fragments": [],
-            "cannot_link_pairs": [],
-            "elapsed_s": round(time.perf_counter() - t0, 3),
-        }
-        return meta, {}
+        if total_n < min_voxels:
+            meta = {
+                "cube_id": list(cube_id),
+                "read_origin_zyx": list(read_origin_zyx),
+                "core_bounds_zyx": list(core_bounds_zyx),
+                "halo": int(halo),
+                "voxel_um": float(voxel_um),
+                "n_ridge_voxels": total_n,
+                "n_micro_patches": 0,
+                "n_fragments": 0,
+                "n_splits": 0,
+                "fragments": [],
+                "cannot_link_pairs": [],
+                "elapsed_s": round(time.perf_counter() - t0, 3),
+            }
+            return meta, {}
 
-    ridge_idx, zyx, pos_xyz, nrm_xyz, bval = _nms_pass2_scatter(
-        band_u8, normal_i8, keep, delta_i8, z_offsets, total_n
-    )
-    del keep, delta_i8
+        ridge_idx, zyx, pos_xyz, nrm_xyz, bval = _nms_pass2_scatter(
+            band_u8, normal_i8, keep, delta_i8, z_offsets, total_n
+        )
+        del keep, delta_i8
 
     # 2. Intra-Micro-Block (`micro_size^3`) Sign-Consistent Coplanar 26-CC + Hysteresis Seed Gate
     min_seed_vx = 8 if total_n > 50_000 else 1
-    patch_id, patch_counts = _microblock_coplanar_cc(
-        ridge_idx, zyx, pos_xyz, nrm_xyz, bval, seed_thr_u8, min_seed_vx,
-        cos_thr, coplanar_thr, micro_size,
-        aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
-        aff_min_cc, aff_boost,
-    )
+    if use_cpp:
+        patch_id, patch_counts = _cpp_accel.microblock_coplanar_cc_cpp(
+            D, H, W, zyx, pos_xyz, nrm_xyz, bval, seed_thr_u8, min_seed_vx,
+            cos_thr, coplanar_thr, micro_size,
+            aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
+            aff_min_cc, n_threads=n_threads,
+        )
+    else:
+        patch_id, patch_counts = _microblock_coplanar_cc(
+            ridge_idx, zyx, pos_xyz, nrm_xyz, bval, seed_thr_u8, min_seed_vx,
+            cos_thr, coplanar_thr, micro_size,
+            aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
+            aff_min_cc, aff_boost,
+        )
     if len(patch_counts) == 0:
         meta = {
             "cube_id": list(cube_id),
@@ -1639,43 +1720,60 @@ def extract_cube_from_arrays(
     micro_min_split = 30
     n_splits = 0
     for split_pass in range(2):
-        self_hits = _detect_self_stacking(
-            ridge_idx, zyx, pos_xyz, nrm_xyz, patch_id, patch_counts, micro_min_split
-        )
+        if use_cpp:
+            assert occ_bits is not None
+            self_hits = _cpp_accel.detect_self_stacking_cpp(
+                ridge_idx, occ_bits, pos_xyz, nrm_xyz, patch_id, patch_counts,
+                micro_min_split, n_threads=n_threads,
+            )
+        else:
+            self_hits = _detect_self_stacking(
+                ridge_idx, zyx, pos_xyz, nrm_xyz, patch_id, patch_counts, micro_min_split
+            )
         flagged = np.flatnonzero(
             (patch_counts >= micro_min_split) & (self_hits >= self_stack_min_hits)
         )
         if len(flagged) == 0:
             break
-        # Group voxel indices by patch_id ONCE in O(N) (skip discarded -1 voxels)
-        valid_vox = np.flatnonzero(patch_id >= 0)
-        order_sub = np.argsort(patch_id[valid_vox], kind="mergesort")
-        order_p = valid_vox[order_sub]
-        pid_s = patch_id[order_p]
-        p_starts = np.searchsorted(pid_s, flagged)
-        p_ends = np.searchsorted(pid_s, flagged, side="right")
 
         p_cos = cos_thr if split_pass == 0 else min(0.975, cos_thr + 0.025)
         p_cop = coplanar_thr if split_pass == 0 else max(0.50, coplanar_thr - 0.15)
         next_pid = int(patch_counts.shape[0])
-        splits_this_pass = 0
-        for idx_f, pid in enumerate(flagged.tolist()):
-            members = order_p[p_starts[idx_f]:p_ends[idx_f]]
-            if len(members) < micro_min_split:
-                continue
-            sub_labels = _split_micro_component(
-                members, zyx, pos_xyz, nrm_xyz, bval, p_cos, p_cop,
+        if use_cpp:
+            splits_this_pass, next_pid = _cpp_accel.split_flagged_micro_components_cpp(
+                zyx, pos_xyz, nrm_xyz, bval, patch_id, next_pid,
+                flagged, micro_min_split, p_cos, p_cop,
                 aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
-                aff_min_cc,
+                aff_min_cc=aff_min_cc, n_threads=n_threads,
             )
-            n_sub = int(sub_labels.max()) + 1
-            if n_sub > 1:
-                n_splits += 1
-                splits_this_pass += 1
-                for s in range(1, n_sub):
-                    sel = members[sub_labels == s]
-                    patch_id[sel] = next_pid
-                    next_pid += 1
+            n_splits += splits_this_pass
+        else:
+            # Group voxel indices by patch_id ONCE in O(N) (skip discarded -1 voxels)
+            valid_vox = np.flatnonzero(patch_id >= 0)
+            order_sub = np.argsort(patch_id[valid_vox], kind="mergesort")
+            order_p = valid_vox[order_sub]
+            pid_s = patch_id[order_p]
+            p_starts = np.searchsorted(pid_s, flagged)
+            p_ends = np.searchsorted(pid_s, flagged, side="right")
+
+            splits_this_pass = 0
+            for idx_f, pid in enumerate(flagged.tolist()):
+                members = order_p[p_starts[idx_f]:p_ends[idx_f]]
+                if len(members) < micro_min_split:
+                    continue
+                sub_labels = _split_micro_component(
+                    members, zyx, pos_xyz, nrm_xyz, bval, p_cos, p_cop,
+                    aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
+                    aff_min_cc,
+                )
+                n_sub = int(sub_labels.max()) + 1
+                if n_sub > 1:
+                    n_splits += 1
+                    splits_this_pass += 1
+                    for s in range(1, n_sub):
+                        sel = members[sub_labels == s]
+                        patch_id[sel] = next_pid
+                        next_pid += 1
         patch_counts = np.bincount(patch_id[patch_id >= 0], minlength=next_pid).astype(np.int32)
         if splits_this_pass == 0:
             break
@@ -1718,27 +1816,46 @@ def extract_cube_from_arrays(
         "orphans_rescued": 0,
     }
     if n_patches > 1:
-        # 4a. Collect all cross-patch coplanar boundary voxel edges in parallel Numba
-        raw_u, raw_v, raw_q, raw_d, raw_a = _extract_superpatch_boundary_edges(
-            ridge_idx, zyx, pos_xyz, nrm_xyz, bval, patch_id, cos_thr, coplanar_thr,
-            aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
-            aff_min_cc, aff_boost,
-        )
-        if len(raw_u) > 0:
-            ekeys = raw_u.astype(np.int64) * np.int64(n_patches) + raw_v.astype(np.int64)
-            eord = np.argsort(ekeys, kind="mergesort")
-            ekeys_s = ekeys[eord]
-            uniq_e = np.empty(len(ekeys_s), dtype=bool)
-            uniq_e[0] = True
-            uniq_e[1:] = ekeys_s[1:] != ekeys_s[:-1]
-            estarts = np.flatnonzero(uniq_e)
-            ecounts = np.diff(np.append(estarts, len(ekeys_s))).astype(np.float32)
+        # 4a. Collect & aggregate all cross-patch coplanar boundary voxel edges
+        if use_cpp:
+            sp_u_all, sp_v_all, ecounts, sum_q_all, sum_d_all, sum_a_all = (
+                _cpp_accel.extract_superpatch_boundary_edges_agg_cpp(
+                    ridge_idx, zyx, pos_xyz, nrm_xyz, bval, patch_id, n_patches,
+                    cos_thr, coplanar_thr,
+                    aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
+                    aff_min_cc, n_threads=n_threads,
+                )
+            )
+        else:
+            raw_u, raw_v, raw_q, raw_d, raw_a = _extract_superpatch_boundary_edges(
+                ridge_idx, zyx, pos_xyz, nrm_xyz, bval, patch_id, cos_thr, coplanar_thr,
+                aff_arr, lut_ch, lut_src, a_oz, a_oy, a_ox, a_sz0, a_sy0, a_sx0,
+                aff_min_cc, aff_boost,
+            )
+            if len(raw_u) > 0:
+                ekeys = raw_u.astype(np.int64) * np.int64(n_patches) + raw_v.astype(np.int64)
+                eord = np.argsort(ekeys, kind="mergesort")
+                ekeys_s = ekeys[eord]
+                uniq_e = np.empty(len(ekeys_s), dtype=bool)
+                uniq_e[0] = True
+                uniq_e[1:] = ekeys_s[1:] != ekeys_s[:-1]
+                estarts = np.flatnonzero(uniq_e)
+                ecounts = np.diff(np.append(estarts, len(ekeys_s))).astype(np.float32)
 
-            sp_u_all = raw_u[eord[estarts]]
-            sp_v_all = raw_v[eord[estarts]]
-            sum_q_all = np.add.reduceat(raw_q[eord], estarts)
-            sum_d_all = np.add.reduceat(raw_d[eord], estarts)
-            sum_a_all = np.add.reduceat(raw_a[eord], estarts)
+                sp_u_all = raw_u[eord[estarts]]
+                sp_v_all = raw_v[eord[estarts]]
+                sum_q_all = np.add.reduceat(raw_q[eord], estarts)
+                sum_d_all = np.add.reduceat(raw_d[eord], estarts)
+                sum_a_all = np.add.reduceat(raw_a[eord], estarts)
+            else:
+                sp_u_all = np.zeros(0, dtype=np.int32)
+                sp_v_all = np.zeros(0, dtype=np.int32)
+                ecounts = np.zeros(0, dtype=np.float32)
+                sum_q_all = np.zeros(0, dtype=np.float32)
+                sum_d_all = np.zeros(0, dtype=np.float32)
+                sum_a_all = np.zeros(0, dtype=np.float32)
+
+        if len(sp_u_all) > 0:
             mean_q = sum_q_all / np.maximum(ecounts, 1.0)
             mean_a = sum_a_all / np.maximum(ecounts, 1.0)
 
@@ -1762,12 +1879,6 @@ def extract_cube_from_arrays(
             sp_v = sp_v_all[keep_e]
             sp_dot = sum_d_all[keep_e].astype(np.float32)
         else:
-            sp_u_all = np.zeros(0, dtype=np.int32)
-            sp_v_all = np.zeros(0, dtype=np.int32)
-            ecounts = np.zeros(0, dtype=np.float32)
-            sum_q_all = np.zeros(0, dtype=np.float32)
-            sum_d_all = np.zeros(0, dtype=np.float32)
-            sum_a_all = np.zeros(0, dtype=np.float32)
             sp_u = np.zeros(0, dtype=np.int32)
             sp_v = np.zeros(0, dtype=np.int32)
             sp_w = np.zeros(0, dtype=np.float32)
@@ -1775,15 +1886,29 @@ def extract_cube_from_arrays(
 
         # 4b. Parallel ray-probing for super-patch normal-stacking conflicts (2.2..14.0 vx)
         sp_stride = 2 if total_n > 500_000 else 1
-        raw_cu, raw_cv = _extract_superpatch_conflicts(
-            ridge_idx, pos_xyz, nrm_xyz, patch_id,
-            t_min=2.2, t_max=14.0, lat_max=2.0, min_cos=0.70, stride=sp_stride,
-        )
-        if len(raw_cu) > 0:
-            ckeys = raw_cu.astype(np.int64) * np.int64(n_patches) + raw_cv.astype(np.int64)
-            u_ckeys, c_cnts = np.unique(ckeys, return_counts=True)
-            cand_cu = (u_ckeys // np.int64(n_patches)).astype(np.int32)
-            cand_cv = (u_ckeys % np.int64(n_patches)).astype(np.int32)
+        if use_cpp:
+            assert occ_bits is not None
+            cand_cu, cand_cv, c_cnts = _cpp_accel.extract_superpatch_conflicts_agg_cpp(
+                ridge_idx, occ_bits, pos_xyz, nrm_xyz, patch_id, n_patches,
+                t_min=2.2, t_max=14.0, lat_max=2.0, min_cos=0.70, stride=sp_stride,
+                n_threads=n_threads,
+            )
+        else:
+            raw_cu, raw_cv = _extract_superpatch_conflicts(
+                ridge_idx, pos_xyz, nrm_xyz, patch_id,
+                t_min=2.2, t_max=14.0, lat_max=2.0, min_cos=0.70, stride=sp_stride,
+            )
+            if len(raw_cu) > 0:
+                ckeys = raw_cu.astype(np.int64) * np.int64(n_patches) + raw_cv.astype(np.int64)
+                u_ckeys, c_cnts = np.unique(ckeys, return_counts=True)
+                cand_cu = (u_ckeys // np.int64(n_patches)).astype(np.int32)
+                cand_cv = (u_ckeys % np.int64(n_patches)).astype(np.int32)
+            else:
+                cand_cu = np.zeros(0, dtype=np.int32)
+                cand_cv = np.zeros(0, dtype=np.int32)
+                c_cnts = np.zeros(0, dtype=np.int64)
+
+        if len(cand_cu) > 0:
             est_hits = c_cnts * sp_stride
             min_sz = np.minimum(p_sizes[cand_cu], p_sizes[cand_cv])
             min_patch_for_conflict = 80 if total_n > 50_000 else 10
@@ -1824,7 +1949,15 @@ def extract_cube_from_arrays(
                 max_orphan_voxels=12000 if total_n > 50_000 else 2000,
             )
 
-        comp_id = _apply_patch_merge_and_flips(patch_id, patch_to_comp, patch_flip, nrm_xyz)
+        if use_cpp:
+            valid_p = patch_id >= 0
+            safe_p = np.maximum(patch_id, 0)
+            comp_id = np.where(valid_p, patch_to_comp[safe_p], -1).astype(np.int32)
+            flip_m = valid_p & (patch_flip[safe_p] == 1)
+            if np.any(flip_m):
+                nrm_xyz[flip_m] = -nrm_xyz[flip_m]
+        else:
+            comp_id = _apply_patch_merge_and_flips(patch_id, patch_to_comp, patch_flip, nrm_xyz)
         n_comp_macro = int(patch_to_comp.max()) + 1
     else:
         comp_id = patch_id
@@ -1866,36 +1999,54 @@ def extract_cube_from_arrays(
 
     # Verify residual self-stacking on final surviving fragments
     surv_counts = np.bincount(frag_id[frag_id >= 0], minlength=n_frags).astype(np.int32)
-    res_self = _detect_self_stacking(
-        ridge_idx, zyx, pos_xyz, nrm_xyz, frag_id, surv_counts, min_voxels=1
-    )
+    if use_cpp:
+        assert occ_bits is not None
+        res_self = _cpp_accel.detect_self_stacking_cpp(
+            ridge_idx, occ_bits, pos_xyz, nrm_xyz, frag_id, surv_counts,
+            min_voxels=1, n_threads=n_threads,
+        )
+    else:
+        res_self = _detect_self_stacking(
+            ridge_idx, zyx, pos_xyz, nrm_xyz, frag_id, surv_counts, min_voxels=1
+        )
 
     # 6. Within-cube normal-stacking cannot-link graph between distinct fragments
     cl_stride = 8 if total_n > 2_000_000 else (4 if total_n > 200_000 else 1)
-    cl_hits = _compute_cannot_link_pairs(
-        ridge_idx, zyx, pos_xyz, nrm_xyz, frag_id, n_frags,
-        t_min=2.0, t_max=cannot_link_t_max, lat_max=3.0, min_cos=0.70,
-        stride=cl_stride,
-    )
+    if use_cpp:
+        assert occ_bits is not None
+        cl_hits = _cpp_accel.compute_cannot_link_pairs_cpp(
+            ridge_idx, occ_bits, pos_xyz, nrm_xyz, frag_id, n_frags,
+            t_min=2.0, t_max=cannot_link_t_max, lat_max=3.0, min_cos=0.70,
+            stride=cl_stride, n_threads=n_threads,
+        )
+    else:
+        cl_hits = _compute_cannot_link_pairs(
+            ridge_idx, zyx, pos_xyz, nrm_xyz, frag_id, n_frags,
+            t_min=2.0, t_max=cannot_link_t_max, lat_max=3.0, min_cos=0.70,
+            stride=cl_stride,
+        )
     eff_cl_min_hits = cannot_link_min_hits if total_n > 50_000 else min(cannot_link_min_hits, 8)
     eff_cl_min_frac = cannot_link_min_frac if total_n > 50_000 else min(cannot_link_min_frac, 0.03)
+    min_h = max(eff_cl_min_hits // cl_stride, 3)
+    nz_a, nz_b = np.nonzero(np.triu(cl_hits, k=1) >= min_h)
     cannot_link_pairs: List[List[int]] = []
-    for a in range(n_frags):
-        for b in range(a + 1, n_frags):
-            min_h = max(eff_cl_min_hits // cl_stride, 3)
-            smaller = min(int(surv_counts[a]), int(surv_counts[b]))
-            frac = (float(cl_hits[a, b]) * cl_stride) / max(smaller, 1)
-            if cl_hits[a, b] >= min_h and frac >= eff_cl_min_frac:
-                cannot_link_pairs.append([int(a), int(b), int(cl_hits[a, b] * cl_stride)])
+    for a, b in zip(nz_a.tolist(), nz_b.tolist()):
+        smaller = min(int(surv_counts[a]), int(surv_counts[b]))
+        frac = (float(cl_hits[a, b]) * cl_stride) / max(smaller, 1)
+        if frac >= eff_cl_min_frac:
+            cannot_link_pairs.append([int(a), int(b), int(cl_hits[a, b] * cl_stride)])
 
-    # 7. Group surviving voxels by frag_id in O(N) via sorting once
-    keep_idx = np.flatnonzero(frag_id >= 0)
-    f_of_k = frag_id[keep_idx]
-    order = np.argsort(f_of_k, kind="mergesort")
-    keep_idx = keep_idx[order]
-    f_of_k = f_of_k[order]
-    f_starts = np.searchsorted(f_of_k, np.arange(n_frags))
-    f_ends = np.searchsorted(f_of_k, np.arange(n_frags), side="right")
+    # 7. Group surviving voxels by frag_id in O(N)
+    if use_cpp:
+        keep_idx, f_starts, f_ends = _cpp_accel.group_voxels_by_frag_id_cpp(frag_id, n_frags)
+    else:
+        keep_idx = np.flatnonzero(frag_id >= 0)
+        f_of_k = frag_id[keep_idx]
+        order = np.argsort(f_of_k, kind="mergesort")
+        keep_idx = keep_idx[order]
+        f_of_k = f_of_k[order]
+        f_starts = np.searchsorted(f_of_k, np.arange(n_frags))
+        f_ends = np.searchsorted(f_of_k, np.arange(n_frags), side="right")
 
     origin_xyz = np.array([rx0, ry0, rz0], dtype=np.float32)
     vx_to_mm2 = (voxel_um * 1e-3) ** 2
@@ -2003,15 +2154,36 @@ def extract_cube_from_arrays(
     return meta, arrays
 
 
+_WORKER_VOL_CACHE: Dict[str, PredictionVolume] = {}
+_WORKER_AFF_CACHE: Dict[str, AffinityVolume] = {}
+
+
 def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     """Worker entrypoint for multi-process cube extraction."""
-    import numba
-
     n_threads = job.get("numba_threads")
     if n_threads is not None and n_threads >= 1:
-        numba.set_num_threads(int(n_threads))
-    vol = open_prediction_volume(job["pred_path"])
-    aff_vol = open_affinity_volume(job["embed_affinity_path"]) if job.get("embed_affinity_path") else None
+        try:
+            import numba
+
+            numba.set_num_threads(int(n_threads))
+        except ImportError:
+            pass
+    cpp_threads = int(n_threads) if (n_threads is not None and n_threads >= 1) else 1
+
+    pred_key = job["pred_path"]
+    vol = _WORKER_VOL_CACHE.get(pred_key)
+    if vol is None:
+        vol = open_prediction_volume(pred_key)
+        _WORKER_VOL_CACHE[pred_key] = vol
+
+    aff_key = job.get("embed_affinity_path")
+    aff_vol = None
+    if aff_key:
+        aff_vol = _WORKER_AFF_CACHE.get(aff_key)
+        if aff_vol is None:
+            aff_vol = open_affinity_volume(aff_key)
+            _WORKER_AFF_CACHE[aff_key] = aff_vol
+
     cz, cy, cx = job["cube_id"]
     cpath = Path(job["cpath"])
     rz0, rz1, ry0, ry1, rx0, rx1 = job["read_bounds"]
@@ -2041,14 +2213,19 @@ def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         }
         save_cube_fragments(cpath, cmeta, {})
     else:
-        nrm_i8 = vol.read_normal_subvolume(rz0, rz1, ry0, ry1, rx0, rx1)
         aff_kwargs: Dict[str, Any] = {}
         if aff_vol is not None:
-            aff_u8, off_l0, start_2vx = aff_vol.read_for_l0_box(
-                vol.z0 + rz0, vol.z0 + rz1,
-                vol.y0 + ry0, vol.y0 + ry1,
-                vol.x0 + rx0, vol.x0 + rx1,
-            )
+            # Overlap normal and 2-vx affinity Zarr decompression across 2 threads
+            with ThreadPoolExecutor(max_workers=2) as io_ex:
+                f_nrm = io_ex.submit(vol.read_normal_subvolume, rz0, rz1, ry0, ry1, rx0, rx1)
+                f_aff = io_ex.submit(
+                    aff_vol.read_for_l0_box,
+                    vol.z0 + rz0, vol.z0 + rz1,
+                    vol.y0 + ry0, vol.y0 + ry1,
+                    vol.x0 + rx0, vol.x0 + rx1,
+                )
+                nrm_i8 = f_nrm.result()
+                aff_u8, off_l0, start_2vx = f_aff.result()
             aff_kwargs = {
                 "aff_u8": aff_u8,
                 "aff_lut_ch": aff_vol.lut_ch,
@@ -2059,6 +2236,8 @@ def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                 "aff_min_sp": job["aff_min_sp"],
                 "aff_boost": job["aff_boost"],
             }
+        else:
+            nrm_i8 = vol.read_normal_subvolume(rz0, rz1, ry0, ry1, rx0, rx1)
         cmeta, arrays = extract_cube_from_arrays(
             band_u8=band_u8,
             normal_i8=nrm_i8,
@@ -2085,6 +2264,7 @@ def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             cannot_link_min_hits=job["cannot_link_min_hits"],
             cannot_link_min_frac=job["cannot_link_min_frac"],
             rescue_orphans=job["rescue_orphans"],
+            n_threads=cpp_threads,
             **aff_kwargs,
         )
         save_cube_fragments(cpath, cmeta, arrays)
@@ -2238,7 +2418,11 @@ def extract_volume_cubes(
 
     n_done = len(cube_records)
     if workers > 1 and len(pending_jobs) > 1:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
+        # Ensure native C++ shared library is built once in parent before forking workers
+        _cpp_accel.is_available()
+        with ProcessPoolExecutor(
+            max_workers=workers, initializer=_init_single_thread_blas
+        ) as ex:
             for rec in ex.map(_extract_one_cube_worker, pending_jobs):
                 n_done += 1
                 if rec["n_fragments"] > 0:

@@ -179,8 +179,11 @@ class AffinityRollingAccumulator:
                 first_len = self.z_buf - s_start
                 clear_slices = [slice(s_start, self.z_buf), slice(0, dz - first_len)]
 
-            fg_mask_np = fg_mask_provider(cz0, cz1)
-            fg_t = torch.from_numpy(np.ascontiguousarray(fg_mask_np)).to(self.dev)
+            fg_mask_in = fg_mask_provider(cz0, cz1)
+            if isinstance(fg_mask_in, torch.Tensor):
+                fg_t = fg_mask_in.to(self.dev, dtype=torch.bool, non_blocking=True)
+            else:
+                fg_t = torch.from_numpy(np.ascontiguousarray(fg_mask_in)).to(self.dev, dtype=torch.bool)
             valid = fg_t & (w > 1e-8)
 
             out_u8 = torch.zeros((13, dz, self.sy, self.sx), dtype=torch.uint8, device=self.dev)

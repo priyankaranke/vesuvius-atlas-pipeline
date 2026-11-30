@@ -37,7 +37,7 @@ import os
 import struct
 import time
 import uuid as uuid_lib
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -53,6 +53,7 @@ from scipy import ndimage, sparse
 from scipy.sparse.linalg import cg, spsolve
 from scipy.spatial import cKDTree
 
+import stage2_accel as _cpp_accel
 from io_utils import load_cube_fragments, open_ct_source, open_prediction_volume
 
 
@@ -115,8 +116,9 @@ def _build_undirected_csr_nb(
     ev: np.ndarray,
     du_e: np.ndarray,
     dv_e: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build symmetric CSR adjacency + edge differentials in O(K + E) with zero Python objects."""
+    w_e: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build symmetric CSR adjacency + edge differentials + weights in O(K + E) with zero Python objects."""
     E = eu.shape[0]
     deg = np.zeros(K, dtype=np.int32)
     for i in range(E):
@@ -130,23 +132,28 @@ def _build_undirected_csr_nb(
     nbrs = np.empty(total, dtype=np.int32)
     out_du = np.empty(total, dtype=np.float64)
     out_dv = np.empty(total, dtype=np.float64)
+    out_w = np.empty(total, dtype=np.float64)
     cursor = indptr[:-1].copy()
+    has_w = w_e.shape[0] == E
     for i in range(E):
         a = eu[i]
         b = ev[i]
         du = du_e[i]
         dv = dv_e[i]
+        w = w_e[i] if has_w else 1.0
         pa = cursor[a]
         nbrs[pa] = b
         out_du[pa] = du
         out_dv[pa] = dv
+        out_w[pa] = w
         cursor[a] = pa + 1
         pb = cursor[b]
         nbrs[pb] = a
         out_du[pb] = -du
         out_dv[pb] = -dv
+        out_w[pb] = w
         cursor[b] = pb + 1
-    return indptr, nbrs, out_du, out_dv, deg
+    return indptr, nbrs, out_du, out_dv, out_w, deg
 
 
 @njit
@@ -301,7 +308,7 @@ def _smooth_normals_and_build_graph(
       comp_keep  : int32 (K_main,) indices of nodes in main connected component
     """
     K = len(pts)
-    tree = cKDTree(pts)
+    tree = cKDTree(pts, compact_nodes=False, balanced_tree=False)
     r_nbr = max(2.6 * s_graph, 6.0)
     k_query = min(18, K)
     dists, nbrs = tree.query(pts, k=k_query, distance_upper_bound=r_nbr)
@@ -447,10 +454,10 @@ def _parameterize_sheet_uv(
     t_u[good_tu] /= tu_len[good_tu]
 
     # Build flat CSR adjacency once (zero Python tuple/list overhead even at 3M+ nodes!)
-    dummy_d = np.zeros(len(eu), dtype=np.float64)
-    indptr, nbrs, _, _, deg = _build_undirected_csr_nb(K, eu, ev, dummy_d, dummy_d)
-
+    empty_w = np.zeros(0, dtype=np.float64)
     if not np.all(good_tu) and np.any(good_tu):
+        dummy_d = np.zeros(len(eu), dtype=np.float64)
+        indptr, nbrs, _, _, _, deg = _build_undirected_csr_nb(K, eu, ev, dummy_d, dummy_d, empty_w)
         _propagate_tu_nb(indptr, nbrs, nrm, t_u, good_tu)
 
     # Local v-tangent orthogonal to both nrm and t_u: t_v = normalize(t_u x n)
@@ -470,11 +477,13 @@ def _parameterize_sheet_uv(
     elen2 = np.maximum(np.sum(dp * dp, axis=1), 1.0)
     w_e = 1.0 / elen2
 
+    # Build final CSR with edge differentials & weights once
+    indptr, nbrs, out_du, out_dv, out_w, deg = _build_undirected_csr_nb(K, eu, ev, du_e, dv_e, w_e)
+
     # Pick central highest-degree node as anchor
     root = int(np.argmax(deg))
 
     # Fast Numba CSR BFS spanning-tree initialization
-    indptr, nbrs, out_du, out_dv, _ = _build_undirected_csr_nb(K, eu, ev, du_e, dv_e)
     u0, v0 = _bfs_init_uv_nb(indptr, nbrs, out_du, out_dv, root)
 
     # Check if linear Z-projection applies BEFORE running CG on v (skips half of CG solves!)
@@ -489,26 +498,40 @@ def _parameterize_sheet_uv(
     diag[root] += anchor_w
     diag[diag == 0.0] = 1.0
 
-    rows = np.concatenate([eu, ev, np.arange(K, dtype=np.int32)])
-    cols = np.concatenate([ev, eu, np.arange(K, dtype=np.int32)])
-    vals = np.concatenate([-w_e, -w_e, diag])
-    L = sparse.coo_matrix((vals, (rows, cols)), shape=(K, K)).tocsr()
-
     b_u = np.zeros(K, dtype=np.float64)
     np.add.at(b_u, eu, -w_e * du_e)
     np.add.at(b_u, ev, +w_e * du_e)
 
-    # Diagonal Jacobi preconditioner (u0 from BFS is already within ~1% of exact Poisson!)
-    M_inv = sparse.diags(1.0 / diag)
-    u_sol, _ = cg(L, b_u, x0=u0, M=M_inv, rtol=3e-4, maxiter=250)
-
-    if use_v_lin:
-        v_sol = (pts.astype(np.float64) - pts[root].astype(np.float64)) @ e_v
+    if _cpp_accel.is_available():
+        u_sol = _cpp_accel.solve_poisson_csr_pcg_cpp(
+            indptr, nbrs, out_w, diag, b_u, u0, rtol=3e-4, maxiter=250
+        )
+        if use_v_lin:
+            v_sol = (pts.astype(np.float64) - pts[root].astype(np.float64)) @ e_v
+        else:
+            b_v = np.zeros(K, dtype=np.float64)
+            np.add.at(b_v, eu, -w_e * dv_e)
+            np.add.at(b_v, ev, +w_e * dv_e)
+            v_sol = _cpp_accel.solve_poisson_csr_pcg_cpp(
+                indptr, nbrs, out_w, diag, b_v, v0, rtol=3e-4, maxiter=250
+            )
     else:
-        b_v = np.zeros(K, dtype=np.float64)
-        np.add.at(b_v, eu, -w_e * dv_e)
-        np.add.at(b_v, ev, +w_e * dv_e)
-        v_sol, _ = cg(L, b_v, x0=v0, M=M_inv, rtol=3e-4, maxiter=250)
+        rows = np.concatenate([eu, ev, np.arange(K, dtype=np.int32)])
+        cols = np.concatenate([ev, eu, np.arange(K, dtype=np.int32)])
+        vals = np.concatenate([-w_e, -w_e, diag])
+        L = sparse.coo_matrix((vals, (rows, cols)), shape=(K, K)).tocsr()
+
+        # Diagonal Jacobi preconditioner (u0 from BFS is already within ~1% of exact Poisson!)
+        M_inv = sparse.diags(1.0 / diag)
+        u_sol, _ = cg(L, b_u, x0=u0, M=M_inv, rtol=3e-4, maxiter=250)
+
+        if use_v_lin:
+            v_sol = (pts.astype(np.float64) - pts[root].astype(np.float64)) @ e_v
+        else:
+            b_v = np.zeros(K, dtype=np.float64)
+            np.add.at(b_v, eu, -w_e * dv_e)
+            np.add.at(b_v, ev, +w_e * dv_e)
+            v_sol, _ = cg(L, b_v, x0=v0, M=M_inv, rtol=3e-4, maxiter=250)
 
     return u_sol.astype(np.float32), v_sol.astype(np.float32)
 
@@ -590,25 +613,35 @@ def _snap_points_to_band_ridge(
     sub = pred_vol.read_band_subvolume(lz0, lz1, ly0, ly1, lx0, lx1)
     sD, sH, sW = sub.shape
     ts = np.linspace(-max_shift_vx, max_shift_vx, int(round(2.0 * max_shift_vx / 0.5)) + 1, dtype=np.float32)
+    # Vectorized exact ±normal ridge snap (matches loop tie-breaking: highest band, then smallest |t|)
+    px = (lx - lx0).astype(np.float64)[:, None]  # (M, 1)
+    py = (ly - ly0).astype(np.float64)[:, None]
+    pz = (lz - lz0).astype(np.float64)[:, None]
+    nx = nrm_xyz[:, 0].astype(np.float64)[:, None]
+    ny = nrm_xyz[:, 1].astype(np.float64)[:, None]
+    nz = nrm_xyz[:, 2].astype(np.float64)[:, None]
+    ts_f64 = ts.astype(np.float64)[None, :]  # (1, T)
+
+    ix = np.rint(px + ts_f64 * nx).astype(np.int32)
+    iy = np.rint(py + ts_f64 * ny).astype(np.int32)
+    iz = np.rint(pz + ts_f64 * nz).astype(np.int32)
+    inb = (iz >= 0) & (iz < sD) & (iy >= 0) & (iy < sH) & (ix >= 0) & (ix < sW)
+    bv = np.full(ix.shape, -1, dtype=np.int32)
+    if np.any(inb):
+        bv[inb] = sub[iz[inb], iy[inb], ix[inb]].astype(np.int32)
+    # Lexicographic score: maximize bv, tie-break by smallest |t|
+    abs_t = np.abs(ts_f64)
+    score = bv.astype(np.float64) * 1000.0 - abs_t
+    best_j = np.argmax(score, axis=1)
+    best_b = bv[np.arange(len(pts_xyz)), best_j]
+    best_t = ts[best_j]
+
     out = pts_xyz.copy()
-    for i in range(len(pts_xyz)):
-        px, py, pz = float(lx[i] - lx0), float(ly[i] - ly0), float(lz[i] - lz0)
-        nx, ny, nz = float(nrm_xyz[i, 0]), float(nrm_xyz[i, 1]), float(nrm_xyz[i, 2])
-        best_b = -1
-        best_t = 0.0
-        for t in ts:
-            ix = int(round(px + float(t) * nx))
-            iy = int(round(py + float(t) * ny))
-            iz = int(round(pz + float(t) * nz))
-            if 0 <= iz < sD and 0 <= iy < sH and 0 <= ix < sW:
-                bv = int(sub[iz, iy, ix])
-                if bv > best_b or (bv == best_b and abs(float(t)) < abs(best_t)):
-                    best_b = bv
-                    best_t = float(t)
-        if best_b >= min_band_u8 and abs(best_t) > 1e-4:
-            out[i, 0] += best_t * nx
-            out[i, 1] += best_t * ny
-            out[i, 2] += best_t * nz
+    apply_m = (best_b >= min_band_u8) & (np.abs(best_t) > 1e-4)
+    if np.any(apply_m):
+        out[apply_m, 0] += best_t[apply_m] * nrm_xyz[apply_m, 0]
+        out[apply_m, 1] += best_t[apply_m] * nrm_xyz[apply_m, 1]
+        out[apply_m, 2] += best_t[apply_m] * nrm_xyz[apply_m, 2]
     return out
 
 
@@ -802,7 +835,7 @@ def remesh_feuille_to_grid(
     H = max(H, 2)
 
     uv_nodes = np.stack([u, v], axis=1)
-    uv_tree = cKDTree(uv_nodes)
+    uv_tree = cKDTree(uv_nodes, compact_nodes=False, balanced_tree=False)
 
     cols_u = u_min + np.arange(W, dtype=np.float32) * grid_step
     rows_v = v_min + np.arange(H, dtype=np.float32) * grid_step
@@ -1045,8 +1078,13 @@ def write_single_obj(
     color_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> None:
     """Write a single-feuille Wavefront .obj (in L0 voxel coords; optional vertex RGB)."""
+    hdr = f"# Vertices: {len(verts)}, Faces: {len(faces)}\n"
+    if _cpp_accel.write_obj_chunk_cpp(
+        path, False, hdr, verts, v_nrms, faces, 1, color_rgb=color_rgb
+    ):
+        return
     with open(path, "w", encoding="utf-8") as f:
-        f.write(f"# Vertices: {len(verts)}, Faces: {len(faces)}\n")
+        f.write(hdr)
         if color_rgb is not None:
             r, g, b = color_rgb[0] / 255.0, color_rgb[1] / 255.0, color_rgb[2] / 255.0
             f.writelines(
@@ -1073,6 +1111,19 @@ def write_bundled_obj_and_mtl(
             mf.write(f"Kd {r:.4f} {g:.4f} {b:.4f}\n")
             mf.write(f"Ka {0.25*r:.4f} {0.25*g:.4f} {0.25*b:.4f}\n")
             mf.write("Ks 0.08 0.08 0.08\nNs 16.0\nd 1.0\n\n")
+
+    if _cpp_accel.is_available():
+        v_offset = 1
+        with open(obj_p, "wb") as of:
+            of.write(f"mtllib {mtl_p.name}\n".encode("utf-8"))
+        for m in meshes:
+            hdr = f"g {m['name']}\nusemtl {m['name']}\n"
+            _cpp_accel.write_obj_chunk_cpp(
+                obj_p, True, hdr, m["verts"], m["v_nrms"], m["faces"],
+                v_offset, color_rgb=m["color_rgb"],
+            )
+            v_offset += len(m["verts"])
+        return
 
     v_offset = 1
     with open(obj_p, "w", encoding="utf-8") as of:
@@ -1155,7 +1206,7 @@ def write_bundled_ply(
 # ---------------------------------------------------------------------------
 
 
-@njit
+@njit(nogil=True)
 def _rasterize_triangles(
     sx: np.ndarray,
     sy: np.ndarray,
@@ -1718,6 +1769,7 @@ def export_and_render_feuilles(
             )
 
     if workers > 1 and len(jobs) > 1:
+        _cpp_accel.is_available()
         with ProcessPoolExecutor(
             max_workers=workers, initializer=_init_single_thread_blas
         ) as ex:
@@ -1740,21 +1792,27 @@ def export_and_render_feuilles(
         write_bundled_ply(out_p / "bundled_feuilles.ply", all_v, all_n, all_cf, all_f)
         write_bundled_ply(out_p / "bundled_fragments.ply", all_v, all_n, all_cg, all_f)
 
-        # Render multi-angle 3D verification views matching Timeline_1.mp4!
+        # Render multi-angle 3D verification views in parallel (Numba nogil=True)!
         views = [
             ("view_frame068.png", (0.18, -0.15, -0.97), (0.0, -1.0, 0.0), -20.0, all_cf),
             ("view_frame066.png", (-0.12, 0.35, -0.93), (0.0, -1.0, 0.0), 15.0, all_cf),
             ("view_side.png", (0.88, -0.30, -0.36), (0.0, 0.0, 1.0), 0.0, all_cf),
             ("view_fragments.png", (0.18, -0.15, -0.97), (0.0, -1.0, 0.0), -20.0, all_cg),
         ]
-        for fname, cdir, upv, roll, col in views:
+
+        def _render_one(v_spec):
+            fname, cdir, upv, roll, col = v_spec
             rp = renders_dir / fname
             render_mesh_view(
                 all_v, all_f, col, rp,
                 cam_dir=cdir, up_vec=upv, roll_deg=roll,
                 width=render_width, height=render_height,
             )
-            render_files[fname] = str(rp)
+            return fname, str(rp)
+
+        with ThreadPoolExecutor(max_workers=4) as r_ex:
+            for fname, rp_str in r_ex.map(_render_one, views):
+                render_files[fname] = rp_str
 
     summary = {
         "stitch_dir": str(st_p),
