@@ -234,6 +234,9 @@ class Stage1ZarrWriter:
         metadata: Dict[str, Any],
         chunk_size: int = 128,
         resume: bool = True,
+        clevel: int = 3,
+        write_empty_chunks: bool = True,
+        write_workers: int = 1,
     ) -> None:
         import zarr
         from numcodecs import Blosc
@@ -243,6 +246,12 @@ class Stage1ZarrWriter:
         self.z0, self.z1, self.y0, self.y1, self.x0, self.x1 = self.bbox_zyx
         self.shape_zyx = (self.z1 - self.z0, self.y1 - self.y0, self.x1 - self.x0)
         self.chunk_size = int(chunk_size)
+        self.write_workers = max(1, int(write_workers))
+        self._write_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=self.write_workers)
+            if self.write_workers > 1
+            else None
+        )
         self.state_path = self.root_path / ".completed_macro_tiles.json"
 
         # Canonical provenance dict checked on resume
@@ -278,8 +287,9 @@ class Stage1ZarrWriter:
             json.dumps(self.provenance, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
 
-        compressor = Blosc(cname="zstd", clevel=3, shuffle=Blosc.BITSHUFFLE)
+        compressor = Blosc(cname="zstd", clevel=int(clevel), shuffle=Blosc.BITSHUFFLE)
         exists = (self.root_path / ".zgroup").exists()
+        self._existed_on_open = exists
         if exists and not resume:
             raise FileExistsError(
                 f"Output Zarr already exists at {self.root_path} (pass --resume to continue)"
@@ -310,6 +320,7 @@ class Stage1ZarrWriter:
                 fill_value=0,
                 compressor=compressor,
                 dimension_separator="/",
+                write_empty_chunks=bool(write_empty_chunks),
             )
             self.normal = self.group.create_dataset(
                 "normal",
@@ -319,6 +330,7 @@ class Stage1ZarrWriter:
                 fill_value=0,
                 compressor=compressor,
                 dimension_separator="/",
+                write_empty_chunks=bool(write_empty_chunks),
             )
             self.ct_mask = self.group.create_dataset(
                 "ct_mask",
@@ -328,6 +340,7 @@ class Stage1ZarrWriter:
                 fill_value=0,
                 compressor=compressor,
                 dimension_separator="/",
+                write_empty_chunks=bool(write_empty_chunks),
             )
             self.group.attrs.update({**self.provenance, "config_hash": self.config_hash})
 
@@ -354,19 +367,90 @@ class Stage1ZarrWriter:
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, self.state_path)
 
+    def _clear_empty_region(
+        self, lz0: int, lz1: int, ly0: int, ly1: int, lx0: int, lx1: int
+    ) -> None:
+        """Ensure an all-zero region reads back as 0 (no-op on fresh Zarr; deletes stale chunks on resume)."""
+        if not self._existed_on_open:
+            return
+        ch = self.chunk_size
+        aligned = (
+            lz0 % ch == 0 and ly0 % ch == 0 and lx0 % ch == 0
+            and (lz1 % ch == 0 or lz1 == self.shape_zyx[0])
+            and (ly1 % ch == 0 or ly1 == self.shape_zyx[1])
+            and (lx1 % ch == 0 or lx1 == self.shape_zyx[2])
+        )
+        if aligned:
+            for cz in range(lz0 // ch, (lz1 - 1) // ch + 1):
+                for cy in range(ly0 // ch, (ly1 - 1) // ch + 1):
+                    for cx in range(lx0 // ch, (lx1 - 1) // ch + 1):
+                        for p in (
+                            self.root_path / "band" / str(cz) / str(cy) / str(cx),
+                            self.root_path / "ct_mask" / str(cz) / str(cy) / str(cx),
+                            self.root_path / "normal" / "0" / str(cz) / str(cy) / str(cx),
+                        ):
+                            try:
+                                p.unlink()
+                            except FileNotFoundError:
+                                pass
+        else:
+            dz, dy, dx = lz1 - lz0, ly1 - ly0, lx1 - lx0
+            self.band[lz0:lz1, ly0:ly1, lx0:lx1] = np.zeros((dz, dy, dx), dtype=np.uint8)
+            self.normal[:, lz0:lz1, ly0:ly1, lx0:lx1] = np.zeros((3, dz, dy, dx), dtype=np.int8)
+            self.ct_mask[lz0:lz1, ly0:ly1, lx0:lx1] = np.zeros((dz, dy, dx), dtype=np.uint8)
+
+    def clear_macro_tile(self, bbox: Tuple[int, int, int, int, int, int]) -> None:
+        """Fast all-zero clear for an empty macro-tile (no-op on fresh Zarr)."""
+        gz0, gz1, gy0, gy1, gx0, gx1 = bbox
+        self._clear_empty_region(
+            gz0 - self.z0, gz1 - self.z0,
+            gy0 - self.y0, gy1 - self.y0,
+            gx0 - self.x0, gx1 - self.x0,
+        )
+
     def write_strip(
         self,
         gz0: int, gz1: int,
         gy0: int, gy1: int,
         gx0: int, gx1: int,
-        band_u8: np.ndarray,
-        normal_i8: np.ndarray,
-        mask_u8: np.ndarray,
+        band_u8: Optional[np.ndarray],
+        normal_i8: Optional[np.ndarray],
+        mask_u8: Optional[np.ndarray],
     ) -> None:
-        """Write a finalized strip at global coordinates into local Zarr coordinates."""
+        """Write a finalized strip at global coordinates into local Zarr coordinates.
+
+        When `band_u8 is None`, treats the entire strip as all-zero (`fill_value=0`).
+        When `write_workers > 1` and the strip spans multiple Y-chunks, compresses and
+        writes disjoint Y-chunk bands concurrently across threads.
+        """
         lz0, lz1 = gz0 - self.z0, gz1 - self.z0
         ly0, ly1 = gy0 - self.y0, gy1 - self.y0
         lx0, lx1 = gx0 - self.x0, gx1 - self.x0
-        self.band[lz0:lz1, ly0:ly1, lx0:lx1] = band_u8
-        self.normal[:, lz0:lz1, ly0:ly1, lx0:lx1] = normal_i8
-        self.ct_mask[lz0:lz1, ly0:ly1, lx0:lx1] = mask_u8
+
+        if band_u8 is None or normal_i8 is None or mask_u8 is None:
+            self._clear_empty_region(lz0, lz1, ly0, ly1, lx0, lx1)
+            return
+
+        ch = self.chunk_size
+        if self._write_pool is not None and (ly0 % ch == 0) and (ly1 - ly0) > ch:
+            y_bands = [(y, min(ly1, y + ch)) for y in range(ly0, ly1, ch)]
+
+            def _write_y(yb: Tuple[int, int]) -> None:
+                ya, yb_end = yb
+                sa, sb = ya - ly0, yb_end - ly0
+                self.band[lz0:lz1, ya:yb_end, lx0:lx1] = band_u8[:, sa:sb, :]
+                self.normal[:, lz0:lz1, ya:yb_end, lx0:lx1] = normal_i8[:, :, sa:sb, :]
+                self.ct_mask[lz0:lz1, ya:yb_end, lx0:lx1] = mask_u8[:, sa:sb, :]
+
+            futs = [self._write_pool.submit(_write_y, yb) for yb in y_bands]
+            for f in futs:
+                f.result()
+        else:
+            self.band[lz0:lz1, ly0:ly1, lx0:lx1] = band_u8
+            self.normal[:, lz0:lz1, ly0:ly1, lx0:lx1] = normal_i8
+            self.ct_mask[lz0:lz1, ly0:ly1, lx0:lx1] = mask_u8
+
+    def close(self) -> None:
+        if self._write_pool is not None:
+            self._write_pool.shutdown(wait=True)
+            self._write_pool = None

@@ -313,6 +313,30 @@ class RollingSlabAccumulator:
         self.last_tz = -1
         self._weight_cache: dict[Tuple[bool, bool, bool, bool, bool, bool], Tuple[torch.Tensor, int, int]] = {}
 
+    def reset(self, core_bbox: Tuple[int, int, int, int, int, int]) -> None:
+        """Reuse existing GPU/CPU ring-buffer tensors for a new macro-tile of identical `(sy, sx)`."""
+        z0, z1, y0, y1, x0, x1 = core_bbox
+        if (y1 - y0) != self.sy or (x1 - x0) != self.sx:
+            raise ValueError(
+                f"Cannot reset RollingSlabAccumulator from ({self.sy}, {self.sx}) "
+                f"to ({y1 - y0}, {x1 - x0})"
+            )
+        dirty = np.flatnonzero(self.slot_z >= 0)
+        if dirty.size > 0:
+            if dirty.size == self.z_buf:
+                self.band_sum.zero_()
+                self.w_sum.zero_()
+                self.s6.zero_()
+            else:
+                idx_t = torch.from_numpy(dirty).to(self.accum_device)
+                self.band_sum.index_fill_(0, idx_t, 0.0)
+                self.w_sum.index_fill_(0, idx_t, 0.0)
+                self.s6.index_fill_(1, idx_t, 0.0)
+            self.slot_z[:] = -1
+        self.z0, self.z1, self.y0, self.y1, self.x0, self.x1 = z0, z1, y0, y1, x0, x1
+        self.next_flush_z = self.z0
+        self.last_tz = -1
+
     def _get_weight(self, tz: int, ty: int, tx: int) -> Tuple[torch.Tensor, int, int]:
         flags = (
             tz == 0,
@@ -424,8 +448,11 @@ class RollingSlabAccumulator:
         cz0: int,
         cz1: int,
         ct_strip: np.ndarray,
-        gpu_strip_hook: Callable[[int, int, torch.Tensor, torch.Tensor], None] | None = None,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        gpu_strip_hook: Callable[[int, int, torch.Tensor | None, torch.Tensor | None], None] | None = None,
+        *,
+        skip_empty_d2h: bool = False,
+        gpu_write_callback: Callable[[int, int, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None], None] | None = None,
+    ) -> Tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Finalize `[cz0, cz1)` into `(band_u8, normal_i8, mask_u8)` and clear its ring slots."""
         z_indices = np.arange(cz0, cz1, dtype=np.int64)
         slots_np = z_indices % self.z_buf
@@ -447,7 +474,22 @@ class RollingSlabAccumulator:
             first_len = self.z_buf - s_start
             clear_slices = [slice(s_start, self.z_buf), slice(0, dz - first_len)]
 
-        ct_strip_t = torch.from_numpy(np.ascontiguousarray(ct_strip)).to(self.accum_device, non_blocking=True)
+        # Fast empty-strip shortcut: if CT has no foreground > ct_threshold in this strip,
+        # band, normal, and ct_mask are all mathematically 0 -> skip GPU alloc + D2H + Blosc!
+        if skip_empty_d2h and not bool((ct_strip > self.ct_threshold).any()):
+            for cs in clear_slices:
+                self.w_sum[cs].zero_()
+                self.band_sum[cs].zero_()
+                self.s6[:, cs].zero_()
+            self.slot_z[slots_np] = -1
+            if gpu_strip_hook is not None:
+                gpu_strip_hook(cz0, cz1, None, None)
+            if gpu_write_callback is not None:
+                gpu_write_callback(cz0, cz1, None, None, None)
+            return None, None, None
+
+        ct_contig = ct_strip if ct_strip.flags.c_contiguous else np.ascontiguousarray(ct_strip)
+        ct_strip_t = torch.from_numpy(ct_contig).to(self.accum_device, non_blocking=True)
         mask_bool_t = ct_strip_t > self.ct_threshold
         valid_t = mask_bool_t & (w > 1e-8)
 
@@ -485,18 +527,26 @@ class RollingSlabAccumulator:
         if gpu_strip_hook is not None:
             gpu_strip_hook(cz0, cz1, band_u8_t, ct_strip_t)
 
+        mask_u8_t = mask_bool_t.to(torch.uint8)
+        if gpu_write_callback is not None:
+            gpu_write_callback(cz0, cz1, band_u8_t, normal_i8_t, mask_u8_t)
+            return None, None, None
+
         return (
             band_u8_t.cpu().numpy(),
             normal_i8_t.cpu().numpy(),
-            mask_bool_t.to(torch.uint8).cpu().numpy(),
+            mask_u8_t.cpu().numpy(),
         )
 
     def flush_ready(
         self,
         next_tz: int | None,
         ct_core_provider: Callable[[int, int], np.ndarray],
-        write_callback: Callable[[int, int, np.ndarray, np.ndarray, np.ndarray], None],
-        gpu_strip_hook: Callable[[int, int, torch.Tensor, torch.Tensor], None] | None = None,
+        write_callback: Callable[[int, int, np.ndarray | None, np.ndarray | None, np.ndarray | None], None] | None,
+        gpu_strip_hook: Callable[[int, int, torch.Tensor | None, torch.Tensor | None], None] | None = None,
+        *,
+        skip_empty_d2h: bool = False,
+        gpu_write_callback: Callable[[int, int, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None], None] | None = None,
     ) -> int:
         """Flush all Z-strips that cannot receive weight from `next_tz` (or all if `next_tz is None`).
 
@@ -514,9 +564,15 @@ class RollingSlabAccumulator:
                     break
             ct_strip = ct_core_provider(cz0, cz1)
             band_u8, normal_i8, mask_u8 = self._finalize_strip(
-                cz0, cz1, ct_strip, gpu_strip_hook=gpu_strip_hook
+                cz0,
+                cz1,
+                ct_strip,
+                gpu_strip_hook=gpu_strip_hook,
+                skip_empty_d2h=skip_empty_d2h,
+                gpu_write_callback=gpu_write_callback,
             )
-            write_callback(cz0, cz1, band_u8, normal_i8, mask_u8)
+            if gpu_write_callback is None and write_callback is not None:
+                write_callback(cz0, cz1, band_u8, normal_i8, mask_u8)
             self.next_flush_z = cz1
             flushed += cz1 - cz0
         return flushed

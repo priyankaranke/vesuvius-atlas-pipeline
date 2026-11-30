@@ -83,6 +83,28 @@ class AffinityRollingAccumulator:
         self.last_tz2 = -1
         self._w_cache: dict[Tuple[bool, ...], Tuple[torch.Tensor, int, int]] = {}
 
+    def reset(self, core_bbox_l0: Tuple[int, int, int, int, int, int]) -> None:
+        """Reuse existing GPU/CPU ring-buffer tensors for a new macro-tile of identical `(sy, sx)`."""
+        z0, z1, y0, y1, x0, x1 = [v // 2 for v in core_bbox_l0]
+        if (y1 - y0) != self.sy or (x1 - x0) != self.sx:
+            raise ValueError(
+                f"Cannot reset AffinityRollingAccumulator from ({self.sy}, {self.sx}) "
+                f"to ({y1 - y0}, {x1 - x0})"
+            )
+        dirty = np.flatnonzero(self.slot_z >= 0)
+        if dirty.size > 0:
+            if dirty.size == self.z_buf:
+                self.aff_sum.zero_()
+                self.w_sum.zero_()
+            else:
+                idx_t = torch.from_numpy(dirty).to(self.dev)
+                self.aff_sum.index_fill_(1, idx_t, 0.0)
+                self.w_sum.index_fill_(0, idx_t, 0.0)
+            self.slot_z[:] = -1
+        self.z0, self.z1, self.y0, self.y1, self.x0, self.x1 = z0, z1, y0, y1, x0, x1
+        self.next_flush_z = self.z0
+        self.last_tz2 = -1
+
     def _get_weight(self, tz2: int, ty2: int, tx2: int) -> Tuple[torch.Tensor, int, int]:
         flags = (
             tz2 == 0,
@@ -151,7 +173,15 @@ class AffinityRollingAccumulator:
             self.aff_sum[:, dst_s, dy0:dy1, dx0:dx1].add_(a[:, src_s] * ws[None])
 
     @torch.inference_mode()
-    def flush_ready(self, next_tz_l0: Optional[int], fg_mask_provider, write_callback) -> int:
+    def flush_ready(
+        self,
+        next_tz_l0: Optional[int],
+        fg_mask_provider,
+        write_callback,
+        *,
+        skip_empty_d2h: bool = False,
+        gpu_write_callback=None,
+    ) -> int:
         flushed = 0
         next_tz2 = None if next_tz_l0 is None else (next_tz_l0 // 2)
         while self.next_flush_z < self.z1:
@@ -180,25 +210,40 @@ class AffinityRollingAccumulator:
                 clear_slices = [slice(s_start, self.z_buf), slice(0, dz - first_len)]
 
             fg_mask_in = fg_mask_provider(cz0, cz1)
-            if isinstance(fg_mask_in, torch.Tensor):
-                fg_t = fg_mask_in.to(self.dev, dtype=torch.bool, non_blocking=True)
-            else:
-                fg_t = torch.from_numpy(np.ascontiguousarray(fg_mask_in)).to(self.dev, dtype=torch.bool)
-            valid = fg_t & (w > 1e-8)
-
-            out_u8 = torch.zeros((13, dz, self.sy, self.sx), dtype=torch.uint8, device=self.dev)
-            if bool(valid.any().item()):
-                inv_w = torch.where(valid, 1.0 / torch.clamp(w, min=1e-8), torch.zeros_like(w))
-                prob = asum * inv_w[None]
-                q = torch.round(prob * 255.0).clamp(0.0, 255.0).to(torch.uint8)
-                out_u8 = torch.where(valid[None], q, out_u8)
+            has_any = False
+            out_u8 = None
+            if fg_mask_in is not None:
+                if isinstance(fg_mask_in, torch.Tensor):
+                    fg_t = fg_mask_in.to(self.dev, dtype=torch.bool, non_blocking=True)
+                else:
+                    fg_t = torch.from_numpy(np.ascontiguousarray(fg_mask_in)).to(self.dev, dtype=torch.bool)
+                valid = fg_t & (w > 1e-8)
+                has_any = bool(valid.any().item())
+                if has_any:
+                    out_u8 = torch.zeros((13, dz, self.sy, self.sx), dtype=torch.uint8, device=self.dev)
+                    inv_w = torch.where(valid, 1.0 / torch.clamp(w, min=1e-8), torch.zeros_like(w))
+                    prob = asum * inv_w[None]
+                    q = torch.round(prob * 255.0).clamp(0.0, 255.0).to(torch.uint8)
+                    out_u8 = torch.where(valid[None], q, out_u8)
 
             for cs in clear_slices:
                 self.w_sum[cs].zero_()
                 self.aff_sum[:, cs].zero_()
             self.slot_z[slots_np] = -1
 
-            write_callback(cz0, cz1, out_u8.cpu().numpy())
+            if not has_any and skip_empty_d2h:
+                if gpu_write_callback is not None:
+                    gpu_write_callback(cz0, cz1, None)
+                elif write_callback is not None:
+                    write_callback(cz0, cz1, None)
+            else:
+                if out_u8 is None:
+                    out_u8 = torch.zeros((13, dz, self.sy, self.sx), dtype=torch.uint8, device=self.dev)
+                if gpu_write_callback is not None:
+                    gpu_write_callback(cz0, cz1, out_u8)
+                elif write_callback is not None:
+                    write_callback(cz0, cz1, out_u8.cpu().numpy())
+
             self.next_flush_z = cz1
             flushed += dz
         return flushed
@@ -215,6 +260,9 @@ class AffinityZarrWriter:
         metadata: Dict,
         chunk_2vx: int = 64,
         resume: bool = True,
+        clevel: int = 3,
+        write_empty_chunks: bool = True,
+        write_workers: int = 1,
     ) -> None:
         import zarr
         from numcodecs import Blosc
@@ -224,6 +272,13 @@ class AffinityZarrWriter:
         z0, z1, y0, y1, x0, x1 = self.bbox_l0
         self.z0_2, self.y0_2, self.x0_2 = z0 // 2, y0 // 2, x0 // 2
         self.shape_2vx = ((z1 - z0) // 2, (y1 - y0) // 2, (x1 - x0) // 2)
+        self.chunk_2vx = int(chunk_2vx)
+        self.write_workers = max(1, int(write_workers))
+        self._write_pool: Optional[ThreadPoolExecutor] = (
+            ThreadPoolExecutor(max_workers=self.write_workers)
+            if self.write_workers > 1
+            else None
+        )
         self.state_path = self.root_path / ".completed_macro_tiles.json"
 
         self.provenance = {
@@ -244,6 +299,7 @@ class AffinityZarrWriter:
         ).hexdigest()[:16]
 
         exists = (self.root_path / ".zgroup").exists()
+        self._existed_on_open = exists
         if exists and not resume:
             raise FileExistsError(f"Output exists: {self.root_path} (pass --resume)")
 
@@ -256,7 +312,7 @@ class AffinityZarrWriter:
             self.affinity = self.group["affinity"]
         else:
             sz2, sy2, sx2 = self.shape_2vx
-            comp = Blosc(cname="zstd", clevel=3, shuffle=Blosc.BITSHUFFLE)
+            comp = Blosc(cname="zstd", clevel=int(clevel), shuffle=Blosc.BITSHUFFLE)
             self.affinity = self.group.create_dataset(
                 "affinity",
                 shape=(13, sz2, sy2, sx2),
@@ -265,6 +321,7 @@ class AffinityZarrWriter:
                 fill_value=0,
                 compressor=comp,
                 dimension_separator="/",
+                write_empty_chunks=bool(write_empty_chunks),
             )
             self.group.attrs.update({**self.provenance, "config_hash": self.config_hash})
 
@@ -287,13 +344,72 @@ class AffinityZarrWriter:
         tmp.write_text(json.dumps({"config_hash": self.config_hash, "completed": sorted(self.completed)}, indent=2))
         os.replace(tmp, self.state_path)
 
-    def write_strip_2vx(self, gz0_2: int, gz1_2: int, gy0_2: int, gy1_2: int, gx0_2: int, gx1_2: int, arr: np.ndarray) -> None:
-        self.affinity[
-            :,
-            gz0_2 - self.z0_2 : gz1_2 - self.z0_2,
-            gy0_2 - self.y0_2 : gy1_2 - self.y0_2,
-            gx0_2 - self.x0_2 : gx1_2 - self.x0_2,
-        ] = arr
+    def _clear_empty_region_2vx(
+        self, lz0: int, lz1: int, ly0: int, ly1: int, lx0: int, lx1: int
+    ) -> None:
+        if not self._existed_on_open:
+            return
+        ch = self.chunk_2vx
+        aligned = (
+            lz0 % ch == 0 and ly0 % ch == 0 and lx0 % ch == 0
+            and (lz1 % ch == 0 or lz1 == self.shape_2vx[0])
+            and (ly1 % ch == 0 or ly1 == self.shape_2vx[1])
+            and (lx1 % ch == 0 or lx1 == self.shape_2vx[2])
+        )
+        if aligned:
+            for cz in range(lz0 // ch, (lz1 - 1) // ch + 1):
+                for cy in range(ly0 // ch, (ly1 - 1) // ch + 1):
+                    for cx in range(lx0 // ch, (lx1 - 1) // ch + 1):
+                        p = self.root_path / "affinity" / "0" / str(cz) / str(cy) / str(cx)
+                        try:
+                            p.unlink()
+                        except FileNotFoundError:
+                            pass
+        else:
+            dz, dy, dx = lz1 - lz0, ly1 - ly0, lx1 - lx0
+            self.affinity[:, lz0:lz1, ly0:ly1, lx0:lx1] = np.zeros((13, dz, dy, dx), dtype=np.uint8)
+
+    def clear_macro_tile(self, bbox_l0: Tuple[int, int, int, int, int, int]) -> None:
+        gz0, gz1, gy0, gy1, gx0, gx1 = [v // 2 for v in bbox_l0]
+        self._clear_empty_region_2vx(
+            gz0 - self.z0_2, gz1 - self.z0_2,
+            gy0 - self.y0_2, gy1 - self.y0_2,
+            gx0 - self.x0_2, gx1 - self.x0_2,
+        )
+
+    def write_strip_2vx(
+        self,
+        gz0_2: int, gz1_2: int,
+        gy0_2: int, gy1_2: int,
+        gx0_2: int, gx1_2: int,
+        arr: Optional[np.ndarray],
+    ) -> None:
+        lz0, lz1 = gz0_2 - self.z0_2, gz1_2 - self.z0_2
+        ly0, ly1 = gy0_2 - self.y0_2, gy1_2 - self.y0_2
+        lx0, lx1 = gx0_2 - self.x0_2, gx1_2 - self.x0_2
+        if arr is None:
+            self._clear_empty_region_2vx(lz0, lz1, ly0, ly1, lx0, lx1)
+            return
+
+        ch = self.chunk_2vx
+        if self._write_pool is not None and (ly0 % ch == 0) and (ly1 - ly0) > ch:
+            y_bands = [(y, min(ly1, y + ch)) for y in range(ly0, ly1, ch)]
+
+            def _write_y(yb: Tuple[int, int]) -> None:
+                ya, yb_end = yb
+                sa, sb = ya - ly0, yb_end - ly0
+                self.affinity[:, lz0:lz1, ya:yb_end, lx0:lx1] = arr[:, :, sa:sb, :]
+
+            futs = [self._write_pool.submit(_write_y, yb) for yb in y_bands]
+            for f in futs:
+                f.result()
+        else:
+            self.affinity[:, lz0:lz1, ly0:ly1, lx0:lx1] = arr
+
+    def close(self) -> None:
+        if self._write_pool is not None:
+            self._write_pool.shutdown(wait=True)
+            self._write_pool = None
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:

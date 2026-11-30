@@ -341,7 +341,9 @@ def test_unit_fused_stage1_1b_and_seam_oracle() -> Dict[str, Any]:
     b_fus, n_fus, e_fus = fused(ct)
     assert torch.equal(b_ref, b_fus) and torch.equal(n_ref, n_fus) and torch.equal(e_ref, e_fus)
 
-    # Seam oracle GPU-native scoring parity
+    # Seam oracle GPU-native scoring + batched scoring parity
+    from score_seams_embed import score_batch_from_embedding_tensor
+
     rng = np.random.default_rng(7)
     emb = rng.standard_normal((16, 64, 64, 64)).astype(np.float32)
     low = (100, 200, 300)
@@ -352,7 +354,80 @@ def test_unit_fused_stage1_1b_and_seam_oracle() -> Dict[str, Any]:
     r_pt = score_seam_from_embedding_tensor(torch.from_numpy(emb.reshape(16, -1)), ua, ub, sigma=1.0)
     max_s = max(abs(r_np[k] - r_pt[k]) for k in ("embed_dist", "embed_prob", "sigma_a", "sigma_b"))
     assert max_s < 1e-6, f"seam oracle diff={max_s}"
-    return {"pass": True, "max_diff": max_s, "detail": f"FusedAtlasMiniHEmbed exact, seam oracle diff={max_s:.2e}"}
+
+    # Verify batched scoring matches single-seam scoring bit-identically (including insufficient_points)
+    emb2 = rng.standard_normal((16, 64, 64, 64)).astype(np.float32)
+    pa2 = rng.uniform([100, 200, 300], [220, 320, 420], size=(32, 3)).astype(np.float32)
+    pb2 = rng.uniform([100, 200, 300], [220, 320, 420], size=(32, 3)).astype(np.float32)
+    ua2, ub2 = _unique_2vx_lin(low, pa2), _unique_2vx_lin(low, pb2)
+    r_pt2 = score_seam_from_embedding_tensor(torch.from_numpy(emb2.reshape(16, -1)), ua2, ub2, sigma=1.0)
+    batch_emb = torch.from_numpy(np.stack([emb, emb2], axis=0))
+    batch_wins = [
+        (low, [({"seam_id": "s1"}, ua, ub, "sig1"), ({"seam_id": "s_empty"}, np.empty((0,), dtype=np.int32), ub, "sig0")]),
+        (low, [({"seam_id": "s2"}, ua2, ub2, "sig2")]),
+    ]
+    b_res = score_batch_from_embedding_tensor(batch_emb, batch_wins, sigma=1.0)
+    assert len(b_res) == 3
+    assert b_res[0][2] == r_pt and b_res[1][2]["status"] == "insufficient_points" and b_res[2][2] == r_pt2
+
+    # Phase 2.5: verify Stage1ZarrWriter / AffinityZarrWriter parallel clevel=1 write_empty_chunks=False
+    # + RollingSlabAccumulator.reset() + AffinityRollingAccumulator.reset() + process_macro_tile_fused!
+    import zarr
+    from infer_embed_affinity import AffinityZarrWriter
+    from infer_fused import _FusedRuntimeCache, process_macro_tile_fused
+    from zarr_io import Stage1ZarrWriter
+
+    class _DetFused(nn.Module):
+        def forward(self, ct_in):
+            b, d, h, w = ct_in.shape
+            x = ct_in.float()[:, None] / 255.0
+            band = (x * 4.0 - 1.0)
+            nrm = torch.zeros((b, 3, d, h, w), dtype=torch.float32, device=ct_in.device)
+            nrm[:, 0] = 1.0
+            emb_out = torch.ones((b, 4, d // 2, h // 2, w // 2), dtype=torch.float32, device=ct_in.device)
+            emb_out[:, 0] = x[:, 0, ::2, ::2, ::2]
+            return band, nrm, emb_out
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        vol_shape = (64, 128, 128)
+        bbox = (0, 64, 0, 128, 0, 128)
+        ct_vol = np.zeros(vol_shape, dtype=np.uint8)
+        ct_vol[0:32, 0:64, 0:64] = rng.integers(20, 240, size=(32, 64, 64), dtype=np.uint8)
+        # Note: second macro-tile (0:64, 64:128, 0:128) is 100% air (tests empty macro-tile shortcut!)
+        mts = [(0, 64, 0, 64, 0, 128), (0, 64, 64, 128, 0, 128)]
+        det_m = _DetFused().eval()
+
+        # Reference serial clevel=3 write_empty_chunks=True vs optimized parallel clevel=1 write_empty_chunks=False + runtime reuse
+        from tiling import dynamic_fetch_bounds
+
+        for tag, clevel, wec, ww, use_rt in (("ref", 3, True, 1, False), ("opt", 1, False, 4, True)):
+            s1w = Stage1ZarrWriter(td_p / f"s1_{tag}.zarr", bbox_zyx=bbox, chunk_size=32, metadata={"t": 1}, clevel=clevel, write_empty_chunks=wec, write_workers=ww)
+            afw = AffinityZarrWriter(td_p / f"af_{tag}.zarr", bbox_l0=bbox, chunk_2vx=16, metadata={"t": 1}, clevel=clevel, write_empty_chunks=wec, write_workers=ww)
+            rt = _FusedRuntimeCache(torch.device("cpu"), batch_size=2, tile_size=32, ring_depth=2) if use_rt else None
+            for mt in mts:
+                fb, axes = dynamic_fetch_bounds(mt, vol_shape, tile_size=32, stride=24, border_crop=2)
+                fz0, fz1, fy0, fy1, fx0, fx1 = fb
+                process_macro_tile_fused(
+                    macro_bbox=mt, fetch_bbox=fb, tile_axes=axes,
+                    ct_block=ct_vol[fz0:fz1, fy0:fy1, fx0:fx1], vol_shape=vol_shape,
+                    model=det_m, s1_writer=s1w, aff_writer=afw, device=torch.device("cpu"),
+                    tile_size=32, stride=24, border_crop=2, chunk_z=32, batch_size=2,
+                    ct_threshold=5, normal_min_band=10, band_gate=10, sigma=1.0,
+                    min_fg_voxels=8, use_bf16=False, accum_device_mode="cpu", runtime=rt,
+                )
+            if rt is not None:
+                rt.close()
+            s1w.close()
+            afw.close()
+
+        g_r, g_o = zarr.open(str(td_p / "s1_ref.zarr"), mode="r"), zarr.open(str(td_p / "s1_opt.zarr"), mode="r")
+        for arr_k in ("band", "normal", "ct_mask"):
+            assert np.array_equal(np.asarray(g_r[arr_k]), np.asarray(g_o[arr_k])), f"Stage1ZarrWriter mismatch on {arr_k}"
+        a_r, a_o = zarr.open(str(td_p / "af_ref.zarr"), mode="r"), zarr.open(str(td_p / "af_opt.zarr"), mode="r")
+        assert np.array_equal(np.asarray(a_r["affinity"]), np.asarray(a_o["affinity"])), "AffinityZarrWriter mismatch"
+
+    return {"pass": True, "max_diff": max_s, "detail": f"FusedAtlasMiniHEmbed + parallel Zarr + runtime reset + batched seam oracle exact (diff={max_s:.2e})"}
 
 
 def test_unit_studio_ct17_and_pooling() -> Dict[str, Any]:

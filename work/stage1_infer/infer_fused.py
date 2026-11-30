@@ -50,6 +50,131 @@ from tiling import RollingSlabAccumulator, dynamic_fetch_bounds
 from zarr_io import Stage1ZarrWriter, ZarrCTReader
 
 
+class _FusedRuntimeCache:
+    """Reusable GPU ring-buffers + pinned D2H/H2D staging pools across macro-tiles.
+
+    Eliminates repeated multi-GB CUDA malloc/free/empty_cache stalls across macro-tiles
+    of identical `(sy, sx)` and overlaps async pinned D2H transfers with GPU inference.
+    """
+
+    def __init__(self, device: torch.device, batch_size: int, tile_size: int, ring_depth: int = 4) -> None:
+        self.device = device
+        self.use_cuda = device.type == "cuda"
+        self.ring_depth = max(2, int(ring_depth))
+        self.d2h_stream = torch.cuda.Stream(device=device) if self.use_cuda else None
+        # Double-buffered pinned H2D input staging so batch k+1 slices while batch k runs on GPU
+        self.h2d_hosts = [
+            torch.empty((batch_size, tile_size, tile_size, tile_size), dtype=torch.uint8, pin_memory=self.use_cuda)
+            for _ in range(2)
+        ]
+        self.h2d_bufs = [t.numpy() for t in self.h2d_hosts]
+        self.s1_acc: Optional[RollingSlabAccumulator] = None
+        self.aff_acc: Optional[AffinityRollingAccumulator] = None
+        self.acc_shape: Optional[Tuple[int, int]] = None
+        self.s1_pinned_slots: List[Dict[str, torch.Tensor]] = []
+        self.aff_pinned_slots: List[torch.Tensor] = []
+        self.pinned_key: Optional[Tuple[int, int, int, bool]] = None
+
+    def get_accumulators(
+        self,
+        *,
+        macro_bbox: Tuple[int, int, int, int, int, int],
+        vol_shape: Tuple[int, int, int],
+        want_aff: bool,
+        tile_size: int,
+        stride: int,
+        border_crop: int,
+        chunk_z: int,
+        ct_threshold: int,
+        normal_min_band: int,
+        band_gate: int,
+        accum_dev: torch.device,
+    ) -> Tuple[RollingSlabAccumulator, Optional[AffinityRollingAccumulator]]:
+        sy = macro_bbox[3] - macro_bbox[2]
+        sx = macro_bbox[5] - macro_bbox[4]
+        if (
+            self.s1_acc is not None
+            and self.acc_shape == (sy, sx)
+            and self.s1_acc.accum_device == accum_dev
+            and (not want_aff or self.aff_acc is not None)
+        ):
+            self.s1_acc.reset(macro_bbox)
+            if want_aff and self.aff_acc is not None:
+                self.aff_acc.reset(macro_bbox)
+            return self.s1_acc, (self.aff_acc if want_aff else None)
+
+        # Shape changed (e.g. smaller edge macro-tile): release previous buffers cleanly
+        self.s1_acc = None
+        self.aff_acc = None
+        if self.use_cuda:
+            torch.cuda.empty_cache()
+
+        self.s1_acc = RollingSlabAccumulator(
+            macro_bbox,
+            vol_shape,
+            tile_size=tile_size,
+            stride=stride,
+            border_crop=border_crop,
+            chunk_z=chunk_z,
+            ct_threshold=ct_threshold,
+            normal_min_band=normal_min_band,
+            accum_device=accum_dev,
+            eigh_device=self.device if self.use_cuda else "cpu",
+        )
+        self.aff_acc = (
+            AffinityRollingAccumulator(
+                macro_bbox,
+                vol_shape,
+                tile_size_l0=tile_size,
+                stride_l0=stride,
+                border_crop_l0=border_crop,
+                chunk_z_2vx=chunk_z // 2,
+                ct_threshold=ct_threshold,
+                band_gate=band_gate,
+                accum_device=accum_dev,
+            )
+            if want_aff
+            else None
+        )
+        self.acc_shape = (sy, sx)
+        return self.s1_acc, self.aff_acc
+
+    def get_pinned_rings(
+        self, chunk_z: int, sy: int, sx: int, want_aff: bool
+    ) -> Tuple[List[Dict[str, torch.Tensor]], List[torch.Tensor]]:
+        if not self.use_cuda:
+            return [], []
+        key = (chunk_z, sy, sx, want_aff)
+        if self.pinned_key == key:
+            return self.s1_pinned_slots, self.aff_pinned_slots
+        self.s1_pinned_slots = [
+            {
+                "band": torch.empty((chunk_z, sy, sx), dtype=torch.uint8, pin_memory=True),
+                "normal": torch.empty((3, chunk_z, sy, sx), dtype=torch.int8, pin_memory=True),
+                "mask": torch.empty((chunk_z, sy, sx), dtype=torch.uint8, pin_memory=True),
+            }
+            for _ in range(self.ring_depth)
+        ]
+        self.aff_pinned_slots = (
+            [
+                torch.empty((13, chunk_z // 2, sy // 2, sx // 2), dtype=torch.uint8, pin_memory=True)
+                for _ in range(self.ring_depth)
+            ]
+            if want_aff
+            else []
+        )
+        self.pinned_key = key
+        return self.s1_pinned_slots, self.aff_pinned_slots
+
+    def close(self) -> None:
+        self.s1_acc = None
+        self.aff_acc = None
+        self.s1_pinned_slots = []
+        self.aff_pinned_slots = []
+        if self.use_cuda:
+            torch.cuda.empty_cache()
+
+
 def process_macro_tile_fused(
     *,
     macro_bbox: Tuple[int, int, int, int, int, int],
@@ -73,52 +198,71 @@ def process_macro_tile_fused(
     min_fg_voxels: int,
     use_bf16: bool,
     accum_device_mode: str = "auto",
+    runtime: Optional[_FusedRuntimeCache] = None,
 ) -> dict:
     """Run fused single-pass tiled inference + GPU-resident rolling accumulators + async dual Zarr writes."""
     mz0, mz1, my0, my1, mx0, mx1 = macro_bbox
     fz0, fz1, fy0, fy1, fx0, fx1 = fetch_bbox
     zs, ys, xs = tile_axes
     want_aff = aff_writer is not None
+    total_tiles = len(zs) * len(ys) * len(xs)
+
+    # Fast whole-macro-tile air check: if core CT has zero foreground > ct_threshold,
+    # band, normal, ct_mask, and affinity are all mathematically 0 -> instant skip!
+    core_ct = ct_block[mz0 - fz0 : mz1 - fz0, my0 - fy0 : my1 - fy0, mx0 - fx0 : mx1 - fx0]
+    if not bool((core_ct > ct_threshold).any()):
+        s1_writer.clear_macro_tile(macro_bbox)
+        if aff_writer is not None:
+            aff_writer.clear_macro_tile(macro_bbox)
+        return {
+            "total_tiles": total_tiles,
+            "ran_tiles": 0,
+            "skipped_tiles": total_tiles,
+            "gpu_seconds": 0.0,
+            "write_drain_seconds": 0.0,
+            "accum_device": str(device),
+        }
 
     accum_dev = resolve_accum_device(
         accum_device_mode, device, my1 - my0, mx1 - mx0, chunk_z + tile_size
     )
-    s1_acc = RollingSlabAccumulator(
-        macro_bbox,
-        vol_shape,
+    owns_runtime = runtime is None
+    if runtime is None:
+        runtime = _FusedRuntimeCache(device, batch_size, tile_size, ring_depth=4)
+
+    s1_acc, aff_acc = runtime.get_accumulators(
+        macro_bbox=macro_bbox,
+        vol_shape=vol_shape,
+        want_aff=want_aff,
         tile_size=tile_size,
         stride=stride,
         border_crop=border_crop,
         chunk_z=chunk_z,
         ct_threshold=ct_threshold,
         normal_min_band=normal_min_band,
-        accum_device=accum_dev,
-        eigh_device=device if device.type == "cuda" else "cpu",
+        band_gate=band_gate,
+        accum_dev=accum_dev,
     )
-    aff_acc = (
-        AffinityRollingAccumulator(
-            macro_bbox,
-            vol_shape,
-            tile_size_l0=tile_size,
-            stride_l0=stride,
-            border_crop_l0=border_crop,
-            chunk_z_2vx=chunk_z // 2,
-            ct_threshold=ct_threshold,
-            band_gate=band_gate,
-            accum_device=accum_dev,
-        )
-        if want_aff
-        else None
+    s1_pinned_slots, aff_pinned_slots = runtime.get_pinned_rings(
+        chunk_z, my1 - my0, mx1 - mx0, want_aff
     )
+    d2h_stream = runtime.d2h_stream
+    use_async_d2h = (d2h_stream is not None) and (accum_dev.type == "cuda") and bool(s1_pinned_slots)
 
     def _ct_core_strip(cz0: int, cz1: int) -> np.ndarray:
         return ct_block[cz0 - fz0 : cz1 - fz0, my0 - fy0 : my1 - fy0, mx0 - fx0 : mx1 - fx0]
 
     # Cache GPU-computed 2-vx foreground + band_gate mask per flushed strip (zero disk roundtrip!)
-    gpu_fg_2vx_cache: Dict[Tuple[int, int], torch.Tensor] = {}
+    # Value `None` signals an all-empty strip so Stage 1B also skips D2H & compression!
+    gpu_fg_2vx_cache: Dict[Tuple[int, int], Optional[torch.Tensor]] = {}
 
-    def _on_s1_gpu_strip(cz0: int, cz1: int, band_u8_t: torch.Tensor, ct_strip_t: torch.Tensor) -> None:
+    def _on_s1_gpu_strip(
+        cz0: int, cz1: int, band_u8_t: Optional[torch.Tensor], ct_strip_t: Optional[torch.Tensor]
+    ) -> None:
         if not want_aff:
+            return
+        if band_u8_t is None or ct_strip_t is None:
+            gpu_fg_2vx_cache[(cz0 // 2, cz1 // 2)] = None
             return
         # Exact 2x2x2 max-pool matching infer_embed_affinity._fg_provider
         ct_max = F.max_pool3d(
@@ -133,67 +277,154 @@ def process_macro_tile_fused(
         gpu_fg_2vx_cache[(cz0 // 2, cz1 // 2)] = fg
 
     def _aff_fg_provider(cz0_2: int, cz1_2: int):
-        cached = gpu_fg_2vx_cache.pop((cz0_2, cz1_2), None)
-        if cached is not None:
-            return cached
+        key = (cz0_2, cz1_2)
+        if key in gpu_fg_2vx_cache:
+            return gpu_fg_2vx_cache.pop(key)
         # Fallback if alignment ever differed (never happens with aligned chunk_z=128, border_crop=4)
         sub = _ct_core_strip(cz0_2 * 2, cz1_2 * 2)
         dz2, dy2, dx2 = sub.shape[0] // 2, sub.shape[1] // 2, sub.shape[2] // 2
         ct_max = sub.reshape(dz2, 2, dy2, 2, dx2, 2).max(axis=(1, 3, 5))
         return ct_max > ct_threshold
 
-    # Separate background writer threads for Stage 1 and Stage 1B so Zstd compression runs in parallel
+    # Separate background writer threads (each fans out across write_workers threads per Y-chunk!)
     s1_pool = ThreadPoolExecutor(max_workers=1)
     aff_pool = ThreadPoolExecutor(max_workers=1) if want_aff else None
-    pending_s1 = []
-    pending_aff = []
+    pending_s1: List[Tuple[object, Optional[int]]] = []
+    pending_aff: List[Tuple[object, Optional[int]]] = []
+    free_s1_slots = list(range(len(s1_pinned_slots)))
+    free_aff_slots = list(range(len(aff_pinned_slots)))
 
-    def _write_s1_strip(
-        cz0: int, cz1: int, band_u8: np.ndarray, normal_i8: np.ndarray, mask_u8: np.ndarray
+    def _drain_one_s1() -> None:
+        fut, slot_idx = pending_s1.pop(0)
+        fut.result()
+        if slot_idx is not None:
+            free_s1_slots.append(slot_idx)
+
+    def _drain_one_aff() -> None:
+        fut, slot_idx = pending_aff.pop(0)
+        fut.result()
+        if slot_idx is not None:
+            free_aff_slots.append(slot_idx)
+
+    def _write_s1_strip_cpu(
+        cz0: int,
+        cz1: int,
+        band_u8: Optional[np.ndarray],
+        normal_i8: Optional[np.ndarray],
+        mask_u8: Optional[np.ndarray],
     ) -> None:
-        while len(pending_s1) >= 2:
-            pending_s1.pop(0).result()
-        pending_s1.append(
-            s1_pool.submit(
-                s1_writer.write_strip, cz0, cz1, my0, my1, mx0, mx1, band_u8, normal_i8, mask_u8
-            )
+        while len(pending_s1) >= runtime.ring_depth:
+            _drain_one_s1()
+        fut = s1_pool.submit(
+            s1_writer.write_strip, cz0, cz1, my0, my1, mx0, mx1, band_u8, normal_i8, mask_u8
         )
+        pending_s1.append((fut, None))
 
-    def _write_aff_strip(cz0_2: int, cz1_2: int, arr_u8: np.ndarray) -> None:
+    def _write_s1_strip_gpu(
+        cz0: int,
+        cz1: int,
+        band_u8_t: Optional[torch.Tensor],
+        normal_i8_t: Optional[torch.Tensor],
+        mask_u8_t: Optional[torch.Tensor],
+    ) -> None:
+        if band_u8_t is None or normal_i8_t is None or mask_u8_t is None:
+            fut = s1_pool.submit(
+                s1_writer.write_strip, cz0, cz1, my0, my1, mx0, mx1, None, None, None
+            )
+            pending_s1.append((fut, None))
+            return
+        while not free_s1_slots:
+            _drain_one_s1()
+        slot_idx = free_s1_slots.pop(0)
+        slot = s1_pinned_slots[slot_idx]
+        dz = cz1 - cz0
+        assert d2h_stream is not None
+        d2h_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(d2h_stream):
+            slot["band"][:dz].copy_(band_u8_t, non_blocking=True)
+            slot["normal"][:, :dz].copy_(normal_i8_t, non_blocking=True)
+            slot["mask"][:dz].copy_(mask_u8_t, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record(d2h_stream)
+        band_u8_t.record_stream(d2h_stream)
+        normal_i8_t.record_stream(d2h_stream)
+        mask_u8_t.record_stream(d2h_stream)
+
+        def _finish_write(ev_=ev, b_np=slot["band"][:dz].numpy(), n_np=slot["normal"][:, :dz].numpy(), m_np=slot["mask"][:dz].numpy()) -> None:
+            ev_.synchronize()
+            s1_writer.write_strip(cz0, cz1, my0, my1, mx0, mx1, b_np, n_np, m_np)
+
+        pending_s1.append((s1_pool.submit(_finish_write), slot_idx))
+
+    def _write_aff_strip_cpu(cz0_2: int, cz1_2: int, arr_u8: Optional[np.ndarray]) -> None:
         assert aff_pool is not None and aff_writer is not None
-        while len(pending_aff) >= 2:
-            pending_aff.pop(0).result()
-        pending_aff.append(
-            aff_pool.submit(
-                aff_writer.write_strip_2vx,
-                cz0_2, cz1_2, my0 // 2, my1 // 2, mx0 // 2, mx1 // 2, arr_u8,
-            )
+        while len(pending_aff) >= runtime.ring_depth:
+            _drain_one_aff()
+        fut = aff_pool.submit(
+            aff_writer.write_strip_2vx,
+            cz0_2, cz1_2, my0 // 2, my1 // 2, mx0 // 2, mx1 // 2, arr_u8,
         )
+        pending_aff.append((fut, None))
 
-    total_tiles = len(zs) * len(ys) * len(xs)
+    def _write_aff_strip_gpu(cz0_2: int, cz1_2: int, arr_u8_t: Optional[torch.Tensor]) -> None:
+        assert aff_pool is not None and aff_writer is not None
+        if arr_u8_t is None:
+            fut = aff_pool.submit(
+                aff_writer.write_strip_2vx,
+                cz0_2, cz1_2, my0 // 2, my1 // 2, mx0 // 2, mx1 // 2, None,
+            )
+            pending_aff.append((fut, None))
+            return
+        while not free_aff_slots:
+            _drain_one_aff()
+        slot_idx = free_aff_slots.pop(0)
+        slot = aff_pinned_slots[slot_idx]
+        dz2 = cz1_2 - cz0_2
+        assert d2h_stream is not None
+        d2h_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(d2h_stream):
+            slot[:, :dz2].copy_(arr_u8_t, non_blocking=True)
+            ev = torch.cuda.Event()
+            ev.record(d2h_stream)
+        arr_u8_t.record_stream(d2h_stream)
+
+        def _finish_aff(ev_=ev, a_np=slot[:, :dz2].numpy()) -> None:
+            ev_.synchronize()
+            aff_writer.write_strip_2vx(cz0_2, cz1_2, my0 // 2, my1 // 2, mx0 // 2, mx1 // 2, a_np)
+
+        pending_aff.append((aff_pool.submit(_finish_aff), slot_idx))
+
     ran_tiles = 0
     skipped_tiles = 0
     t_gpu = 0.0
     keep_on_dev = accum_dev.type == "cuda"
 
-    # Pinned host staging buffer for fast async H2D transfers on CUDA
-    use_pin = device.type == "cuda"
-    batch_tensor_host = torch.empty(
-        (batch_size, tile_size, tile_size, tile_size),
-        dtype=torch.uint8,
-        pin_memory=use_pin,
-    )
-    batch_buf = batch_tensor_host.numpy()
+    # Double-buffered pinned H2D staging so CPU slices batch k+1 while GPU computes batch k
+    cur_h2d_slot = 0
+    h2d_done_events: List[Optional[torch.cuda.Event]] = [None, None]
+    gpu_timing_pairs: List[Tuple[torch.cuda.Event, torch.cuda.Event]] = []
     batch_coords: List[Tuple[int, int, int]] = []
 
     @torch.inference_mode()
     def _run_pending_batch() -> None:
-        nonlocal ran_tiles, t_gpu
+        nonlocal ran_tiles, t_gpu, cur_h2d_slot
         b = len(batch_coords)
         if b == 0:
             return
-        t0 = time.perf_counter()
-        t_in = batch_tensor_host[:b].to(device, non_blocking=True)
+        slot = cur_h2d_slot
+        if device.type == "cuda":
+            ev_start = torch.cuda.Event(enable_timing=True)
+            ev_end = torch.cuda.Event(enable_timing=True)
+            ev_start.record()
+        else:
+            t0 = time.perf_counter()
+
+        t_in = runtime.h2d_hosts[slot][:b].to(device, non_blocking=True)
+        if device.type == "cuda":
+            ev_h2d = torch.cuda.Event()
+            ev_h2d.record()
+            h2d_done_events[slot] = ev_h2d
+
         if use_bf16 and device.type == "cuda":
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 band_logits, normal_xyz, emb = model(t_in)
@@ -220,19 +451,39 @@ def process_macro_tile_fused(
                 aff_acc.add_tile(ctz, cty, ctx, aff_13[idx])
 
         if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        t_gpu += time.perf_counter() - t0
+            ev_end.record()
+            gpu_timing_pairs.append((ev_start, ev_end))
+        else:
+            t_gpu += time.perf_counter() - t0
+
         ran_tiles += b
         batch_coords.clear()
+        cur_h2d_slot = 1 - cur_h2d_slot
+        if device.type == "cuda" and h2d_done_events[cur_h2d_slot] is not None:
+            h2d_done_events[cur_h2d_slot].synchronize()
+            h2d_done_events[cur_h2d_slot] = None
 
     t_drain = 0.0
     try:
         for tz in zs:
             if batch_coords and batch_coords[-1][0] < tz:
                 _run_pending_batch()
-            s1_acc.flush_ready(tz, _ct_core_strip, _write_s1_strip, gpu_strip_hook=_on_s1_gpu_strip)
+            s1_acc.flush_ready(
+                tz,
+                _ct_core_strip,
+                None if use_async_d2h else _write_s1_strip_cpu,
+                gpu_strip_hook=_on_s1_gpu_strip,
+                skip_empty_d2h=True,
+                gpu_write_callback=_write_s1_strip_gpu if use_async_d2h else None,
+            )
             if aff_acc is not None:
-                aff_acc.flush_ready(tz, _aff_fg_provider, _write_aff_strip)
+                aff_acc.flush_ready(
+                    tz,
+                    _aff_fg_provider,
+                    None if use_async_d2h else _write_aff_strip_cpu,
+                    skip_empty_d2h=True,
+                    gpu_write_callback=_write_aff_strip_gpu if use_async_d2h else None,
+                )
 
             lz0 = tz - fz0
             lz1 = lz0 + tile_size
@@ -249,31 +500,46 @@ def process_macro_tile_fused(
                     if int(np.count_nonzero(sub > ct_threshold)) < min_fg_voxels:
                         skipped_tiles += 1
                         continue
-                    batch_buf[len(batch_coords)] = sub
+                    runtime.h2d_bufs[cur_h2d_slot][len(batch_coords)] = sub
                     batch_coords.append((tz, ty, tx))
                     if len(batch_coords) == batch_size:
                         _run_pending_batch()
 
         _run_pending_batch()
-        s1_acc.flush_ready(None, _ct_core_strip, _write_s1_strip, gpu_strip_hook=_on_s1_gpu_strip)
+        s1_acc.flush_ready(
+            None,
+            _ct_core_strip,
+            None if use_async_d2h else _write_s1_strip_cpu,
+            gpu_strip_hook=_on_s1_gpu_strip,
+            skip_empty_d2h=True,
+            gpu_write_callback=_write_s1_strip_gpu if use_async_d2h else None,
+        )
         if aff_acc is not None:
-            aff_acc.flush_ready(None, _aff_fg_provider, _write_aff_strip)
+            aff_acc.flush_ready(
+                None,
+                _aff_fg_provider,
+                None if use_async_d2h else _write_aff_strip_cpu,
+                skip_empty_d2h=True,
+                gpu_write_callback=_write_aff_strip_gpu if use_async_d2h else None,
+            )
+
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+            for ev_s, ev_e in gpu_timing_pairs:
+                t_gpu += ev_s.elapsed_time(ev_e) * 1e-3
 
         t_d0 = time.perf_counter()
-        for fut in pending_s1:
-            fut.result()
-        for fut in pending_aff:
-            fut.result()
+        while pending_s1:
+            _drain_one_s1()
+        while pending_aff:
+            _drain_one_aff()
         t_drain = time.perf_counter() - t_d0
     finally:
         s1_pool.shutdown(wait=True)
         if aff_pool is not None:
             aff_pool.shutdown(wait=True)
-        del s1_acc
-        if aff_acc is not None:
-            del aff_acc
-        if accum_dev.type == "cuda":
-            torch.cuda.empty_cache()
+        if owns_runtime:
+            runtime.close()
 
     return {
         "total_tiles": total_tiles,
@@ -320,6 +586,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--accum-device", choices=("auto", "cuda", "cpu"), default="auto")
     p.add_argument("--min-fg-voxels", type=int, default=64)
     p.add_argument("--workers", type=int, default=32, help="Parallel threads for S3/Zarr chunk fetching")
+    p.add_argument("--write-workers", type=int, default=8, help="Parallel Blosc-Zstd chunk compression threads per Zarr writer")
+    p.add_argument("--clevel", type=int, default=1, help="Blosc-Zstd compression level (1=fast lossless, 3=smaller)")
     p.add_argument("--no-l4-mask", action="store_true")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on fused model")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -411,6 +679,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         bbox_zyx=bbox,
         chunk_size=args.chunk_size,
         resume=args.resume,
+        clevel=args.clevel,
+        write_empty_chunks=False,
+        write_workers=args.write_workers,
         metadata={
             "scroll": args.scroll,
             "scan_url": args.scan_url,
@@ -438,6 +709,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             bbox_l0=bbox,
             chunk_2vx=args.chunk_size // 2,
             resume=args.resume,
+            clevel=args.clevel,
+            write_empty_chunks=False,
+            write_workers=args.write_workers,
             metadata={
                 "scroll": args.scroll,
                 "scan_url": args.scan_url,
@@ -496,66 +770,74 @@ def main(argv: Optional[List[str]] = None) -> int:
         arr = reader.fetch_block(*fb, workers=args.workers)
         return arr, time.perf_counter() - ts
 
-    with ThreadPoolExecutor(max_workers=1) as prefetcher:
-        next_fut = prefetcher.submit(_fetch, todo[0][1])
+    runtime = _FusedRuntimeCache(device, args.batch_size, args.tile_size, ring_depth=4)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as prefetcher:
+            next_fut = prefetcher.submit(_fetch, todo[0][1])
 
-        for idx, (mt, fetch_bbox, tile_axes) in enumerate(todo):
-            t_wait0 = time.perf_counter()
-            ct_block, fetch_s = next_fut.result()
-            wait_s = time.perf_counter() - t_wait0
-            if idx + 1 < len(todo):
-                next_fut = prefetcher.submit(_fetch, todo[idx + 1][1])
+            for idx, (mt, fetch_bbox, tile_axes) in enumerate(todo):
+                t_wait0 = time.perf_counter()
+                ct_block, fetch_s = next_fut.result()
+                wait_s = time.perf_counter() - t_wait0
+                if idx + 1 < len(todo):
+                    next_fut = prefetcher.submit(_fetch, todo[idx + 1][1])
 
-            t_mt0 = time.perf_counter()
-            stats = process_macro_tile_fused(
-                macro_bbox=mt,
-                fetch_bbox=fetch_bbox,
-                tile_axes=tile_axes,
-                ct_block=ct_block,
-                vol_shape=vol_shape,
-                model=model,
-                s1_writer=s1_writer,
-                aff_writer=aff_writer,
-                device=device,
-                tile_size=args.tile_size,
-                stride=args.stride,
-                border_crop=args.border_crop,
-                chunk_z=args.chunk_size,
-                batch_size=args.batch_size,
-                ct_threshold=args.ct_threshold,
-                normal_min_band=args.normal_min_band,
-                band_gate=args.band_gate,
-                sigma=args.sigma,
-                min_fg_voxels=args.min_fg_voxels,
-                use_bf16=not args.no_bf16,
-                accum_device_mode=args.accum_device,
-            )
-            s1_writer.mark_completed(mt)
-            if aff_writer is not None:
-                aff_writer.mark_completed(mt)
-            del ct_block
+                t_mt0 = time.perf_counter()
+                stats = process_macro_tile_fused(
+                    macro_bbox=mt,
+                    fetch_bbox=fetch_bbox,
+                    tile_axes=tile_axes,
+                    ct_block=ct_block,
+                    vol_shape=vol_shape,
+                    model=model,
+                    s1_writer=s1_writer,
+                    aff_writer=aff_writer,
+                    device=device,
+                    tile_size=args.tile_size,
+                    stride=args.stride,
+                    border_crop=args.border_crop,
+                    chunk_z=args.chunk_size,
+                    batch_size=args.batch_size,
+                    ct_threshold=args.ct_threshold,
+                    normal_min_band=args.normal_min_band,
+                    band_gate=args.band_gate,
+                    sigma=args.sigma,
+                    min_fg_voxels=args.min_fg_voxels,
+                    use_bf16=not args.no_bf16,
+                    accum_device_mode=args.accum_device,
+                    runtime=runtime,
+                )
+                s1_writer.mark_completed(mt)
+                if aff_writer is not None:
+                    aff_writer.mark_completed(mt)
+                del ct_block
 
-            mt_s = time.perf_counter() - t_mt0
-            cum_ran += stats["ran_tiles"]
-            cum_skipped += stats["skipped_tiles"]
-            cum_fetch_s += fetch_s
-            cum_fetch_wait_s += wait_s
-            cum_gpu_s += stats["gpu_seconds"]
-            cum_drain_s += stats["write_drain_seconds"]
-            elapsed = time.perf_counter() - t_wall0
-            rate = stats["ran_tiles"] / max(stats["gpu_seconds"], 1e-6)
-            eta_s = (elapsed / (idx + 1)) * (len(todo) - idx - 1)
-            vram_gb = (
-                torch.cuda.max_memory_allocated(device) / (1024**3)
-                if device.type == "cuda"
-                else 0.0
-            )
-            print(
-                f"[stage1+1b:fused] [{idx+1}/{len(todo)}] mt={mt} | fetch={fetch_s:.1f}s(wait={wait_s:.1f}s) "
-                f"proc={mt_s:.1f}s(gpu={stats['gpu_seconds']:.1f}s) | tiles={stats['ran_tiles']}/{stats['total_tiles']} "
-                f"({rate:.1f} blk/s) | vram={vram_gb:.1f}GB | elapsed={elapsed/60:.1f}m eta={eta_s/60:.1f}m",
-                flush=True,
-            )
+                mt_s = time.perf_counter() - t_mt0
+                cum_ran += stats["ran_tiles"]
+                cum_skipped += stats["skipped_tiles"]
+                cum_fetch_s += fetch_s
+                cum_fetch_wait_s += wait_s
+                cum_gpu_s += stats["gpu_seconds"]
+                cum_drain_s += stats["write_drain_seconds"]
+                elapsed = time.perf_counter() - t_wall0
+                rate = stats["ran_tiles"] / max(stats["gpu_seconds"], 1e-6)
+                eta_s = (elapsed / (idx + 1)) * (len(todo) - idx - 1)
+                vram_gb = (
+                    torch.cuda.max_memory_allocated(device) / (1024**3)
+                    if device.type == "cuda"
+                    else 0.0
+                )
+                print(
+                    f"[stage1+1b:fused] [{idx+1}/{len(todo)}] mt={mt} | fetch={fetch_s:.1f}s(wait={wait_s:.1f}s) "
+                    f"proc={mt_s:.1f}s(gpu={stats['gpu_seconds']:.1f}s) | tiles={stats['ran_tiles']}/{stats['total_tiles']} "
+                    f"({rate:.1f} blk/s) | vram={vram_gb:.1f}GB | elapsed={elapsed/60:.1f}m eta={eta_s/60:.1f}m",
+                    flush=True,
+                )
+    finally:
+        runtime.close()
+        s1_writer.close()
+        if aff_writer is not None:
+            aff_writer.close()
 
     total_s = time.perf_counter() - t_wall0
     peak_vram_gb = (
