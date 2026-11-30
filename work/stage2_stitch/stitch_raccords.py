@@ -226,6 +226,11 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     embed_scores_face: Optional[Dict[str, Dict[str, Any]]] = job["embed_scores_face"]
     max_embed_dist = float(job["max_embed_dist"])
     boost_embed_dist = float(job["boost_embed_dist"])
+    embed_rescue_1toN = bool(job.get("embed_rescue_1toN", False))
+    rescue_embed_dist = float(job.get("rescue_embed_dist", 0.70))
+    rescue_max_strip_overlap = float(job.get("rescue_max_strip_overlap", 0.02))
+    embed_rescue_corners = bool(job.get("embed_rescue_corners", False))
+    corner_embed_dist = float(job.get("corner_embed_dist", 0.85))
 
     contra_pairs: List[Tuple[int, int]] = []
     dumped: List[Dict[str, Any]] = []
@@ -385,8 +390,158 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     edges: List[Dict[str, Any]] = []
     partners: List[Tuple[int, str, int]] = []
     n_one_to_many = 0
+    n_rescued_1toN = 0
+    n_rescued_corners = 0
     if face_matches:
-        if allow_one_to_many:
+        if embed_rescue_1toN or embed_rescue_corners:
+            # Stage 2 v3.2: Strict primary 1-to-1 mutual-best + embedding-gated
+            # spatially-disjoint half-reciprocal 1-to-many / corner rescue
+            # (NEVER relaxes geometric gap/angle bounds!).
+            filtered: List[Tuple[int, int, Dict[str, Any], np.ndarray, np.ndarray]] = []
+            for ua, ub, info, ia_m, ib_m in face_matches:
+                if info.get("is_corner", False):
+                    if not embed_rescue_corners:
+                        continue
+                    ed = info.get("embed_dist")
+                    if ed is None or float(ed) > corner_embed_dist:
+                        continue
+                    if (
+                        float(info["median_dist_vx"]) > min(2.0, 0.5 * tol_vx)
+                        or float(info["p75_dist_vx"]) > min(2.5, 0.75 * tol_vx)
+                        or float(info["mean_abs_dot"]) < max(min_normal_dot, 0.94)
+                    ):
+                        continue
+                filtered.append((ua, ub, info, ia_m, ib_m))
+
+            if filtered:
+                len_a_by_u = {x[1]: len(x[2]) for x in list_a}
+                len_b_by_u = {x[1]: len(x[2]) for x in list_b}
+                best_for_a_v32: Dict[int, Tuple[float, int, Dict[str, Any], np.ndarray, np.ndarray]] = {}
+                best_for_b_v32: Dict[int, Tuple[float, int, Dict[str, Any], np.ndarray, np.ndarray]] = {}
+                for ua, ub, info, ia_m, ib_m in filtered:
+                    sc = float(info["score"])
+                    if ua not in best_for_a_v32 or sc > best_for_a_v32[ua][0]:
+                        best_for_a_v32[ua] = (sc, ub, info, ia_m, ib_m)
+                    if ub not in best_for_b_v32 or sc > best_for_b_v32[ub][0]:
+                        best_for_b_v32[ub] = (sc, ua, info, ia_m, ib_m)
+
+                used_a_v32: Dict[int, np.ndarray] = {}
+                used_b_v32: Dict[int, np.ndarray] = {}
+                partners_a_v32: Dict[int, List[int]] = {}
+                partners_b_v32: Dict[int, List[int]] = {}
+                accepted_pairs: Set[Tuple[int, int]] = set()
+
+                # Pass 1: Strict 1-to-1 mutual-best reciprocity (deterministic order)
+                for ua in sorted(best_for_a_v32.keys()):
+                    _, ub, info, ia_m, ib_m = best_for_a_v32[ua]
+                    if ub in best_for_b_v32 and best_for_b_v32[ub][1] == ua:
+                        accepted_pairs.add((ua, ub))
+                        partners.append((ua, fa_name, ub))
+                        partners.append((ub, fb_name, ua))
+                        partners_a_v32.setdefault(ua, []).append(ub)
+                        partners_b_v32.setdefault(ub, []).append(ua)
+                        ua_u = used_a_v32.get(ua)
+                        if ua_u is None:
+                            ua_u = np.zeros(len_a_by_u[ua], dtype=bool)
+                            used_a_v32[ua] = ua_u
+                        if ia_m.size > 0:
+                            ua_u[ia_m] = True
+                        ub_u = used_b_v32.get(ub)
+                        if ub_u is None:
+                            ub_u = np.zeros(len_b_by_u[ub], dtype=bool)
+                            used_b_v32[ub] = ub_u
+                        if ib_m.size > 0:
+                            ub_u[ib_m] = True
+                        if info.get("is_corner", False):
+                            n_rescued_corners += 1
+                        edges.append(
+                            {
+                                "u": ua,
+                                "v": ub,
+                                "cube_a": list(cid_a),
+                                "cube_b": list(cid_b),
+                                "face_a": fa_name,
+                                "face_b": fb_name,
+                                **info,
+                            }
+                        )
+
+                # Pass 2: Embedding-gated, spatially-disjoint, half-reciprocal 1-to-many rescue
+                if embed_rescue_1toN:
+                    tight_med = min(2.0, 0.5 * tol_vx)
+                    tight_p75 = min(3.0, 0.75 * tol_vx)
+                    tight_dot = max(min_normal_dot, 0.94)
+                    rem = [item for item in filtered if (item[0], item[1]) not in accepted_pairs]
+                    rem.sort(key=lambda item: (-float(item[2]["score"]), item[0], item[1]))
+                    for ua, ub, info, ia_m, ib_m in rem:
+                        ed = info.get("embed_dist")
+                        if ed is None or float(ed) > rescue_embed_dist:
+                            continue
+                        if (
+                            float(info["median_dist_vx"]) > tight_med
+                            or float(info["p75_dist_vx"]) > tight_p75
+                            or float(info["mean_abs_dot"]) < tight_dot
+                        ):
+                            continue
+                        pa_list = partners_a_v32.get(ua)
+                        pb_list = partners_b_v32.get(ub)
+                        a_unpaired = not pa_list
+                        b_unpaired = not pb_list
+                        if not (a_unpaired or b_unpaired):
+                            continue
+                        if b_unpaired and best_for_b_v32[ub][1] != ua:
+                            continue
+                        if a_unpaired and best_for_a_v32[ua][1] != ub:
+                            continue
+                        if pa_list and any((min(ub, ob), max(ub, ob)) in cl_b_set for ob in pa_list):
+                            continue
+                        if pb_list and any((min(ua, oa), max(ua, oa)) in cl_a_set for oa in pb_list):
+                            continue
+
+                        ua_u = used_a_v32.get(ua)
+                        if ua_u is not None and ia_m.size > 0:
+                            if float(np.count_nonzero(ua_u[ia_m])) / float(ia_m.size) > rescue_max_strip_overlap:
+                                continue
+                        ub_u = used_b_v32.get(ub)
+                        if ub_u is not None and ib_m.size > 0:
+                            if float(np.count_nonzero(ub_u[ib_m])) / float(ib_m.size) > rescue_max_strip_overlap:
+                                continue
+
+                        accepted_pairs.add((ua, ub))
+                        if not pa_list:
+                            partners.append((ua, fa_name, ub))
+                        if not pb_list:
+                            partners.append((ub, fb_name, ua))
+                        partners_a_v32.setdefault(ua, []).append(ub)
+                        partners_b_v32.setdefault(ub, []).append(ua)
+                        if ua_u is None:
+                            ua_u = np.zeros(len_a_by_u[ua], dtype=bool)
+                            used_a_v32[ua] = ua_u
+                        if ia_m.size > 0:
+                            ua_u[ia_m] = True
+                        if ub_u is None:
+                            ub_u = np.zeros(len_b_by_u[ub], dtype=bool)
+                            used_b_v32[ub] = ub_u
+                        if ib_m.size > 0:
+                            ub_u[ib_m] = True
+                        info_out = dict(info)
+                        info_out["is_embed_rescued_1toN"] = True
+                        n_one_to_many += 1
+                        n_rescued_1toN += 1
+                        if info_out.get("is_corner", False):
+                            n_rescued_corners += 1
+                        edges.append(
+                            {
+                                "u": ua,
+                                "v": ub,
+                                "cube_a": list(cid_a),
+                                "cube_b": list(cid_b),
+                                "face_a": fa_name,
+                                "face_b": fb_name,
+                                **info_out,
+                            }
+                        )
+        elif allow_one_to_many:
             face_matches.sort(key=lambda item: (-item[2]["score"], item[0], item[1]))
             len_a_by_u = {x[1]: len(x[2]) for x in list_a}
             len_b_by_u = {x[1]: len(x[2]) for x in list_b}
@@ -491,7 +646,111 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         "dumped": dumped,
         "embed_counts": (n_embed_scored, n_embed_rejected, n_embed_boosted),
         "n_one_to_many": n_one_to_many,
+        "n_rescued_1toN": n_rescued_1toN,
+        "n_rescued_corners": n_rescued_corners,
     }
+
+
+def _compute_4cycle_support(
+    candidate_edges: List[Dict[str, Any]],
+    frag_cube_id: List[Tuple[int, int, int]],
+    max_witness_embed_dist: float = 1.2,
+    max_witness_med_dist: float = 2.0,
+    min_witness_dot: float = 0.94,
+) -> List[int]:
+    """Count sign-consistent cube-corner 4-cycles supporting each candidate edge."""
+    n_e = len(candidate_edges)
+    if n_e == 0:
+        return []
+
+    adj: Dict[int, List[Tuple[int, int, Tuple[int, int, int]]]] = {}
+    edge_lookup: Dict[Tuple[int, int], int] = {}
+
+    for e in candidate_edges:
+        u, v = int(e["u"]), int(e["v"])
+        cu, cv = frag_cube_id[u], frag_cube_id[v]
+        delta = (cv[0] - cu[0], cv[1] - cu[1], cv[2] - cu[2])
+        ed = e.get("embed_dist")
+        if ed is not None:
+            is_good = float(ed) <= max_witness_embed_dist and float(e["median_dist_vx"]) <= 3.0
+        else:
+            is_good = (
+                float(e["median_dist_vx"]) <= max_witness_med_dist
+                and float(e["mean_abs_dot"]) >= min_witness_dot
+            )
+        if is_good:
+            s = int(e["sign_ab"])
+            adj.setdefault(u, []).append((v, s, delta))
+            adj.setdefault(v, []).append((u, s, (-delta[0], -delta[1], -delta[2])))
+            edge_lookup[(u, v)] = s
+            edge_lookup[(v, u)] = s
+
+    support = [0] * n_e
+    for idx, e in enumerate(candidate_edges):
+        u, v = int(e["u"]), int(e["v"])
+        cu, cv = frag_cube_id[u], frag_cube_id[v]
+        d1 = (cv[0] - cu[0], cv[1] - cu[1], cv[2] - cu[2])
+        s_uv = int(e["sign_ab"])
+        nbrs_u = adj.get(u)
+        nbrs_v = adj.get(v)
+        if not nbrs_u or not nbrs_v:
+            continue
+        v_by_d2: Dict[Tuple[int, int, int], List[Tuple[int, int]]] = {}
+        for w2, s_vw2, d2 in nbrs_v:
+            if w2 == u:
+                continue
+            if abs(d2[0]) == abs(d1[0]) and abs(d2[1]) == abs(d1[1]) and abs(d2[2]) == abs(d1[2]):
+                continue
+            v_by_d2.setdefault(d2, []).append((w2, s_vw2))
+        if not v_by_d2:
+            continue
+        cnt = 0
+        for w1, s_uw1, d2 in nbrs_u:
+            if w1 == v:
+                continue
+            cands_w2 = v_by_d2.get(d2)
+            if not cands_w2:
+                continue
+            for w2, s_vw2 in cands_w2:
+                s_w1w2 = edge_lookup.get((w1, w2))
+                if s_w1w2 is not None and (s_uv * s_uw1 * s_w1w2 * s_vw2 == 1):
+                    cnt += 1
+        support[idx] = cnt
+    return support
+
+
+def _assign_tiered_sort_key(
+    edge: Dict[str, Any],
+    boost_embed_dist: float = 0.8,
+) -> Tuple[int, int, float, int, int]:
+    """Deterministic tiered confidence sort key for Stage 2 v3.2 Union-Find."""
+    ed = edge.get("embed_dist")
+    cyc = int(edge.get("cycle_support", 0))
+    med = float(edge.get("median_dist_vx", 9.9))
+    dot = float(edge.get("mean_abs_dot", 0.0))
+    sc = float(edge.get("score", 0.0))
+
+    if ed is not None:
+        edf = float(ed)
+        if edf < boost_embed_dist and cyc >= 1 and med <= 2.0 and dot >= 0.94:
+            tier = 0
+        elif edf < boost_embed_dist and med <= 2.5 and dot >= 0.93:
+            tier = 1
+        elif (edf <= 1.2) or (cyc >= 1 and edf <= 1.5):
+            tier = 2
+        else:
+            tier = 3
+    else:
+        if cyc >= 1 and med <= 1.5 and dot >= 0.96:
+            tier = 0
+        elif cyc >= 1 and med <= 2.5 and dot >= 0.93:
+            tier = 1
+        elif med <= 1.5 and dot >= 0.95:
+            tier = 2
+        else:
+            tier = 3
+
+    return (tier, -min(cyc, 4), -sc, int(edge["u"]), int(edge["v"]))
 
 
 def _load_embed_seam_scores(path: str | Path) -> Dict[str, Dict[str, Any]]:
@@ -544,6 +803,12 @@ def stitch_extracted_cubes(
     embed_seams_path: Optional[str | Path] = None,
     max_embed_dist: float = 1.8,
     boost_embed_dist: float = 0.8,
+    embed_rescue_1toN: bool = False,
+    rescue_embed_dist: float = 0.70,
+    rescue_max_strip_overlap: float = 0.02,
+    embed_rescue_corners: bool = False,
+    corner_embed_dist: float = 0.85,
+    tiered_uf: bool = False,
     workers: int = 1,
     verbose: bool = True,
 ) -> Dict[str, Any]:
@@ -702,6 +967,11 @@ def stitch_extracted_cubes(
                     "embed_scores_face": es_face,
                     "max_embed_dist": max_embed_dist,
                     "boost_embed_dist": boost_embed_dist,
+                    "embed_rescue_1toN": embed_rescue_1toN,
+                    "rescue_embed_dist": rescue_embed_dist,
+                    "rescue_max_strip_overlap": rescue_max_strip_overlap,
+                    "embed_rescue_corners": embed_rescue_corners,
+                    "corner_embed_dist": corner_embed_dist,
                 }
             )
 
@@ -714,6 +984,8 @@ def stitch_extracted_cubes(
     n_embed_rejected = 0
     n_embed_boosted = 0
     n_one_to_many_edges = 0
+    n_rescued_1toN_edges = 0
+    n_rescued_corner_edges = 0
 
     t_faces = time.perf_counter()
     if workers > 1 and n_faces_evaluated > 1:
@@ -735,6 +1007,8 @@ def stitch_extracted_cubes(
                 n_embed_rejected += er_c
                 n_embed_boosted += eb_c
                 n_one_to_many_edges += int(res.get("n_one_to_many", 0))
+                n_rescued_1toN_edges += int(res.get("n_rescued_1toN", 0))
+                n_rescued_corner_edges += int(res.get("n_rescued_corners", 0))
                 if verbose and n_faces_evaluated >= 50 and (idx_f % 100 == 0 or idx_f == n_faces_evaluated):
                     print(
                         f"[stitch] faces [{idx_f}/{n_faces_evaluated}] "
@@ -758,6 +1032,8 @@ def stitch_extracted_cubes(
             n_embed_rejected += er_c
             n_embed_boosted += eb_c
             n_one_to_many_edges += int(res.get("n_one_to_many", 0))
+            n_rescued_1toN_edges += int(res.get("n_rescued_1toN", 0))
+            n_rescued_corner_edges += int(res.get("n_rescued_corners", 0))
             if verbose and n_faces_evaluated >= 50 and (idx_f % 100 == 0 or idx_f == n_faces_evaluated):
                 print(
                     f"[stitch] faces [{idx_f}/{n_faces_evaluated}] "
@@ -766,10 +1042,19 @@ def stitch_extracted_cubes(
                     flush=True,
                 )
 
-    candidate_edges.sort(key=lambda e: -e["score"])
+    frag_cube_id: List[Tuple[int, int, int]] = [tuple(fi["cube_id"]) for fi in frag_info]
+    n_4cycle_supported = 0
+    if tiered_uf:
+        cyc_sup = _compute_4cycle_support(candidate_edges, frag_cube_id)
+        for e, cs in zip(candidate_edges, cyc_sup):
+            e["cycle_support"] = int(cs)
+            if cs > 0:
+                n_4cycle_supported += 1
+        candidate_edges.sort(key=lambda e: _assign_tiered_sort_key(e, boost_embed_dist=boost_embed_dist))
+    else:
+        candidate_edges.sort(key=lambda e: -e["score"])
 
     # 3. Control-Loop Global Assembly (Descending-Score Union-Find with Hard Constraints)
-    frag_cube_id: List[Tuple[int, int, int]] = [tuple(fi["cube_id"]) for fi in frag_info]
     partner_adj: List[List[Tuple[int, Tuple[int, int, int]]]] = [[] for _ in range(n_uids)]
     for a_u in range(n_uids):
         p_list: List[Tuple[int, Tuple[int, int, int]]] = []
@@ -842,8 +1127,13 @@ def stitch_extracted_cubes(
 
         # Constraint C: Indirect partner contradiction check
         # Skip indirect heuristic ONLY when GPU embedding oracle explicitly confirms same sheet
-        # (direct Constraints A & B above remain 100% unconditional & hard!).
-        if float(edge.get("embed_dist", 99.0)) >= boost_embed_dist:
+        # (or in v3.2 tiered_uf, when BOTH 4-cycle supported AND embedding <= 1.1).
+        # Direct Constraints A & B above remain 100% unconditional & hard!
+        _ed_val = float(edge.get("embed_dist", 99.0))
+        _skip_c = (_ed_val < boost_embed_dist) or (
+            tiered_uf and int(edge.get("cycle_support", 0)) >= 1 and _ed_val <= 1.1
+        )
+        if not _skip_c:
             for a in small_m:
                 for w, cw in partner_adj[a]:
                     if w in big_m_set:
@@ -1018,6 +1308,12 @@ def stitch_extracted_cubes(
             "embed_seams_path": str(embed_seams_path) if embed_seams_path else None,
             "max_embed_dist": max_embed_dist,
             "boost_embed_dist": boost_embed_dist,
+            "embed_rescue_1toN": embed_rescue_1toN,
+            "rescue_embed_dist": rescue_embed_dist,
+            "rescue_max_strip_overlap": rescue_max_strip_overlap,
+            "embed_rescue_corners": embed_rescue_corners,
+            "corner_embed_dist": corner_embed_dist,
+            "tiered_uf": tiered_uf,
             "workers": workers,
         },
         "summary": {
@@ -1026,6 +1322,9 @@ def stitch_extracted_cubes(
             "n_faces_evaluated": n_faces_evaluated,
             "n_reciprocal_edges": len(candidate_edges),
             "n_one_to_many_edges": n_one_to_many_edges,
+            "n_rescued_1toN_edges": n_rescued_1toN_edges,
+            "n_rescued_corner_edges": n_rescued_corner_edges,
+            "n_4cycle_supported_edges": n_4cycle_supported,
             "n_accepted_tree_edges": len(accepted_edges),
             "n_loop_closure_edges": len(loop_edges),
             "n_face_contradictions_detected": n_contradictions,
@@ -1085,8 +1384,19 @@ def main() -> None:
     ap.add_argument("--embed-seams", type=str, default=None, help="Ingest Stage 1B seam_embed_scores.json to veto skips & boost matches")
     ap.add_argument("--max-embed-dist", type=float, default=1.8, help="Reject seams with embed_dist > max_embed_dist (default: 1.8)")
     ap.add_argument("--boost-embed-dist", type=float, default=0.8, help="Boost seams with embed_dist < boost_embed_dist (default: 0.8)")
+    ap.add_argument("--embed-rescue-1toN", dest="embed_rescue_1toN", action="store_true", help="v3.2: Embedding-gated spatially-disjoint half-reciprocal 1-to-many rescue (default: off)")
+    ap.add_argument("--rescue-embed-dist", type=float, default=0.70, help="v3.2: Max embed_dist for 1-to-many rescue (default: 0.70)")
+    ap.add_argument("--rescue-max-strip-overlap", type=float, default=0.02, help="v3.2: Max strip overlap for 1-to-many rescue (default: 0.02)")
+    ap.add_argument("--embed-rescue-corners", action="store_true", help="v3.2: Require strict embedding confirmation for oblique corner seams (default: off)")
+    ap.add_argument("--corner-embed-dist", type=float, default=0.85, help="v3.2: Max embed_dist for corner rescue (default: 0.85)")
+    ap.add_argument("--tiered-uf", action="store_true", help="v3.2: Sign-consistent 4-cycle support + tiered confidence Union-Find (default: off)")
+    ap.add_argument("--v32-stitch", action="store_true", help="v3.2 preset: enables --embed-rescue-1toN, --tiered-uf, and (if corner_min_voxels>0) --embed-rescue-corners")
     ap.add_argument("--jobs", "--workers", dest="workers", type=int, default=1, help="Parallel worker processes across shared cube faces (default: 1)")
     args = ap.parse_args()
+
+    use_1toN = bool(args.embed_rescue_1toN or args.v32_stitch)
+    use_tiered = bool(args.tiered_uf or args.v32_stitch)
+    use_corners = bool(args.embed_rescue_corners or (args.v32_stitch and args.corner_min_voxels > 0))
 
     stitch_extracted_cubes(
         extract_dir=args.extract_dir,
@@ -1105,6 +1415,12 @@ def main() -> None:
         embed_seams_path=args.embed_seams,
         max_embed_dist=args.max_embed_dist,
         boost_embed_dist=args.boost_embed_dist,
+        embed_rescue_1toN=use_1toN,
+        rescue_embed_dist=args.rescue_embed_dist,
+        rescue_max_strip_overlap=args.rescue_max_strip_overlap,
+        embed_rescue_corners=use_corners,
+        corner_embed_dist=args.corner_embed_dist,
+        tiered_uf=use_tiered,
         workers=args.workers,
     )
 

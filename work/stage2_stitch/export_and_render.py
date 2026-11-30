@@ -654,6 +654,7 @@ def _fill_enclosed_grid_holes(
     g_sign: float,
     max_hole_cells: int = 64,
     pred_vol: Any = None,
+    use_parabolic_snap: bool = False,
 ) -> Tuple[int, int]:
     """Harmonically fill strictly enclosed interior holes (`<= max_hole_cells`) in a
     trimmed `(H, W)` tifxyz grid, optionally snapping within ±3 vx onto Stage 1 `band`,
@@ -752,7 +753,12 @@ def _fill_enclosed_grid_holes(
             continue
 
         if pred_vol is not None:
-            sol_xyz = _snap_points_to_band_ridge(sol_xyz, sol_nrm, pred_vol, max_shift_vx=3.0)
+            if use_parabolic_snap:
+                sol_xyz = _parabolic_lock_points_to_band_ridge(
+                    sol_xyz, sol_nrm, pred_vol, max_shift_vx=2.5, step_vx=0.5, min_band_u8=64, valley_guard=True
+                )
+            else:
+                sol_xyz = _snap_points_to_band_ridge(sol_xyz, sol_nrm, pred_vol, max_shift_vx=3.0)
             if not (np.isfinite(sol_xyz).all() and np.all(sol_xyz[:, 2] > 0.0)):
                 continue
 
@@ -792,6 +798,626 @@ def _fill_enclosed_grid_holes(
     return n_holes_filled, n_cells_filled
 
 
+# ---------------------------------------------------------------------------
+# Stage 2 v3.2 Quality Upgrades (Opt-in, default OFF for Phase 2 bit-identity)
+# ---------------------------------------------------------------------------
+
+
+@njit(inline="always")
+def _trilinear_band_u8_nb(sub: np.ndarray, z: float, y: float, x: float) -> float:
+    D, H, W = sub.shape
+    if z < 0.0 or z > D - 1.0001 or y < 0.0 or y > H - 1.0001 or x < 0.0 or x > W - 1.0001:
+        return -1.0
+    z0 = int(math.floor(z))
+    y0 = int(math.floor(y))
+    x0 = int(math.floor(x))
+    z1 = z0 + 1 if z0 + 1 < D else z0
+    y1 = y0 + 1 if y0 + 1 < H else y0
+    x1 = x0 + 1 if x0 + 1 < W else x0
+    fz = z - z0
+    fy = y - y0
+    fx = x - x0
+    omz = 1.0 - fz
+    omy = 1.0 - fy
+    omx = 1.0 - fx
+    c00 = float(sub[z0, y0, x0]) * omx + float(sub[z0, y0, x1]) * fx
+    c01 = float(sub[z0, y1, x0]) * omx + float(sub[z0, y1, x1]) * fx
+    c10 = float(sub[z1, y0, x0]) * omx + float(sub[z1, y0, x1]) * fx
+    c11 = float(sub[z1, y1, x0]) * omx + float(sub[z1, y1, x1]) * fx
+    return (c00 * omy + c01 * fy) * omz + (c10 * omy + c11 * fy) * fz
+
+
+@njit
+def _parabolic_snap_batch_nb(
+    sub: np.ndarray,
+    local_pts_xyz: np.ndarray,
+    nrm_xyz: np.ndarray,
+    max_shift_vx: float,
+    step_vx: float,
+    min_band_u8: float,
+    valley_guard: bool,
+) -> np.ndarray:
+    """Snap points along ±normal onto exact sub-voxel parabolic Stage 1 `band` ridge peak."""
+    N = local_pts_xyz.shape[0]
+    deltas = np.zeros(N, dtype=np.float32)
+    n_half = int(round(max_shift_vx / step_vx))
+    n_steps = 2 * n_half + 1
+
+    for i in range(N):
+        px = float(local_pts_xyz[i, 0])
+        py = float(local_pts_xyz[i, 1])
+        pz = float(local_pts_xyz[i, 2])
+        nx = float(nrm_xyz[i, 0])
+        ny = float(nrm_xyz[i, 1])
+        nz = float(nrm_xyz[i, 2])
+        nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nl < 1e-5:
+            continue
+        nx /= nl
+        ny /= nl
+        nz /= nl
+
+        b_center = _trilinear_band_u8_nb(sub, pz, py, px)
+        if b_center < 0.0:
+            continue
+
+        prof = np.empty(n_steps, dtype=np.float64)
+        for k in range(n_steps):
+            t = float(k - n_half) * step_vx
+            prof[k] = _trilinear_band_u8_nb(sub, pz + t * nz, py + t * ny, px + t * nx)
+
+        best_k = n_half
+        best_b = prof[n_half]
+        for k in range(n_steps):
+            bv = prof[k]
+            if bv < min_band_u8:
+                continue
+            if bv > best_b or (abs(bv - best_b) < 1e-6 and abs(k - n_half) < abs(best_k - n_half)):
+                if valley_guard and k != n_half:
+                    lo_k = n_half if n_half < k else k
+                    hi_k = k if n_half < k else n_half
+                    min_between = bv
+                    for m in range(lo_k, hi_k + 1):
+                        if prof[m] < min_between:
+                            min_between = prof[m]
+                    if min_between < 0.50 * bv and min_between < b_center - 20.0:
+                        continue
+                best_b = bv
+                best_k = k
+
+        if best_b < min_band_u8:
+            continue
+
+        t0 = float(best_k - n_half) * step_vx
+        h_parab = 1.0
+        bm = _trilinear_band_u8_nb(sub, pz + (t0 - h_parab) * nz, py + (t0 - h_parab) * ny, px + (t0 - h_parab) * nx)
+        bp = _trilinear_band_u8_nb(sub, pz + (t0 + h_parab) * nz, py + (t0 + h_parab) * ny, px + (t0 + h_parab) * nx)
+        t_opt = t0
+        if bm >= 0.0 and bp >= 0.0:
+            denom = bm - 2.0 * best_b + bp
+            if denom < -1e-4 and best_b >= bm and best_b >= bp:
+                dt = 0.5 * h_parab * (bm - bp) / denom
+                lim = 0.5 * h_parab
+                if dt < -lim:
+                    dt = -lim
+                elif dt > lim:
+                    dt = lim
+                t_opt = t0 + dt
+
+        if t_opt < -max_shift_vx:
+            t_opt = -max_shift_vx
+        elif t_opt > max_shift_vx:
+            t_opt = max_shift_vx
+
+        deltas[i] = np.float32(t_opt)
+
+    return deltas
+
+
+def _parabolic_lock_points_to_band_ridge(
+    pts_xyz: np.ndarray,
+    nrm_xyz: np.ndarray,
+    pred_vol: Any,
+    max_shift_vx: float = 0.5,
+    step_vx: float = 0.5,
+    min_band_u8: int = 64,
+    valley_guard: bool = True,
+    tile_size: int = 128,
+) -> np.ndarray:
+    """Tiled sub-voxel parabolic Stage 1 `band` ridge lock (works on arbitrarily large sheets)."""
+    if pred_vol is None or len(pts_xyz) == 0:
+        return pts_xyz
+
+    z0, y0, x0 = pred_vol.origin_zyx
+    D, H, W = pred_vol.shape_zyx
+    pad = int(math.ceil(max_shift_vx + max(step_vx, 1.0))) + 2
+
+    lx = pts_xyz[:, 0].astype(np.float64) - float(x0)
+    ly = pts_xyz[:, 1].astype(np.float64) - float(y0)
+    lz = pts_xyz[:, 2].astype(np.float64) - float(z0)
+
+    in_bounds = (
+        (lx >= 0.0) & (lx <= W - 1.0)
+        & (ly >= 0.0) & (ly <= H - 1.0)
+        & (lz >= 0.0) & (lz <= D - 1.0)
+    )
+    valid_idx = np.flatnonzero(in_bounds)
+    if len(valid_idx) == 0:
+        return pts_xyz
+
+    out = pts_xyz.astype(np.float32, copy=True)
+
+    tz = np.floor(lz[valid_idx] / float(tile_size)).astype(np.int64)
+    ty = np.floor(ly[valid_idx] / float(tile_size)).astype(np.int64)
+    tx = np.floor(lx[valid_idx] / float(tile_size)).astype(np.int64)
+    t_keys = (tz << 40) | (ty << 20) | tx
+    order = np.argsort(t_keys, kind="mergesort")
+    ks = t_keys[order]
+    starts = np.concatenate(([0], np.flatnonzero(ks[1:] != ks[:-1]) + 1, [len(ks)]))
+
+    for s_i in range(len(starts) - 1):
+        seg = valid_idx[order[starts[s_i] : starts[s_i + 1]]]
+        sx = lx[seg]
+        sy = ly[seg]
+        sz = lz[seg]
+        lz0 = max(0, int(math.floor(float(sz.min()))) - pad)
+        lz1 = min(D, int(math.ceil(float(sz.max()))) + pad + 1)
+        ly0 = max(0, int(math.floor(float(sy.min()))) - pad)
+        ly1 = min(H, int(math.ceil(float(sy.max()))) + pad + 1)
+        lx0 = max(0, int(math.floor(float(sx.min()))) - pad)
+        lx1 = min(W, int(math.ceil(float(sx.max()))) + pad + 1)
+        if lz1 <= lz0 or ly1 <= ly0 or lx1 <= lx0:
+            continue
+        sub = np.ascontiguousarray(pred_vol.read_band_subvolume(lz0, lz1, ly0, ly1, lx0, lx1), dtype=np.uint8)
+        loc = np.stack([sx - lx0, sy - ly0, sz - lz0], axis=1).astype(np.float32)
+        nrm_seg = np.ascontiguousarray(nrm_xyz[seg], dtype=np.float32)
+        deltas = _parabolic_snap_batch_nb(
+            sub,
+            loc,
+            nrm_seg,
+            float(max_shift_vx),
+            float(step_vx),
+            float(min_band_u8),
+            bool(valley_guard),
+        )
+        moved = np.abs(deltas) > 1e-4
+        if np.any(moved):
+            m_seg = seg[moved]
+            out[m_seg] += deltas[moved, None] * nrm_seg[moved]
+
+    return out
+
+
+def _close_thin_bend_cracks(
+    xyz_grid: np.ndarray,
+    nrm_grid: np.ndarray,
+    fuid_grid: np.ndarray,
+    valid_mask: np.ndarray,
+    grid_step: float,
+    g_sign: float,
+    max_crack_width: int = 3,
+    max_crack_cells: int = 512,
+    pred_vol: Any = None,
+) -> Tuple[int, int]:
+    """Close narrow 1..`max_crack_width`-cell slits (elongated interior bend cracks
+    AND border-connected narrow slits) with strict 3D chord/normal/coplanarity guards,
+    mixed Dirichlet/Neumann harmonic solve, optional parabolic band ridge lock, and
+    atomic per-component fold/stretch verification."""
+    if max_crack_width <= 0 or max_crack_cells <= 0:
+        return 0, 0
+    H, W = valid_mask.shape
+    if H < 3 or W < 3:
+        return 0, 0
+
+    inv = ~valid_mask
+    if not np.any(inv):
+        return 0, 0
+
+    crack_mask = np.zeros((H, W), dtype=bool)
+    max_gap = min(int(max_crack_width), max(H, W) - 2)
+
+    for gap in range(1, max_gap + 1):
+        if W <= gap + 1:
+            break
+        for c in range(1, W - gap):
+            seg_inv = np.all(inv[:, c : c + gap], axis=1)
+            both_val = valid_mask[:, c - 1] & valid_mask[:, c + gap] & seg_inv
+            if not np.any(both_val):
+                continue
+            rows = np.flatnonzero(both_val)
+            pL = xyz_grid[rows, c - 1]
+            pR = xyz_grid[rows, c + gap]
+            nL = nrm_grid[rows, c - 1]
+            nR = nrm_grid[rows, c + gap]
+            diff = pR - pL
+            d3 = np.linalg.norm(diff, axis=1)
+            dots = np.sum(nL * nR, axis=1)
+            n_avg = nL + nR
+            n_avg /= np.maximum(np.linalg.norm(n_avg, axis=1, keepdims=True), 1e-6)
+            n_disp = np.abs(np.sum(diff * n_avg, axis=1))
+            ok = (
+                (d3 <= (gap + 1) * grid_step * 1.45)
+                & (d3 >= 0.25 * grid_step)
+                & (dots >= 0.72)
+                & (n_disp <= 0.45 * d3 + 2.0)
+            )
+            if np.any(ok):
+                crack_mask[rows[ok], c : c + gap] = True
+
+    for gap in range(1, max_gap + 1):
+        if H <= gap + 1:
+            break
+        for r in range(1, H - gap):
+            seg_inv = np.all(inv[r : r + gap, :], axis=0)
+            both_val = valid_mask[r - 1, :] & valid_mask[r + gap, :] & seg_inv
+            if not np.any(both_val):
+                continue
+            cols = np.flatnonzero(both_val)
+            pT = xyz_grid[r - 1, cols]
+            pB = xyz_grid[r + gap, cols]
+            nT = nrm_grid[r - 1, cols]
+            nB = nrm_grid[r + gap, cols]
+            diff = pB - pT
+            d3 = np.linalg.norm(diff, axis=1)
+            dots = np.sum(nT * nB, axis=1)
+            n_avg = nT + nB
+            n_avg /= np.maximum(np.linalg.norm(n_avg, axis=1, keepdims=True), 1e-6)
+            n_disp = np.abs(np.sum(diff * n_avg, axis=1))
+            ok = (
+                (d3 <= (gap + 1) * grid_step * 1.45)
+                & (d3 >= 0.25 * grid_step)
+                & (dots >= 0.72)
+                & (n_disp <= 0.45 * d3 + 2.0)
+            )
+            if np.any(ok):
+                crack_mask[r : r + gap, cols[ok]] = True
+
+    if not np.any(crack_mask):
+        return 0, 0
+
+    struct4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=np.int32)
+    labels, n_comp = ndimage.label(crack_mask, structure=struct4)
+    if n_comp == 0:
+        return 0, 0
+
+    counts = np.bincount(labels.ravel())
+    n_closed = 0
+    n_cells = 0
+
+    for cid in range(1, n_comp + 1):
+        m = int(counts[cid])
+        if m <= 0 or m > max_crack_cells:
+            continue
+        hr, hc = np.nonzero(labels == cid)
+        r_lo, r_hi = int(hr.min()), int(hr.max())
+        c_lo, c_hi = int(hc.min()), int(hc.max())
+
+        idx_map = {(int(r), int(c)): i for i, (r, c) in enumerate(zip(hr.tolist(), hc.tolist()))}
+        rows_l: List[int] = []
+        cols_l: List[int] = []
+        vals_l: List[float] = []
+        rhs_xyz = np.zeros((m, 3), dtype=np.float64)
+        rhs_nrm = np.zeros((m, 3), dtype=np.float64)
+        b_fuids: List[int] = []
+        b_nrms: List[np.ndarray] = []
+
+        valid_system = True
+        for i, (r, c) in enumerate(zip(hr.tolist(), hc.tolist())):
+            deg = 0
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nr, nc = r + dr, c + dc
+                if not (0 <= nr < H and 0 <= nc < W):
+                    continue
+                j = idx_map.get((nr, nc))
+                if j is not None:
+                    rows_l.append(i)
+                    cols_l.append(j)
+                    vals_l.append(-1.0)
+                    deg += 1
+                elif valid_mask[nr, nc]:
+                    rhs_xyz[i] += xyz_grid[nr, nc]
+                    rhs_nrm[i] += nrm_grid[nr, nc]
+                    b_nrms.append(nrm_grid[nr, nc])
+                    b_fuids.append(int(fuid_grid[nr, nc]))
+                    deg += 1
+            if deg == 0:
+                valid_system = False
+                break
+            rows_l.append(i)
+            cols_l.append(i)
+            vals_l.append(float(deg))
+
+        if not valid_system or len(b_nrms) < 2:
+            continue
+
+        A = sparse.csc_matrix((vals_l, (rows_l, cols_l)), shape=(m, m))
+        try:
+            sol_xyz = spsolve(A, rhs_xyz).astype(np.float32)
+            sol_nrm = spsolve(A, rhs_nrm).astype(np.float32)
+        except Exception:
+            continue
+        if sol_xyz.ndim == 1:
+            sol_xyz = sol_xyz.reshape(m, 3)
+            sol_nrm = sol_nrm.reshape(m, 3)
+        sol_nrm /= np.maximum(np.linalg.norm(sol_nrm, axis=1, keepdims=True), 1e-6)
+        if not (np.isfinite(sol_xyz).all() and np.all(sol_xyz[:, 2] > 0.0)):
+            continue
+
+        if pred_vol is not None:
+            sol_xyz = _parabolic_lock_points_to_band_ridge(
+                sol_xyz,
+                sol_nrm,
+                pred_vol,
+                max_shift_vx=2.5,
+                step_vx=0.5,
+                min_band_u8=64,
+                valley_guard=True,
+            )
+            if not (np.isfinite(sol_xyz).all() and np.all(sol_xyz[:, 2] > 0.0)):
+                continue
+
+        pr0, pr1 = max(0, r_lo - 1), min(H, r_hi + 2)
+        pc0, pc1 = max(0, c_lo - 1), min(W, c_hi + 2)
+        sub_xyz = xyz_grid[pr0:pr1, pc0:pc1].copy()
+        sub_nrm = nrm_grid[pr0:pr1, pc0:pc1].copy()
+        sub_val = valid_mask[pr0:pr1, pc0:pc1].copy()
+        lr = hr - pr0
+        lc = hc - pc0
+        sub_xyz[lr, lc] = sol_xyz
+        sub_nrm[lr, lc] = sol_nrm
+        sub_val[lr, lc] = True
+
+        sub_vq, _ = _compute_valid_quads(sub_xyz, sub_nrm, sub_val, grid_step, g_sign_override=g_sign)
+        all_4_valid = sub_val[:-1, :-1] & sub_val[1:, :-1] & sub_val[:-1, 1:] & sub_val[1:, 1:]
+        hole_sub = np.zeros_like(sub_val)
+        hole_sub[lr, lc] = True
+        touches_hole = (
+            hole_sub[:-1, :-1] | hole_sub[1:, :-1] | hole_sub[:-1, 1:] | hole_sub[1:, 1:]
+        )
+        req_quads = all_4_valid & touches_hole
+        if not np.any(req_quads) or not np.all(sub_vq[req_quads]):
+            continue
+
+        maj_fuid = max(set(b_fuids), key=b_fuids.count)
+        xyz_grid[hr, hc] = sol_xyz
+        nrm_grid[hr, hc] = sol_nrm
+        fuid_grid[hr, hc] = maj_fuid
+        valid_mask[hr, hc] = True
+        n_closed += 1
+        n_cells += m
+
+    return n_closed, n_cells
+
+
+@njit
+def _smooth_seam_band_iters_nb(
+    work_xyz: np.ndarray,
+    orig_xyz: np.ndarray,
+    nrm_grid: np.ndarray,
+    valid_mask: np.ndarray,
+    band_weight: np.ndarray,
+    ar: np.ndarray,
+    ac: np.ndarray,
+    n_iters: int,
+    max_nbr_d: float,
+    lambda_tan: float,
+    lambda_nrm: float,
+    max_normal_shift_vx: float,
+) -> np.ndarray:
+    """Fast Numba tangent-first + clamped-normal cube-seam ripple damper."""
+    H, W = valid_mask.shape
+    M = ar.shape[0]
+    cur = work_xyz.copy()
+    nxt = work_xyz.copy()
+    max_nbr_d2 = max_nbr_d * max_nbr_d
+
+    for _ in range(n_iters):
+        for idx in range(M):
+            r = ar[idx]
+            c = ac[idx]
+            has_lr = (c > 0 and c + 1 < W and valid_mask[r, c - 1] and valid_mask[r, c + 1])
+            has_tb = (r > 0 and r + 1 < H and valid_mask[r - 1, c] and valid_mask[r + 1, c])
+            if not (has_lr or has_tb):
+                continue
+            p0x = float(cur[r, c, 0])
+            p0y = float(cur[r, c, 1])
+            p0z = float(cur[r, c, 2])
+            n0x = float(nrm_grid[r, c, 0])
+            n0y = float(nrm_grid[r, c, 1])
+            n0z = float(nrm_grid[r, c, 2])
+
+            ax = 0.0
+            ay = 0.0
+            az = 0.0
+            cnt = 0
+            for k in range(4):
+                if k == 0:
+                    nr, nc = r - 1, c
+                elif k == 1:
+                    nr, nc = r + 1, c
+                elif k == 2:
+                    nr, nc = r, c - 1
+                else:
+                    nr, nc = r, c + 1
+                if 0 <= nr < H and 0 <= nc < W and valid_mask[nr, nc]:
+                    pnx = float(cur[nr, nc, 0])
+                    pny = float(cur[nr, nc, 1])
+                    pnz = float(cur[nr, nc, 2])
+                    dx = pnx - p0x
+                    dy = pny - p0y
+                    dz = pnz - p0z
+                    if dx * dx + dy * dy + dz * dz <= max_nbr_d2:
+                        dot = (
+                            n0x * float(nrm_grid[nr, nc, 0])
+                            + n0y * float(nrm_grid[nr, nc, 1])
+                            + n0z * float(nrm_grid[nr, nc, 2])
+                        )
+                        if dot >= 0.85:
+                            ax += pnx
+                            ay += pny
+                            az += pnz
+                            cnt += 1
+            if cnt < 2:
+                continue
+            inv_c = 1.0 / float(cnt)
+            dx = ax * inv_c - p0x
+            dy = ay * inv_c - p0y
+            dz = az * inv_c - p0z
+            dn = dx * n0x + dy * n0y + dz * n0z
+            dnx = dn * n0x
+            dny = dn * n0y
+            dnz = dn * n0z
+            dtx = dx - dnx
+            dty = dy - dny
+            dtz = dz - dnz
+            w_loc = float(band_weight[r, c])
+            cx = p0x + w_loc * (lambda_tan * dtx + lambda_nrm * dnx)
+            cy = p0y + w_loc * (lambda_tan * dty + lambda_nrm * dny)
+            cz = p0z + w_loc * (lambda_tan * dtz + lambda_nrm * dnz)
+
+            tot_n = (
+                (cx - float(orig_xyz[r, c, 0])) * n0x
+                + (cy - float(orig_xyz[r, c, 1])) * n0y
+                + (cz - float(orig_xyz[r, c, 2])) * n0z
+            )
+            if tot_n > max_normal_shift_vx:
+                ex = tot_n - max_normal_shift_vx
+                cx -= ex * n0x
+                cy -= ex * n0y
+                cz -= ex * n0z
+            elif tot_n < -max_normal_shift_vx:
+                ex = tot_n + max_normal_shift_vx
+                cx -= ex * n0x
+                cy -= ex * n0y
+                cz -= ex * n0z
+
+            if cz > 0.0 and math.isfinite(cx) and math.isfinite(cy) and math.isfinite(cz):
+                nxt[r, c, 0] = np.float32(cx)
+                nxt[r, c, 1] = np.float32(cy)
+                nxt[r, c, 2] = np.float32(cz)
+        for idx in range(M):
+            r = ar[idx]
+            c = ac[idx]
+            cur[r, c, 0] = nxt[r, c, 0]
+            cur[r, c, 1] = nxt[r, c, 1]
+            cur[r, c, 2] = nxt[r, c, 2]
+    return cur
+
+
+def _smooth_cube_seam_ripples(
+    xyz_grid: np.ndarray,
+    nrm_grid: np.ndarray,
+    fuid_grid: np.ndarray,
+    valid_mask: np.ndarray,
+    grid_step: float,
+    g_sign: float,
+    pred_vol: Any = None,
+    cube_size: int = 640,
+    origin_zyx: Tuple[int, int, int] = (0, 0, 0),
+    phase_zyx: Tuple[int, int, int] = (0, 0, 0),
+    seam_band_cells: int = 2,
+    n_iters: int = 3,
+    lambda_tan: float = 0.45,
+    lambda_nrm: float = 0.25,
+    max_normal_shift_vx: float = 1.5,
+    ridge_lock_max_vx: float = 0.5,
+    do_seam_smooth: bool = True,
+    lock_all_vertices: bool = False,
+) -> int:
+    """Damp cube/fragment seam-boundary ripples and strictly re-lock onto the
+    Stage 1 `band` parabolic ridge within `±0.5 vx` (zero ink defocusing)."""
+    H, W = valid_mask.shape
+    if H < 3 or W < 3 or not np.any(valid_mask):
+        return 0
+
+    orig_xyz = xyz_grid.copy()
+    work_xyz = xyz_grid.copy()
+    band_weight = np.zeros((H, W), dtype=np.float32)
+
+    if do_seam_smooth:
+        seam_seed = np.zeros((H, W), dtype=bool)
+        h_val = valid_mask[:, :-1] & valid_mask[:, 1:]
+        v_val = valid_mask[:-1, :] & valid_mask[1:, :]
+        h_fdiff = h_val & (fuid_grid[:, :-1] != fuid_grid[:, 1:]) & (fuid_grid[:, :-1] >= 0) & (fuid_grid[:, 1:] >= 0)
+        v_fdiff = v_val & (fuid_grid[:-1, :] != fuid_grid[1:, :]) & (fuid_grid[:-1, :] >= 0) & (fuid_grid[1:, :] >= 0)
+        seam_seed[:, :-1] |= h_fdiff
+        seam_seed[:, 1:] |= h_fdiff
+        seam_seed[:-1, :] |= v_fdiff
+        seam_seed[1:, :] |= v_fdiff
+
+        if cube_size > 0:
+            z0, y0, x0 = origin_zyx
+            pz, py, px = phase_zyx
+            cx = np.floor((xyz_grid[..., 0] - (x0 + px)) / float(cube_size)).astype(np.int32)
+            cy = np.floor((xyz_grid[..., 1] - (y0 + py)) / float(cube_size)).astype(np.int32)
+            cz = np.floor((xyz_grid[..., 2] - (z0 + pz)) / float(cube_size)).astype(np.int32)
+            h_cdiff = h_val & ((cx[:, :-1] != cx[:, 1:]) | (cy[:, :-1] != cy[:, 1:]) | (cz[:, :-1] != cz[:, 1:]))
+            v_cdiff = v_val & ((cx[:-1, :] != cx[1:, :]) | (cy[:-1, :] != cy[1:, :]) | (cz[:-1, :] != cz[1:, :]))
+            seam_seed[:, :-1] |= h_cdiff
+            seam_seed[:, 1:] |= h_cdiff
+            seam_seed[:-1, :] |= v_cdiff
+            seam_seed[1:, :] |= v_cdiff
+
+        if np.any(seam_seed):
+            cur = seam_seed & valid_mask
+            band_weight[cur] = 1.0
+            for step_d in range(1, max(1, int(seam_band_cells)) + 1):
+                dil = ndimage.binary_dilation(cur, structure=[[0, 1, 0], [1, 1, 1], [0, 1, 0]]) & valid_mask
+                newly = dil & (band_weight == 0.0)
+                w = max(0.25, 1.0 - float(step_d) / float(seam_band_cells + 1))
+                band_weight[newly] = w
+                cur = dil
+
+            active = (band_weight > 0.0) & valid_mask
+            ar, ac = np.nonzero(active)
+            if len(ar) > 0:
+                work_xyz = _smooth_seam_band_iters_nb(
+                    work_xyz,
+                    orig_xyz,
+                    nrm_grid,
+                    valid_mask,
+                    band_weight,
+                    ar.astype(np.int32),
+                    ac.astype(np.int32),
+                    max(1, int(n_iters)),
+                    float(2.0 * grid_step),
+                    float(lambda_tan),
+                    float(lambda_nrm),
+                    float(max_normal_shift_vx),
+                )
+
+    if pred_vol is not None and ridge_lock_max_vx > 0.0:
+        lock_mask = valid_mask if lock_all_vertices else ((band_weight > 0.0) & valid_mask)
+        lr, lc = np.nonzero(lock_mask)
+        if len(lr) > 0:
+            locked = _parabolic_lock_points_to_band_ridge(
+                work_xyz[lr, lc],
+                nrm_grid[lr, lc],
+                pred_vol,
+                max_shift_vx=ridge_lock_max_vx,
+                step_vx=min(0.5, ridge_lock_max_vx),
+                min_band_u8=64,
+                valley_guard=True,
+            )
+            ok_z = np.isfinite(locked).all(axis=1) & (locked[:, 2] > 0.0)
+            work_xyz[lr[ok_z], lc[ok_z]] = locked[ok_z]
+
+    vq_before, _ = _compute_valid_quads(orig_xyz, nrm_grid, valid_mask, grid_step, g_sign_override=g_sign)
+    vq_after, _ = _compute_valid_quads(work_xyz, nrm_grid, valid_mask, grid_step, g_sign_override=g_sign)
+    broken = vq_before & (~vq_after)
+    if np.any(broken):
+        br, bc = np.nonzero(broken)
+        for dr, dc in ((0, 0), (1, 0), (0, 1), (1, 1)):
+            work_xyz[br + dr, bc + dc] = orig_xyz[br + dr, bc + dc]
+        vq_check, _ = _compute_valid_quads(work_xyz, nrm_grid, valid_mask, grid_step, g_sign_override=g_sign)
+        if np.any(vq_before & (~vq_check)):
+            return 0
+
+    moved = valid_mask & (np.linalg.norm(work_xyz - orig_xyz, axis=-1) > 1e-4)
+    xyz_grid[:] = work_xyz
+    return int(moved.sum())
+
+
 def remesh_feuille_to_grid(
     pts_xyz: np.ndarray,
     nrm_xyz: np.ndarray,
@@ -799,6 +1425,14 @@ def remesh_feuille_to_grid(
     grid_step: float = 10.0,
     max_hole_cells: int = 64,
     pred_vol: Any = None,
+    close_thin_cracks: bool = False,
+    max_crack_width: int = 3,
+    max_crack_cells: int = 512,
+    smooth_seam_ripples: bool = False,
+    parabolic_ridge_lock: bool = False,
+    cube_size: int = 640,
+    origin_zyx: Tuple[int, int, int] = (0, 0, 0),
+    phase_zyx: Tuple[int, int, int] = (0, 0, 0),
 ) -> Dict[str, Any]:
     """Remesh an assembled feuille's oriented point cloud into a fold-free regular
     (H, W, 3) tifxyz grid + triangle mesh at `grid_step` spacing (~10 vx)."""
@@ -921,7 +1555,7 @@ def remesh_feuille_to_grid(
     fuid_grid = np.ascontiguousarray(fuid_grid[r0:r1, c0:c1], dtype=np.int32)
     valid_mask = np.ascontiguousarray(valid_mask[r0:r1, c0:c1])
 
-    # Optional enclosed interior hole fill (harmonic + optional ±3 vx band-ridge snapping)
+    # Optional enclosed interior hole fill (harmonic + optional band-ridge snapping)
     n_holes_filled, n_hole_cells_filled = _fill_enclosed_grid_holes(
         xyz_grid=xyz_grid,
         nrm_grid=nrm_grid,
@@ -931,8 +1565,44 @@ def remesh_feuille_to_grid(
         g_sign=g_sign,
         max_hole_cells=max_hole_cells,
         pred_vol=pred_vol,
+        use_parabolic_snap=parabolic_ridge_lock,
     )
-    if n_holes_filled > 0:
+
+    # Optional Stage 2 v3.2 thin bend crack closing (interior elongated cracks + border slits)
+    n_cracks_closed = 0
+    n_crack_cells_closed = 0
+    if close_thin_cracks:
+        n_cracks_closed, n_crack_cells_closed = _close_thin_bend_cracks(
+            xyz_grid=xyz_grid,
+            nrm_grid=nrm_grid,
+            fuid_grid=fuid_grid,
+            valid_mask=valid_mask,
+            grid_step=grid_step,
+            g_sign=g_sign,
+            max_crack_width=max_crack_width,
+            max_crack_cells=max_crack_cells,
+            pred_vol=pred_vol,
+        )
+
+    # Optional Stage 2 v3.2 cube-seam ripple damping + mandatory ±0.5 vx parabolic band ridge lock
+    n_seam_verts_smoothed = 0
+    if smooth_seam_ripples or parabolic_ridge_lock:
+        n_seam_verts_smoothed = _smooth_cube_seam_ripples(
+            xyz_grid=xyz_grid,
+            nrm_grid=nrm_grid,
+            fuid_grid=fuid_grid,
+            valid_mask=valid_mask,
+            grid_step=grid_step,
+            g_sign=g_sign,
+            pred_vol=pred_vol,
+            cube_size=cube_size,
+            origin_zyx=origin_zyx,
+            phase_zyx=phase_zyx,
+            do_seam_smooth=smooth_seam_ripples,
+            lock_all_vertices=parabolic_ridge_lock,
+        )
+
+    if n_holes_filled > 0 or n_cracks_closed > 0 or n_seam_verts_smoothed > 0:
         vq, _ = _compute_valid_quads(xyz_grid, nrm_grid, valid_mask, grid_step, g_sign_override=g_sign)
     else:
         vq = np.ascontiguousarray(vq[r0:r1 - 1, c0:c1 - 1])
@@ -994,6 +1664,9 @@ def remesh_feuille_to_grid(
         "n_faces": int(len(faces)),
         "n_holes_filled": int(n_holes_filled),
         "n_hole_cells_filled": int(n_hole_cells_filled),
+        "n_cracks_closed": int(n_cracks_closed),
+        "n_crack_cells_closed": int(n_crack_cells_closed),
+        "n_seam_verts_smoothed": int(n_seam_verts_smoothed),
     }
 
 
@@ -1525,9 +2198,17 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     voxel_um = float(job["voxel_um"])
     want_grid = bool(job["want_grid"])
     max_hole_cells = int(job.get("max_hole_cells", 64))
+    close_thin_cracks = bool(job.get("close_thin_cracks", False))
+    max_crack_width = int(job.get("max_crack_width", 3))
+    max_crack_cells = int(job.get("max_crack_cells", 512))
+    smooth_seam_ripples = bool(job.get("smooth_seam_ripples", False))
+    parabolic_ridge_lock = bool(job.get("parabolic_ridge_lock", False))
+    cube_size = int(job.get("cube_size", 640))
+    origin_zyx = tuple(int(v) for v in job.get("origin_zyx", (0, 0, 0)))
+    phase_zyx = tuple(int(v) for v in job.get("phase_zyx", (0, 0, 0)))
     pred_path = job.get("pred_path")
     pred_vol = None
-    if pred_path and max_hole_cells > 0:
+    if pred_path and (max_hole_cells > 0 or close_thin_cracks or smooth_seam_ripples or parabolic_ridge_lock):
         pred_vol = _WORKER_PRED_VOL_CACHE.get(pred_path)
         if pred_vol is None:
             pred_vol = open_prediction_volume(pred_path)
@@ -1569,6 +2250,14 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         grid_step=grid_step,
         max_hole_cells=max_hole_cells,
         pred_vol=pred_vol,
+        close_thin_cracks=close_thin_cracks,
+        max_crack_width=max_crack_width,
+        max_crack_cells=max_crack_cells,
+        smooth_seam_ripples=smooth_seam_ripples,
+        parabolic_ridge_lock=parabolic_ridge_lock,
+        cube_size=cube_size,
+        origin_zyx=origin_zyx,
+        phase_zyx=phase_zyx,
     )
     if not rem.get("valid"):
         return None
@@ -1605,6 +2294,9 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "verts_per_mm2": round(v_per_mm2, 2),
         "n_holes_filled": int(rem.get("n_holes_filled", 0)),
         "n_hole_cells_filled": int(rem.get("n_hole_cells_filled", 0)),
+        "n_cracks_closed": int(rem.get("n_cracks_closed", 0)),
+        "n_crack_cells_closed": int(rem.get("n_crack_cells_closed", 0)),
+        "n_seam_verts_smoothed": int(rem.get("n_seam_verts_smoothed", 0)),
         "tifxyz_dir": str(seg_dir),
         "color_rgb": list(color_rgb),
         "unwrap": None,
@@ -1638,6 +2330,11 @@ def export_and_render_feuilles(
     render_height: int = 1080,
     max_hole_cells: int = 64,
     pred_path: Optional[str | Path] = None,
+    close_thin_cracks: bool = False,
+    max_crack_width: int = 3,
+    max_crack_cells: int = 512,
+    smooth_seam_ripples: bool = False,
+    parabolic_ridge_lock: bool = False,
     workers: int = 1,
     verbose: bool = True,
 ) -> Dict[str, Any]:
@@ -1690,6 +2387,14 @@ def export_and_render_feuilles(
             "want_grid": idx < unwrap_grid_cap,
             "max_hole_cells": max_hole_cells,
             "pred_path": str(pred_path) if pred_path else None,
+            "close_thin_cracks": close_thin_cracks,
+            "max_crack_width": max_crack_width,
+            "max_crack_cells": max_crack_cells,
+            "smooth_seam_ripples": smooth_seam_ripples,
+            "parabolic_ridge_lock": parabolic_ridge_lock,
+            "cube_size": cube_size,
+            "origin_zyx": origin_zyx,
+            "phase_zyx": phase_zyx,
         }
         for idx, fd in enumerate(feuilles)
     ]
@@ -1852,7 +2557,13 @@ def main() -> None:
     ap.add_argument("--render-width", type=int, default=1600, help="3D render width px")
     ap.add_argument("--render-height", type=int, default=1080, help="3D render height px")
     ap.add_argument("--max-hole-cells", type=int, default=64, help="Max enclosed interior hole area in grid cells to harmonically fill (default: 64; 0 to disable)")
-    ap.add_argument("--pred", type=str, default=None, help="Optional Stage 1 Zarr/.npz for ±3 vx band-ridge snapping of filled interior holes")
+    ap.add_argument("--pred", type=str, default=None, help="Optional Stage 1 Zarr/.npz for band-ridge snapping of filled interior holes / v3.2 parabolic ridge lock")
+    ap.add_argument("--close-thin-cracks", action="store_true", help="v3.2: Close narrow interior & border-connected bend cracks (default: off)")
+    ap.add_argument("--max-crack-width", type=int, default=3, help="v3.2: Max slit width in grid cells to close (default: 3)")
+    ap.add_argument("--max-crack-cells", type=int, default=512, help="v3.2: Max cells per closed thin crack component (default: 512)")
+    ap.add_argument("--smooth-seam-ripples", action="store_true", help="v3.2: Damp cube/fragment seam-boundary ripples with ±0.5 vx parabolic band ridge lock (default: off)")
+    ap.add_argument("--parabolic-ridge-lock", action="store_true", help="v3.2: Lock surface vertices within ±0.5 vx onto exact sub-voxel parabolic Stage 1 band ridge (default: off)")
+    ap.add_argument("--v32-remesh", action="store_true", help="v3.2 preset: enables --close-thin-cracks and --smooth-seam-ripples (with ±0.5 vx parabolic band ridge lock on seam-smoothed & crack-filled vertices, keeping untouched interior vertices exact)")
     ap.add_argument("--jobs", "--workers", dest="workers", type=int, default=1, help="Parallel worker processes across feuilles (default: 1)")
     args = ap.parse_args()
 
@@ -1869,6 +2580,11 @@ def main() -> None:
         render_height=args.render_height,
         max_hole_cells=args.max_hole_cells,
         pred_path=args.pred,
+        close_thin_cracks=bool(args.close_thin_cracks or args.v32_remesh),
+        max_crack_width=args.max_crack_width,
+        max_crack_cells=args.max_crack_cells,
+        smooth_seam_ripples=bool(args.smooth_seam_ripples or args.v32_remesh),
+        parabolic_ridge_lock=bool(args.parabolic_ridge_lock),
         workers=args.workers,
     )
 
