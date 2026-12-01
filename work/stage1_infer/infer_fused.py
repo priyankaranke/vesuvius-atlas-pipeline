@@ -199,6 +199,8 @@ def process_macro_tile_fused(
     use_bf16: bool,
     accum_device_mode: str = "auto",
     runtime: Optional[_FusedRuntimeCache] = None,
+    face_cache_writer: Optional[object] = None,
+    pad_to_batch_size: bool = False,
 ) -> dict:
     """Run fused single-pass tiled inference + GPU-resident rolling accumulators + async dual Zarr writes."""
     mz0, mz1, my0, my1, mx0, mx1 = macro_bbox
@@ -419,7 +421,14 @@ def process_macro_tile_fused(
         else:
             t0 = time.perf_counter()
 
-        t_in = runtime.h2d_hosts[slot][:b].to(device, non_blocking=True)
+        if pad_to_batch_size and b < batch_size:
+            # Pad partial Z-plane tail batches to fixed `batch_size` so `torch.compile`
+            # compiles strictly ONCE and never recompiles or falls back to eager!
+            # All layers (z-score, GroupNorm, LayerNorm, Conv3d, ViT) are strictly per-sample.
+            runtime.h2d_hosts[slot][b:batch_size].copy_(runtime.h2d_hosts[slot][0:1].expand(batch_size - b, -1, -1, -1))
+            t_in = runtime.h2d_hosts[slot].to(device, non_blocking=True)
+        else:
+            t_in = runtime.h2d_hosts[slot][:b].to(device, non_blocking=True)
         if device.type == "cuda":
             ev_h2d = torch.cuda.Event()
             ev_h2d.record()
@@ -431,8 +440,16 @@ def process_macro_tile_fused(
         else:
             band_logits, normal_xyz, emb = model(t_in)
 
+        if pad_to_batch_size and b < batch_size:
+            band_logits = band_logits[:b]
+            normal_xyz = normal_xyz[:b]
+            if emb is not None:
+                emb = emb[:b]
+
         band_prob = band_logits[:, 0].float().sigmoid()
         normal_f32 = normal_xyz.float()
+        if face_cache_writer is not None and emb is not None:
+            face_cache_writer.maybe_capture_batch(batch_coords, band_prob, emb)
         aff_13 = (
             compute_13dir_affinities(emb, sigma=sigma)
             if (want_aff and emb is not None)
@@ -590,6 +607,27 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--clevel", type=int, default=1, help="Blosc-Zstd compression level (1=fast lossless, 3=smaller)")
     p.add_argument("--no-l4-mask", action="store_true")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on fused model")
+    p.add_argument(
+        "--compile-mode",
+        choices=("default", "max-autotune-no-cudagraphs", "reduce-overhead", "max-autotune"),
+        default="default",
+        help="torch.compile mode when --compile is set (always keeps emulate_precision_casts=True)",
+    )
+    p.add_argument(
+        "--channels-last-3d",
+        action="store_true",
+        help="Convert 3D conv decoder/embed head to channels_last_3d (NDHWC) for Hopper Tensor Cores",
+    )
+    p.add_argument(
+        "--face-embed-cache",
+        default=None,
+        help="Optional directory to write O(16)-invariant cube-face sparse 2-vx embedding cache (.femb)",
+    )
+    p.add_argument("--face-cache-cube-size", type=int, default=640)
+    p.add_argument("--face-cache-half-width", type=int, default=24)
+    p.add_argument("--face-cache-band-thr", type=float, default=0.25)
+    p.add_argument("--face-cache-phase-zyx", type=str, default="0,0,0")
+    p.add_argument("--face-cache-fp16", action="store_true", help="Store face cache embeddings in fp16 instead of int8")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--resume", action="store_true")
@@ -659,14 +697,45 @@ def main(argv: Optional[List[str]] = None) -> int:
         head_checkpoint=args.head_checkpoint,
         device=device,
         compile_model=args.compile,
+        compile_mode=args.compile_mode,
+        channels_last_3d=args.channels_last_3d,
     )
     load_s = time.perf_counter() - t_load0
     print(f"[stage1+1b:fused] Loaded model in {load_s:.1f}s: {model_info}", flush=True)
 
-    if want_aff and not model_info.get("has_embed", False):
+    if (want_aff or args.face_embed_cache) and not model_info.get("has_embed", False):
         raise ValueError(
-            "--embed-output requested, but loaded model has no embedding head "
+            "--embed-output / --face-embed-cache requested, but loaded model has no embedding head "
             "(pass --head-checkpoint for atlas-mini-h or --atlas-large-checkpoint for atlas-large)"
+        )
+
+    face_cache_writer = None
+    if args.face_embed_cache:
+        _perf_r2_dir = str(_THIS_DIR.parent / "perf_r2")
+        if _perf_r2_dir not in sys.path:
+            sys.path.insert(0, _perf_r2_dir)
+        from face_embed_cache import FaceEmbedCacheWriter
+
+        fc_phase_parts = tuple(int(v.strip()) for v in args.face_cache_phase_zyx.split(","))
+        if len(fc_phase_parts) != 3:
+            raise ValueError(f"--face-cache-phase-zyx must have 3 ints, got {args.face_cache_phase_zyx!r}")
+        face_cache_writer = FaceEmbedCacheWriter(
+            args.face_embed_cache,
+            bbox_origin_zyx=(bbox[0], bbox[2], bbox[4]),
+            cube_size=args.face_cache_cube_size,
+            stride=args.stride,
+            tile_size=args.tile_size,
+            half_width_l0=args.face_cache_half_width,
+            band_thr=args.face_cache_band_thr,
+            quantize_int8=not args.face_cache_fp16,
+            embed_dim=int(model_info.get("embed_dim", DEFAULT_EMBED_DIM)),
+            phase_zyx=fc_phase_parts,  # type: ignore[arg-type]
+        )
+        print(
+            f"[stage1+1b:fused] FaceEmbedCache ON -> {args.face_embed_cache} "
+            f"(cube={args.face_cache_cube_size}, ±{args.face_cache_half_width}vx, "
+            f"{'fp16' if args.face_cache_fp16 else 'int8'}, phase={fc_phase_parts})",
+            flush=True,
         )
 
     model_repo_tag = (
@@ -771,6 +840,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return arr, time.perf_counter() - ts
 
     runtime = _FusedRuntimeCache(device, args.batch_size, args.tile_size, ring_depth=4)
+    face_cache_manifest = None
     try:
         with ThreadPoolExecutor(max_workers=1) as prefetcher:
             next_fut = prefetcher.submit(_fetch, todo[0][1])
@@ -806,10 +876,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     use_bf16=not args.no_bf16,
                     accum_device_mode=args.accum_device,
                     runtime=runtime,
+                    face_cache_writer=face_cache_writer,
+                    pad_to_batch_size=bool(args.compile),
                 )
                 s1_writer.mark_completed(mt)
                 if aff_writer is not None:
                     aff_writer.mark_completed(mt)
+                if face_cache_writer is not None:
+                    face_cache_writer.flush()
                 del ct_block
 
                 mt_s = time.perf_counter() - t_mt0
@@ -834,6 +908,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     flush=True,
                 )
     finally:
+        if face_cache_writer is not None:
+            face_cache_manifest = face_cache_writer.flush()
         runtime.close()
         s1_writer.close()
         if aff_writer is not None:
@@ -859,6 +935,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         "peak_vram_gb": round(peak_vram_gb, 2),
         "stage1_output": str(args.output),
         "embed_output": str(args.embed_output) if args.embed_output else None,
+        "face_embed_cache": (
+            {
+                "dir": str(args.face_embed_cache),
+                "n_tiles_saved": int(face_cache_manifest.get("n_tiles_saved", 0)),
+                "n_voxels_saved": int(face_cache_manifest.get("n_voxels_saved", 0)),
+                "total_bytes": int(face_cache_manifest.get("total_bytes", 0)),
+                "n_shards": len(face_cache_manifest.get("shards", {})),
+            }
+            if face_cache_manifest is not None
+            else None
+        ),
     }
     stats_path = Path(args.stats_json) if args.stats_json else (Path(args.output) / "fused_timing.json")
     stats_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")

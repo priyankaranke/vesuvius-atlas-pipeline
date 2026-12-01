@@ -368,6 +368,7 @@ def _write_scores_atomic(
     *,
     head_checkpoint: str,
     sigma: float,
+    face_cache_stats: Optional[dict] = None,
 ) -> dict:
     ok_dists = [v["embed_dist"] for v in scores.values() if v.get("status") == "ok"]
     out_obj = {
@@ -379,6 +380,8 @@ def _write_scores_atomic(
         "median_embed_dist": float(np.median(ok_dists)) if ok_dists else float("nan"),
         "scores": scores,
     }
+    if face_cache_stats is not None:
+        out_obj["face_cache_stats"] = face_cache_stats
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(output.suffix + ".tmp")
     tmp.write_text(json.dumps(out_obj, separators=(",", ":")), encoding="utf-8")
@@ -392,8 +395,21 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--head-checkpoint", default=None, help="Trained embed2vx_best.pt checkpoint (for atlas-mini-h)")
     p.add_argument("--atlas-large-checkpoint", default=None, help="Optional joint atlas-large checkpoint (.pt)")
     p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "atlas_large"), default="auto")
-    p.add_argument("--output", type=Path, required=True, help="Output seam_embed_scores.json")
+    p.add_argument("--output", "--out", dest="output", type=Path, required=True, help="Output seam_embed_scores.json")
     p.add_argument("--scan-url", default=None, help="Override CT Zarr URL/path (defaults to candidates.json scan_url)")
+    p.add_argument(
+        "--face-embed-cache",
+        type=Path,
+        default=None,
+        help="Optional O(16)-invariant cube-face sparse embedding cache dir from infer_fused --face-embed-cache; "
+             "scores ~95%%+ seams on CPU in <15s and sends only fallback seams to GPU",
+    )
+    p.add_argument(
+        "--face-cache-min-pts",
+        type=int,
+        default=4,
+        help="Minimum valid cached 2-vx voxels per side for a face-cache hit (default: 4; else GPU fallback)",
+    )
     p.add_argument("--atlas-repo", default="/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h")
     p.add_argument("--dinovol-path", default="/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h/villa/dinovol")
     p.add_argument("--weights-path", default="/home/ubuntu/qual-reverse-eng/weights/atlas-mini-h/atlas-mini-h.safetensors")
@@ -406,6 +422,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--resume", action="store_true", help="Resume from existing --output file if present")
     p.add_argument("--checkpoint-every", type=int, default=5000, help="Atomic checkpoint interval (seams)")
     p.add_argument("--compile", action="store_true", help="Enable torch.compile on embedding model")
+    p.add_argument(
+        "--compile-mode",
+        choices=("default", "max-autotune-no-cudagraphs", "reduce-overhead", "max-autotune"),
+        default="default",
+        help="torch.compile mode when --compile is set (always keeps emulate_precision_casts=True)",
+    )
+    p.add_argument(
+        "--channels-last-3d",
+        action="store_true",
+        help="Convert 3D conv decoder/embed head to channels_last_3d (NDHWC) for Hopper Tensor Cores",
+    )
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
     return p.parse_args(argv)
@@ -413,30 +440,73 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    if not args.head_checkpoint and not args.atlas_large_checkpoint:
-        raise ValueError("Specify either --head-checkpoint or --atlas-large-checkpoint")
-    ckpt_label = str(args.atlas_large_checkpoint or args.head_checkpoint)
+    if not args.head_checkpoint and not args.atlas_large_checkpoint and not args.face_embed_cache:
+        raise ValueError("Specify --head-checkpoint, --atlas-large-checkpoint, or --face-embed-cache")
+    ckpt_label = str(
+        args.atlas_large_checkpoint
+        or args.head_checkpoint
+        or f"face_cache:{args.face_embed_cache}"
+    )
 
     payload = json.loads(args.candidates.read_text(encoding="utf-8"))
     cands = payload.get("candidates", [])
     scan_url = args.scan_url or payload.get("scan_url")
-    if not scan_url:
-        raise ValueError("Missing scan_url in candidates JSON (pass --scan-url)")
 
     print(f"[seam_oracle] Scoring {len(cands):,} candidate seams from {args.candidates}...", flush=True)
     if not cands:
         _write_scores_atomic(args.output, {}, head_checkpoint=ckpt_label, sigma=args.sigma)
         return 0
 
-    reader = ZarrCTReader(scan_url, use_l4_mask=False)
-    vol_shape = reader.shape
-    cached_reader = CachedCTBlockReader(reader, max_cache_gb=args.max_cache_gb)
-
     scores: Dict[str, dict] = {}
     if args.resume and args.output.is_file():
         prev = json.loads(args.output.read_text(encoding="utf-8"))
         scores = dict(prev.get("scores", {}))
         print(f"[seam_oracle] Resumed {len(scores):,} previously scored seams from {args.output}", flush=True)
+
+    pending_cands = [c for c in cands if c["seam_id"] not in scores]
+
+    face_cache_stats: Optional[dict] = None
+    if args.face_embed_cache is not None and pending_cands:
+        perf_r2_dir = str(Path(__file__).resolve().parent.parent / "perf_r2")
+        if perf_r2_dir not in sys.path:
+            sys.path.insert(0, perf_r2_dir)
+        from face_embed_cache import score_seams_from_face_cache
+
+        fc_scores, pending_cands, face_cache_stats = score_seams_from_face_cache(
+            pending_cands,
+            args.face_embed_cache,
+            sigma=args.sigma,
+            min_valid_pts=args.face_cache_min_pts,
+        )
+        scores.update(fc_scores)
+        print(
+            f"[seam_oracle] FaceEmbedCache: {face_cache_stats['n_cached_hits']:,}/{face_cache_stats['n_total']:,} "
+            f"({face_cache_stats['hit_rate_pct']:.2f}%) scored on CPU in {face_cache_stats['elapsed_s']:.2f}s "
+            f"({face_cache_stats['seams_per_sec']:.0f} seams/s) | GPU fallback={face_cache_stats['n_fallback']:,}",
+            flush=True,
+        )
+
+    if not pending_cands:
+        out_obj = _write_scores_atomic(
+            args.output,
+            scores,
+            head_checkpoint=ckpt_label,
+            sigma=args.sigma,
+            face_cache_stats=face_cache_stats,
+        )
+        print(
+            f"[seam_oracle] All {out_obj['n_total']:,} seams scored (0 GPU work!) "
+            f"| ok={out_obj['n_ok']:,} | median_dist={out_obj['median_embed_dist']:.3f} -> {args.output}",
+            flush=True,
+        )
+        return 0
+
+    if not scan_url:
+        raise ValueError("Missing scan_url in candidates JSON (pass --scan-url)")
+
+    reader = ZarrCTReader(scan_url, use_l4_mask=False)
+    vol_shape = reader.shape
+    cached_reader = CachedCTBlockReader(reader, max_cache_gb=args.max_cache_gb)
 
     reuse_by_sig: Dict[str, dict] = {}
     if args.reuse_scores and args.reuse_scores.is_file():
@@ -452,7 +522,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     win_groups: Dict[Tuple[int, int, int], List[Tuple[dict, np.ndarray, np.ndarray, str]]] = {}
     n_reused = 0
     n_to_score = 0
-    for c in cands:
+    for c in pending_cands:
         sid = c["seam_id"]
         if sid in scores:
             continue
@@ -488,9 +558,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[seam_oracle] Reused {n_reused:,} identical-geometry seams (0 GPU work!)", flush=True)
 
     if n_to_score == 0:
-        out_obj = _write_scores_atomic(args.output, scores, head_checkpoint=ckpt_label, sigma=args.sigma)
+        out_obj = _write_scores_atomic(
+            args.output,
+            scores,
+            head_checkpoint=ckpt_label,
+            sigma=args.sigma,
+            face_cache_stats=face_cache_stats,
+        )
         print(f"[seam_oracle] All {len(scores):,} seams already scored -> {args.output}", flush=True)
         return 0
+
+    if not args.head_checkpoint and not args.atlas_large_checkpoint:
+        raise ValueError(
+            f"{n_to_score:,} fallback seams require GPU scoring, but neither --head-checkpoint "
+            "nor --atlas-large-checkpoint was provided"
+        )
 
     # Spatial sort unique 128^3 windows by chunk coords so adjacent batches achieve >99% RAM cache hit rate!
     uniq_windows = sorted(
@@ -517,6 +599,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         head_checkpoint=args.head_checkpoint,
         device=device,
         compile_model=args.compile,
+        compile_mode=args.compile_mode,
+        channels_last_3d=args.channels_last_3d,
     )
     print(f"[seam_oracle] Loaded unified model: {model_info}", flush=True)
 
@@ -552,7 +636,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         next_fut = batch_prefetcher.submit(_load_batch_into_slot, batches[0], 0)
         for b_idx, batch_wins in enumerate(batches):
             slot_idx, cur_b = next_fut.result()
-            t_in = host_slots[slot_idx][:cur_b].to(device, non_blocking=True)
+            pad_tail = bool(args.compile and cur_b < bs)
+            if pad_tail:
+                # Pad final partial batch to fixed `bs` so `torch.compile` never triggers
+                # a ~90s tail recompilation on the last batch!
+                host_slots[slot_idx][cur_b:bs].copy_(
+                    host_slots[slot_idx][0:1].expand(bs - cur_b, -1, -1, -1)
+                )
+                t_in = host_slots[slot_idx].to(device, non_blocking=True)
+            else:
+                t_in = host_slots[slot_idx][:cur_b].to(device, non_blocking=True)
             if use_pin:
                 ev = torch.cuda.Event()
                 ev.record()
@@ -566,6 +659,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         _b, _n, emb = model(t_in)
                 else:
                     _b, _n, emb = model(t_in)
+                if pad_tail:
+                    emb = emb[:cur_b]
                 emb_f = emb.float()
                 batch_res = score_batch_from_embedding_tensor(emb_f, batch_wins, sigma=args.sigma)
                 for cand, sig, res in batch_res:
@@ -592,14 +687,25 @@ def main(argv: Optional[List[str]] = None) -> int:
                     ckpt_fut.result()
                 snap = dict(scores)
                 ckpt_fut = ckpt_pool.submit(
-                    _write_scores_atomic, args.output, snap, head_checkpoint=ckpt_label, sigma=args.sigma
+                    _write_scores_atomic,
+                    args.output,
+                    snap,
+                    head_checkpoint=ckpt_label,
+                    sigma=args.sigma,
+                    face_cache_stats=face_cache_stats,
                 )
                 last_ckpt = scored_now
 
         if ckpt_fut is not None:
             ckpt_fut.result()
 
-    out_obj = _write_scores_atomic(args.output, scores, head_checkpoint=ckpt_label, sigma=args.sigma)
+    out_obj = _write_scores_atomic(
+        args.output,
+        scores,
+        head_checkpoint=ckpt_label,
+        sigma=args.sigma,
+        face_cache_stats=face_cache_stats,
+    )
     print(
         f"[seam_oracle] DONE in {time.perf_counter() - t0:.1f}s | ok={out_obj['n_ok']:,}/{out_obj['n_total']:,} "
         f"| median_dist={out_obj['median_embed_dist']:.3f} | uniq_chunks={cached_reader.misses:,} -> {args.output}",

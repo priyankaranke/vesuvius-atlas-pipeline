@@ -96,6 +96,82 @@ def _sample_points_near_midpoint(
     return [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)] for p in pts]
 
 
+def _select_face_medoid(
+    mids: np.ndarray,
+    axis_xyz: int,
+    face_coord: float,
+) -> np.ndarray:
+    """Pick an ACTUAL on-surface matched point closest to the shared cube face.
+
+    Fixes off-surface coordinate-wise median bugs on curved/horseshoe strips (which caused
+    `insufficient_points` / `n_valid=0` in `score_seams_embed.py` and `±24 vx` face-cache misses).
+    """
+    d_face = np.abs(mids[:, axis_xyz] - float(face_coord))
+    sub = mids[d_face <= 8.0]
+    if len(sub) == 0:
+        sub = mids[d_face <= 16.0]
+    if len(sub) == 0:
+        sub = mids
+    med0 = np.median(sub, axis=0)
+    best_i = int(np.argmin(np.sum((sub - med0[None, :]) ** 2, axis=1)))
+    return sub[best_i].astype(np.float32)
+
+
+def _subsample_spatial(pts: np.ndarray, max_pts: int = 64) -> List[List[float]]:
+    if len(pts) == 0:
+        return []
+    if len(pts) > max_pts:
+        key = (
+            np.floor(pts[:, 2] / 4.0) * 1e6
+            + np.floor(pts[:, 1] / 4.0) * 1e3
+            + np.floor(pts[:, 0] / 4.0)
+        )
+        order = np.argsort(key)
+        idx = np.linspace(0, len(pts) - 1, max_pts, dtype=np.int32)
+        pts = pts[order[idx]]
+    return [[round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)] for p in pts]
+
+
+def _sample_points_near_face_medoid(
+    core_pos: np.ndarray,
+    strip_pos: np.ndarray,
+    midpoint: np.ndarray,
+    axis_xyz: int,
+    face_coord: float,
+    side_sign: int,
+    face_slab_half: float = 22.0,
+    half_win: float = 44.0,
+    max_pts: int = 64,
+) -> List[List[float]]:
+    """Sample up to `max_pts` disjoint Cube-A/Cube-B points within `±face_slab_half` of the
+    shared cube face AND `±half_win` of the on-surface medoid (100% inside `face_embed_cache`
+    AND `128^3` GPU windows, with strictly disjoint Cube A `< face_coord` vs Cube B `>= face_coord`).
+    """
+    fc = float(face_coord)
+    # 1) Primary: core_pos strictly inside this cube's side of the face slab
+    if len(core_pos) > 0:
+        d_f = np.abs(core_pos[:, axis_xyz] - fc)
+        in_slab = (d_f <= face_slab_half) & np.all(np.abs(core_pos - midpoint[None, :]) <= half_win, axis=1)
+        pts = core_pos[in_slab]
+        if len(pts) >= 8:
+            return _subsample_spatial(pts, max_pts=max_pts)
+
+    # 2) Secondary: strip_pos restricted STRICTLY to this cube's own half-space (zero self-overlap!)
+    if len(strip_pos) > 0:
+        side_ok = (strip_pos[:, axis_xyz] < fc) if side_sign < 0 else (strip_pos[:, axis_xyz] >= fc)
+        d_f = np.abs(strip_pos[:, axis_xyz] - fc)
+        in_slab = side_ok & (d_f <= face_slab_half) & np.all(np.abs(strip_pos - midpoint[None, :]) <= half_win, axis=1)
+        pts = strip_pos[in_slab]
+        if len(pts) >= 8:
+            return _subsample_spatial(pts, max_pts=max_pts)
+
+    # 3) Fallback: legacy ±48 vx window around medoid
+    out = _sample_points_near_midpoint(core_pos, midpoint, half_win=48.0, max_pts=max_pts)
+    if len(out) < 8:
+        out = _sample_points_near_midpoint(strip_pos, midpoint, half_win=48.0, max_pts=max_pts)
+    return out
+
+
 def _score_face_pair(
     pos_a: np.ndarray,
     nrm_a: np.ndarray,
@@ -112,6 +188,10 @@ def _score_face_pair(
     search_gate: float,
     corner_min_voxels: int = 50,
     collect_geometry: bool = False,
+    enable_low_recall: bool = False,
+    rescue_min_recall: float = 0.08,
+    enable_small_mv: bool = False,
+    small_mv_min_voxels: int = 35,
 ) -> Tuple[Dict[str, Any] | None, bool, Optional[np.ndarray], Optional[np.ndarray]]:
     """Score candidate fragment pair (A, B) across a shared overlap strip."""
     d_ab, nn_ab = tree_b.query(pos_a, distance_upper_bound=search_gate)
@@ -197,6 +277,77 @@ def _score_face_pair(
             mid_xyz = np.median(mids, axis=0).astype(np.float32)
             res["_midpoint_xyz"] = mid_xyz
         return res, False, ia_m, ib_m
+
+    # Stage 2 v3.3 opt-in rescue candidates (strictly coplanar in-tol geometry;
+    # ALWAYS gated on strict AtlasLarge 2-vx embedding confirmation downstream!).
+    if (enable_low_recall or enable_small_mv) and (not is_contradiction) and np.any(in_tol):
+        if (par_voxels / float(min_border)) < 0.10:
+            ia_m = ia[in_tol]
+            ib_m = ib[in_tol]
+            d_in = dists[in_tol]
+            ad_in = abs_dots[in_tol]
+            med_in = float(np.median(d_in))
+            p75_in = float(np.percentile(d_in, 75))
+            dot_in = float(ad_in.mean())
+            tight_med = min(2.0, 0.5 * tol_vx)
+            tight_dot = max(min_normal_dot, 0.94)
+            if med_in <= tight_med and dot_in >= tight_dot:
+                nd_a = n_disp[in_tol]
+                nd_b = np.abs(np.sum(diff[in_tol] * nrm_b[ib_m], axis=1))
+                nd_max = np.maximum(nd_a, nd_b)
+                nd_med = float(np.median(nd_max))
+                nd_p75 = float(np.percentile(nd_max, 75))
+                if nd_med <= 1.5 and nd_p75 <= 2.0:
+                    rescue_kind: Optional[str] = None
+                    if (
+                        enable_low_recall
+                        and matched_voxels >= min_matched_voxels
+                        and recall >= min_overlap_recall
+                        and p75_in <= min(2.8, 0.70 * tol_vx)
+                    ):
+                        rescue_kind = "polluted_p75"
+                    elif (
+                        enable_low_recall
+                        and matched_voxels >= min_matched_voxels
+                        and recall >= rescue_min_recall
+                        and recall < min_overlap_recall
+                        and p75_in <= min(2.8, 0.70 * tol_vx)
+                    ):
+                        rescue_kind = "low_recall"
+                    elif (
+                        enable_small_mv
+                        and small_mv_min_voxels > 0
+                        and small_mv_min_voxels < min_matched_voxels
+                        and matched_voxels >= small_mv_min_voxels
+                        and matched_voxels < min_matched_voxels
+                        and recall >= min_overlap_recall
+                        and p75_in <= min(2.5, 0.625 * tol_vx)
+                    ):
+                        rescue_kind = "small_mv"
+
+                    if rescue_kind is not None:
+                        sign_ab = 1 if float(dots[in_tol].mean()) >= 0.0 else -1
+                        score = (matched_voxels * max(recall, 0.05) * dot_in) / (1.0 + med_in)
+                        res_v33: Dict[str, Any] = {
+                            "score": float(score),
+                            "geom_score": float(score),
+                            "median_dist_vx": round(med_in, 4),
+                            "p75_dist_vx": round(p75_in, 4),
+                            "mean_abs_dot": round(dot_in, 4),
+                            "median_normal_disp_vx": round(nd_med, 4),
+                            "matched_voxels": int(matched_voxels),
+                            "overlap_recall": round(recall, 4),
+                            "sign_ab": int(sign_ab),
+                            "is_corner": False,
+                            "is_v33_rescue": True,
+                            "v33_rescue_kind": rescue_kind,
+                        }
+                        if collect_geometry:
+                            mids = 0.5 * (pos_a[ia_m] + pos_b[ib_m])
+                            mid_xyz = np.median(mids, axis=0).astype(np.float32)
+                            res_v33["_midpoint_xyz"] = mid_xyz
+                        return res_v33, False, ia_m, ib_m
+
     return None, is_contradiction, None, None
 
 
@@ -231,6 +382,15 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     rescue_max_strip_overlap = float(job.get("rescue_max_strip_overlap", 0.02))
     embed_rescue_corners = bool(job.get("embed_rescue_corners", False))
     corner_embed_dist = float(job.get("corner_embed_dist", 0.85))
+    embed_rescue_low_recall = bool(job.get("embed_rescue_low_recall", False))
+    rescue_min_recall = float(job.get("rescue_min_recall", 0.08))
+    embed_rescue_small_mv = bool(job.get("embed_rescue_small_mv", False))
+    small_mv_min_voxels = int(job.get("small_mv_min_voxels", 35))
+    embed_rescue_MtoN = bool(job.get("embed_rescue_MtoN", False))
+    v33_rescue_embed_dist = float(job.get("v33_rescue_embed_dist", 0.65))
+    face_medoid_samples = bool(job.get("face_medoid_samples", False))
+    face_axis_xyz = int(job.get("face_axis_xyz", -1))
+    face_coord = float(job.get("face_coord", 0.0))
 
     contra_pairs: List[Tuple[int, int]] = []
     dumped: List[Dict[str, Any]] = []
@@ -319,6 +479,10 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                 search_gate=search_gate,
                 corner_min_voxels=corner_min_voxels,
                 collect_geometry=want_dump,
+                enable_low_recall=embed_rescue_low_recall,
+                rescue_min_recall=rescue_min_recall,
+                enable_small_mv=embed_rescue_small_mv,
+                small_mv_min_voxels=small_mv_min_voxels,
             )
             if is_contra:
                 contra_pairs.append((ua, ub))
@@ -335,12 +499,24 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                     cb_key = f"f{fid_b}_core_pos"
                     pts_a_src = da[ca_key] if ca_key in da.files else pa
                     pts_b_src = db[cb_key] if cb_key in db.files else pb
-                    pts_a = _sample_points_near_midpoint(pts_a_src, mid_xyz, half_win=48.0, max_pts=64)
-                    pts_b = _sample_points_near_midpoint(pts_b_src, mid_xyz, half_win=48.0, max_pts=64)
-                    if len(pts_a) < 8:
-                        pts_a = _sample_points_near_midpoint(pa, mid_xyz, half_win=48.0, max_pts=64)
-                    if len(pts_b) < 8:
-                        pts_b = _sample_points_near_midpoint(pb, mid_xyz, half_win=48.0, max_pts=64)
+                    if face_medoid_samples and face_axis_xyz >= 0 and ia_m is not None and len(ia_m) > 0:
+                        mids_m = 0.5 * (pa[ia_m] + pb[ib_m])
+                        mid_xyz = _select_face_medoid(mids_m, face_axis_xyz, face_coord)
+                        pts_a = _sample_points_near_face_medoid(
+                            pts_a_src, pa, mid_xyz, face_axis_xyz, face_coord, side_sign=-1,
+                            face_slab_half=22.0, half_win=44.0, max_pts=64,
+                        )
+                        pts_b = _sample_points_near_face_medoid(
+                            pts_b_src, pb, mid_xyz, face_axis_xyz, face_coord, side_sign=+1,
+                            face_slab_half=22.0, half_win=44.0, max_pts=64,
+                        )
+                    else:
+                        pts_a = _sample_points_near_midpoint(pts_a_src, mid_xyz, half_win=48.0, max_pts=64)
+                        pts_b = _sample_points_near_midpoint(pts_b_src, mid_xyz, half_win=48.0, max_pts=64)
+                        if len(pts_a) < 8:
+                            pts_a = _sample_points_near_midpoint(pa, mid_xyz, half_win=48.0, max_pts=64)
+                        if len(pts_b) < 8:
+                            pts_b = _sample_points_near_midpoint(pb, mid_xyz, half_win=48.0, max_pts=64)
                     dumped.append(
                         {
                             "seam_id": seam_id,
@@ -364,6 +540,11 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                         }
                     )
 
+                is_v33_cand = bool(info.get("is_v33_rescue", False))
+                if is_v33_cand and embed_scores_face is None:
+                    # Never stitch v3.3 rescue candidates without embedding oracle confirmation!
+                    continue
+
                 if embed_scores_face is not None:
                     es = embed_scores_face.get(seam_id)
                     if es is not None and es.get("status", "ok") == "ok":
@@ -372,7 +553,12 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                         e_prob = float(es.get("embed_prob", np.exp(-0.5 * e_dist * e_dist)))
                         info["embed_dist"] = round(e_dist, 4)
                         info["embed_prob"] = round(e_prob, 4)
-                        eff_max_ed = min(1.2, max_embed_dist) if info.get("is_corner") else max_embed_dist
+                        if is_v33_cand:
+                            eff_max_ed = min(v33_rescue_embed_dist, max_embed_dist)
+                        elif info.get("is_corner"):
+                            eff_max_ed = min(1.2, max_embed_dist)
+                        else:
+                            eff_max_ed = max_embed_dist
                         if e_dist > eff_max_ed:
                             n_embed_rejected += 1
                             if e_dist > max_embed_dist:
@@ -383,6 +569,9 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                             info["score"] = float(info["geom_score"]) * (1.5 + e_prob)
                         else:
                             info["score"] = float(info["geom_score"]) * max(0.25, e_prob)
+                    elif is_v33_cand:
+                        # Hard embedding requirement for v3.3 rescue candidates
+                        continue
 
                 face_matches.append((ua, ub, info, ia_m, ib_m))
 
@@ -392,13 +581,31 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     n_one_to_many = 0
     n_rescued_1toN = 0
     n_rescued_corners = 0
+    n_rescued_low_recall = 0
+    n_rescued_small_mv = 0
+    n_rescued_polluted_p75 = 0
+    n_rescued_MtoN = 0
+    use_v32_v33_select = bool(
+        embed_rescue_1toN
+        or embed_rescue_corners
+        or embed_rescue_low_recall
+        or embed_rescue_small_mv
+        or embed_rescue_MtoN
+    )
     if face_matches:
-        if embed_rescue_1toN or embed_rescue_corners:
-            # Stage 2 v3.2: Strict primary 1-to-1 mutual-best + embedding-gated
-            # spatially-disjoint half-reciprocal 1-to-many / corner rescue
-            # (NEVER relaxes geometric gap/angle bounds!).
+        if use_v32_v33_select:
+            # Stage 2 v3.2/v3.3: Strict primary 1-to-1 mutual-best + embedding-gated
+            # spatially-disjoint rescue (NEVER relaxes geometric gap/angle bounds!).
             filtered: List[Tuple[int, int, Dict[str, Any], np.ndarray, np.ndarray]] = []
+            v33_secondary: List[Tuple[int, int, Dict[str, Any], np.ndarray, np.ndarray]] = []
             for ua, ub, info, ia_m, ib_m in face_matches:
+                if info.get("is_v33_rescue", False):
+                    rk = info.get("v33_rescue_kind", "")
+                    if rk == "polluted_p75":
+                        filtered.append((ua, ub, info, ia_m, ib_m))
+                    else:
+                        v33_secondary.append((ua, ub, info, ia_m, ib_m))
+                    continue
                 if info.get("is_corner", False):
                     if not embed_rescue_corners:
                         continue
@@ -413,7 +620,7 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                         continue
                 filtered.append((ua, ub, info, ia_m, ib_m))
 
-            if filtered:
+            if filtered or v33_secondary:
                 len_a_by_u = {x[1]: len(x[2]) for x in list_a}
                 len_b_by_u = {x[1]: len(x[2]) for x in list_b}
                 best_for_a_v32: Dict[int, Tuple[float, int, Dict[str, Any], np.ndarray, np.ndarray]] = {}
@@ -454,6 +661,8 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                             ub_u[ib_m] = True
                         if info.get("is_corner", False):
                             n_rescued_corners += 1
+                        if info.get("v33_rescue_kind") == "polluted_p75":
+                            n_rescued_polluted_p75 += 1
                         edges.append(
                             {
                                 "u": ua,
@@ -466,8 +675,8 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                             }
                         )
 
-                # Pass 2: Embedding-gated, spatially-disjoint, half-reciprocal 1-to-many rescue
-                if embed_rescue_1toN:
+                # Pass 2A: Embedding-gated, spatially-disjoint, half-reciprocal 1-to-many rescue
+                if embed_rescue_1toN and filtered:
                     tight_med = min(2.0, 0.5 * tol_vx)
                     tight_p75 = min(3.0, 0.75 * tol_vx)
                     tight_dot = max(min_normal_dot, 0.94)
@@ -530,6 +739,105 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
                         n_rescued_1toN += 1
                         if info_out.get("is_corner", False):
                             n_rescued_corners += 1
+                        if info_out.get("v33_rescue_kind") == "polluted_p75":
+                            n_rescued_polluted_p75 += 1
+                        edges.append(
+                            {
+                                "u": ua,
+                                "v": ub,
+                                "cube_a": list(cid_a),
+                                "cube_b": list(cid_b),
+                                "face_a": fa_name,
+                                "face_b": fb_name,
+                                **info_out,
+                            }
+                        )
+
+                # Pass 2B (Stage 2 v3.3): Embedding-confirmed coplanar low-recall, small-mv,
+                # and staggered-crack M-to-N spatially-disjoint bridge rescues.
+                if embed_rescue_low_recall or embed_rescue_small_mv or embed_rescue_MtoN:
+                    tight_med_33 = min(2.0, 0.5 * tol_vx)
+                    tight_p75_33 = min(2.8, 0.70 * tol_vx)
+                    tight_dot_33 = max(min_normal_dot, 0.94)
+                    v33_pool: List[Tuple[int, int, Dict[str, Any], np.ndarray, np.ndarray]] = list(v33_secondary)
+                    if embed_rescue_MtoN:
+                        for item in filtered:
+                            if (item[0], item[1]) not in accepted_pairs:
+                                v33_pool.append(item)
+                    v33_pool.sort(key=lambda item: (-float(item[2]["score"]), item[0], item[1]))
+                    for ua, ub, info, ia_m, ib_m in v33_pool:
+                        if (ua, ub) in accepted_pairs:
+                            continue
+                        ed = info.get("embed_dist")
+                        if ed is None or float(ed) > v33_rescue_embed_dist:
+                            continue
+                        if (
+                            float(info["median_dist_vx"]) > tight_med_33
+                            or float(info["p75_dist_vx"]) > tight_p75_33
+                            or float(info["mean_abs_dot"]) < tight_dot_33
+                        ):
+                            continue
+                        pa_list = partners_a_v32.get(ua)
+                        pb_list = partners_b_v32.get(ub)
+                        a_unpaired = not pa_list
+                        b_unpaired = not pb_list
+                        is_mton = (not a_unpaired) and (not b_unpaired)
+                        is_v33_r = bool(info.get("is_v33_rescue", False))
+                        rk = str(info.get("v33_rescue_kind", ""))
+                        if is_mton:
+                            if not embed_rescue_MtoN:
+                                continue
+                            if rk == "small_mv" or int(info["matched_voxels"]) < min_matched_voxels:
+                                continue
+                        elif not is_v33_r:
+                            # Regular std_ok / corner 1-to-N pairs were already governed by Pass 2A
+                            continue
+                        if pa_list and any((min(ub, ob), max(ub, ob)) in cl_b_set for ob in pa_list):
+                            continue
+                        if pb_list and any((min(ua, oa), max(ua, oa)) in cl_a_set for oa in pb_list):
+                            continue
+
+                        ua_u = used_a_v32.get(ua)
+                        if ua_u is not None and ia_m.size > 0:
+                            if float(np.count_nonzero(ua_u[ia_m])) / float(ia_m.size) > rescue_max_strip_overlap:
+                                continue
+                        ub_u = used_b_v32.get(ub)
+                        if ub_u is not None and ib_m.size > 0:
+                            if float(np.count_nonzero(ub_u[ib_m])) / float(ib_m.size) > rescue_max_strip_overlap:
+                                continue
+
+                        accepted_pairs.add((ua, ub))
+                        if not pa_list:
+                            partners.append((ua, fa_name, ub))
+                        if not pb_list:
+                            partners.append((ub, fb_name, ua))
+                        partners_a_v32.setdefault(ua, []).append(ub)
+                        partners_b_v32.setdefault(ub, []).append(ua)
+                        if ua_u is None:
+                            ua_u = np.zeros(len_a_by_u[ua], dtype=bool)
+                            used_a_v32[ua] = ua_u
+                        if ia_m.size > 0:
+                            ua_u[ia_m] = True
+                        if ub_u is None:
+                            ub_u = np.zeros(len_b_by_u[ub], dtype=bool)
+                            used_b_v32[ub] = ub_u
+                        if ib_m.size > 0:
+                            ub_u[ib_m] = True
+                        info_out = dict(info)
+                        info_out["is_v33_rescued"] = True
+                        if is_mton:
+                            info_out["is_MtoN_bridge"] = True
+                            n_rescued_MtoN += 1
+                            n_one_to_many += 1
+                        elif (not a_unpaired) or (not b_unpaired):
+                            info_out["is_embed_rescued_1toN"] = True
+                            n_one_to_many += 1
+                        if rk == "low_recall":
+                            n_rescued_low_recall += 1
+                        elif rk == "small_mv":
+                            n_rescued_small_mv += 1
+                        elif rk == "polluted_p75":
+                            n_rescued_polluted_p75 += 1
                         edges.append(
                             {
                                 "u": ua,
@@ -648,6 +956,10 @@ def _eval_shared_face_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         "n_one_to_many": n_one_to_many,
         "n_rescued_1toN": n_rescued_1toN,
         "n_rescued_corners": n_rescued_corners,
+        "n_rescued_low_recall": n_rescued_low_recall,
+        "n_rescued_small_mv": n_rescued_small_mv,
+        "n_rescued_polluted_p75": n_rescued_polluted_p75,
+        "n_rescued_MtoN": n_rescued_MtoN,
     }
 
 
@@ -723,12 +1035,20 @@ def _assign_tiered_sort_key(
     edge: Dict[str, Any],
     boost_embed_dist: float = 0.8,
 ) -> Tuple[int, int, float, int, int]:
-    """Deterministic tiered confidence sort key for Stage 2 v3.2 Union-Find."""
+    """Deterministic tiered confidence sort key for Stage 2 v3.2/v3.3 Union-Find."""
     ed = edge.get("embed_dist")
     cyc = int(edge.get("cycle_support", 0))
     med = float(edge.get("median_dist_vx", 9.9))
     dot = float(edge.get("mean_abs_dot", 0.0))
     sc = float(edge.get("score", 0.0))
+
+    if edge.get("is_v33_rescued") or edge.get("is_MtoN_bridge"):
+        edf = float(ed) if ed is not None else 9.9
+        if cyc >= 1 and edf <= 0.65 and med <= 2.0 and dot >= 0.94:
+            tier = 1
+        else:
+            tier = 2
+        return (tier, -min(cyc, 4), -sc, int(edge["u"]), int(edge["v"]))
 
     if ed is not None:
         edf = float(ed)
@@ -808,6 +1128,13 @@ def stitch_extracted_cubes(
     rescue_max_strip_overlap: float = 0.02,
     embed_rescue_corners: bool = False,
     corner_embed_dist: float = 0.85,
+    embed_rescue_low_recall: bool = False,
+    rescue_min_recall: float = 0.08,
+    embed_rescue_small_mv: bool = False,
+    small_mv_min_voxels: int = 35,
+    embed_rescue_MtoN: bool = False,
+    v33_rescue_embed_dist: float = 0.65,
+    face_medoid_samples: bool = False,
     tiered_uf: bool = False,
     workers: int = 1,
     verbose: bool = True,
@@ -919,6 +1246,9 @@ def stitch_extracted_cubes(
 
     # 2. Build deterministic list of independent shared-face jobs
     want_dump = dump_candidates_path is not None
+    ext_origin_zyx = [int(v) for v in ext_manifest["origin_zyx"]]
+    ext_phase_zyx = [int(v) for v in ext_manifest.get("phase_zyx", [0, 0, 0])]
+    ext_cube_size = int(ext_manifest["cube_size"])
     face_jobs: List[Dict[str, Any]] = []
     sorted_cids = sorted(cube_files.keys())
     for cid_a in sorted_cids:
@@ -943,6 +1273,14 @@ def stitch_extracted_cubes(
                 continue
             cb_str = f"{cid_b[0]}_{cid_b[1]}_{cid_b[2]}"
             es_face = embed_by_face.get((ca_str, cb_str), {}) if embed_by_face is not None else None
+            axis_zyx = 0 if dz != 0 else (1 if dy != 0 else 2)
+            axis_xyz = 2 - axis_zyx
+            c_hi = max(cid_a[axis_zyx], cid_b[axis_zyx])
+            ph_ax = ext_phase_zyx[axis_zyx] % ext_cube_size
+            if ph_ax > 0:
+                f_coord = float(ext_origin_zyx[axis_zyx] + ph_ax + (c_hi - 1) * ext_cube_size)
+            else:
+                f_coord = float(ext_origin_zyx[axis_zyx] + c_hi * ext_cube_size)
             face_jobs.append(
                 {
                     "cid_a": cid_a,
@@ -972,6 +1310,15 @@ def stitch_extracted_cubes(
                     "rescue_max_strip_overlap": rescue_max_strip_overlap,
                     "embed_rescue_corners": embed_rescue_corners,
                     "corner_embed_dist": corner_embed_dist,
+                    "embed_rescue_low_recall": embed_rescue_low_recall,
+                    "rescue_min_recall": rescue_min_recall,
+                    "embed_rescue_small_mv": embed_rescue_small_mv,
+                    "small_mv_min_voxels": small_mv_min_voxels,
+                    "embed_rescue_MtoN": embed_rescue_MtoN,
+                    "v33_rescue_embed_dist": v33_rescue_embed_dist,
+                    "face_medoid_samples": face_medoid_samples,
+                    "face_axis_xyz": axis_xyz,
+                    "face_coord": f_coord,
                 }
             )
 
@@ -986,6 +1333,10 @@ def stitch_extracted_cubes(
     n_one_to_many_edges = 0
     n_rescued_1toN_edges = 0
     n_rescued_corner_edges = 0
+    n_rescued_low_recall_edges = 0
+    n_rescued_small_mv_edges = 0
+    n_rescued_polluted_p75_edges = 0
+    n_rescued_MtoN_edges = 0
 
     t_faces = time.perf_counter()
     if workers > 1 and n_faces_evaluated > 1:
@@ -1009,6 +1360,10 @@ def stitch_extracted_cubes(
                 n_one_to_many_edges += int(res.get("n_one_to_many", 0))
                 n_rescued_1toN_edges += int(res.get("n_rescued_1toN", 0))
                 n_rescued_corner_edges += int(res.get("n_rescued_corners", 0))
+                n_rescued_low_recall_edges += int(res.get("n_rescued_low_recall", 0))
+                n_rescued_small_mv_edges += int(res.get("n_rescued_small_mv", 0))
+                n_rescued_polluted_p75_edges += int(res.get("n_rescued_polluted_p75", 0))
+                n_rescued_MtoN_edges += int(res.get("n_rescued_MtoN", 0))
                 if verbose and n_faces_evaluated >= 50 and (idx_f % 100 == 0 or idx_f == n_faces_evaluated):
                     print(
                         f"[stitch] faces [{idx_f}/{n_faces_evaluated}] "
@@ -1034,6 +1389,10 @@ def stitch_extracted_cubes(
             n_one_to_many_edges += int(res.get("n_one_to_many", 0))
             n_rescued_1toN_edges += int(res.get("n_rescued_1toN", 0))
             n_rescued_corner_edges += int(res.get("n_rescued_corners", 0))
+            n_rescued_low_recall_edges += int(res.get("n_rescued_low_recall", 0))
+            n_rescued_small_mv_edges += int(res.get("n_rescued_small_mv", 0))
+            n_rescued_polluted_p75_edges += int(res.get("n_rescued_polluted_p75", 0))
+            n_rescued_MtoN_edges += int(res.get("n_rescued_MtoN", 0))
             if verbose and n_faces_evaluated >= 50 and (idx_f % 100 == 0 or idx_f == n_faces_evaluated):
                 print(
                     f"[stitch] faces [{idx_f}/{n_faces_evaluated}] "
@@ -1128,11 +1487,18 @@ def stitch_extracted_cubes(
         # Constraint C: Indirect partner contradiction check
         # Skip indirect heuristic ONLY when GPU embedding oracle explicitly confirms same sheet
         # (or in v3.2 tiered_uf, when BOTH 4-cycle supported AND embedding <= 1.1).
+        # For v3.3 rescued / M-to-N bridge edges, keep Constraint C ACTIVE unless BOTH
+        # 4-cycle supported AND embed_dist <= 0.55 for extra single-sheet purity protection.
         # Direct Constraints A & B above remain 100% unconditional & hard!
         _ed_val = float(edge.get("embed_dist", 99.0))
-        _skip_c = (_ed_val < boost_embed_dist) or (
-            tiered_uf and int(edge.get("cycle_support", 0)) >= 1 and _ed_val <= 1.1
-        )
+        if edge.get("is_v33_rescued") or edge.get("is_MtoN_bridge"):
+            _skip_c = bool(
+                tiered_uf and int(edge.get("cycle_support", 0)) >= 1 and _ed_val <= 0.55
+            )
+        else:
+            _skip_c = (_ed_val < boost_embed_dist) or (
+                tiered_uf and int(edge.get("cycle_support", 0)) >= 1 and _ed_val <= 1.1
+            )
         if not _skip_c:
             for a in small_m:
                 for w, cw in partner_adj[a]:
@@ -1313,6 +1679,13 @@ def stitch_extracted_cubes(
             "rescue_max_strip_overlap": rescue_max_strip_overlap,
             "embed_rescue_corners": embed_rescue_corners,
             "corner_embed_dist": corner_embed_dist,
+            "embed_rescue_low_recall": embed_rescue_low_recall,
+            "rescue_min_recall": rescue_min_recall,
+            "embed_rescue_small_mv": embed_rescue_small_mv,
+            "small_mv_min_voxels": small_mv_min_voxels,
+            "embed_rescue_MtoN": embed_rescue_MtoN,
+            "v33_rescue_embed_dist": v33_rescue_embed_dist,
+            "face_medoid_samples": face_medoid_samples,
             "tiered_uf": tiered_uf,
             "workers": workers,
         },
@@ -1324,6 +1697,10 @@ def stitch_extracted_cubes(
             "n_one_to_many_edges": n_one_to_many_edges,
             "n_rescued_1toN_edges": n_rescued_1toN_edges,
             "n_rescued_corner_edges": n_rescued_corner_edges,
+            "n_rescued_low_recall_edges": n_rescued_low_recall_edges,
+            "n_rescued_small_mv_edges": n_rescued_small_mv_edges,
+            "n_rescued_polluted_p75_edges": n_rescued_polluted_p75_edges,
+            "n_rescued_MtoN_edges": n_rescued_MtoN_edges,
             "n_4cycle_supported_edges": n_4cycle_supported,
             "n_accepted_tree_edges": len(accepted_edges),
             "n_loop_closure_edges": len(loop_edges),
@@ -1391,12 +1768,25 @@ def main() -> None:
     ap.add_argument("--corner-embed-dist", type=float, default=0.85, help="v3.2: Max embed_dist for corner rescue (default: 0.85)")
     ap.add_argument("--tiered-uf", action="store_true", help="v3.2: Sign-consistent 4-cycle support + tiered confidence Union-Find (default: off)")
     ap.add_argument("--v32-stitch", action="store_true", help="v3.2 preset: enables --embed-rescue-1toN, --tiered-uf, and (if corner_min_voxels>0) --embed-rescue-corners")
+    ap.add_argument("--embed-rescue-low-recall", action="store_true", help="v3.3: Embedding-confirmed rescue of tight coplanar low-recall & tail-polluted-p75 seams (default: off)")
+    ap.add_argument("--rescue-min-recall", type=float, default=0.08, help="v3.3: Min overlap recall for --embed-rescue-low-recall (default: 0.08)")
+    ap.add_argument("--embed-rescue-small-mv", action="store_true", help="v3.3: Embedding-confirmed rescue of tight coplanar small-fragment seams (default: off)")
+    ap.add_argument("--small-mv-min-voxels", type=int, default=35, help="v3.3: Min matched voxels for --embed-rescue-small-mv (default: 35)")
+    ap.add_argument("--embed-rescue-MtoN", dest="embed_rescue_MtoN", action="store_true", help="v3.3: Embedding-confirmed spatially-disjoint staggered-crack M-to-N bridge seams (default: off)")
+    ap.add_argument("--v33-rescue-embed-dist", type=float, default=0.65, help="v3.3: Strict max embed_dist for v3.3 rescued/M-to-N seams (default: 0.65)")
+    ap.add_argument("--face-medoid-samples", action="store_true", help="v3.3: On-surface near-face medoid + ±22vx disjoint core sampling for candidate dumps (eliminates insufficient_points & boosts face_embed_cache hit rate; default: off)")
+    ap.add_argument("--v33-stitch", action="store_true", help="v3.3 preset: enables --v32-stitch + --embed-rescue-low-recall + --embed-rescue-small-mv + --embed-rescue-MtoN + --face-medoid-samples")
     ap.add_argument("--jobs", "--workers", dest="workers", type=int, default=1, help="Parallel worker processes across shared cube faces (default: 1)")
     args = ap.parse_args()
 
-    use_1toN = bool(args.embed_rescue_1toN or args.v32_stitch)
-    use_tiered = bool(args.tiered_uf or args.v32_stitch)
-    use_corners = bool(args.embed_rescue_corners or (args.v32_stitch and args.corner_min_voxels > 0))
+    use_v32 = bool(args.v32_stitch or args.v33_stitch)
+    use_1toN = bool(args.embed_rescue_1toN or use_v32)
+    use_tiered = bool(args.tiered_uf or use_v32)
+    use_corners = bool(args.embed_rescue_corners or (use_v32 and args.corner_min_voxels > 0))
+    use_low_recall = bool(args.embed_rescue_low_recall or args.v33_stitch)
+    use_small_mv = bool(args.embed_rescue_small_mv or args.v33_stitch)
+    use_MtoN = bool(args.embed_rescue_MtoN or args.v33_stitch)
+    use_face_medoid = bool(args.face_medoid_samples or args.v33_stitch)
 
     stitch_extracted_cubes(
         extract_dir=args.extract_dir,
@@ -1420,6 +1810,13 @@ def main() -> None:
         rescue_max_strip_overlap=args.rescue_max_strip_overlap,
         embed_rescue_corners=use_corners,
         corner_embed_dist=args.corner_embed_dist,
+        embed_rescue_low_recall=use_low_recall,
+        rescue_min_recall=args.rescue_min_recall,
+        embed_rescue_small_mv=use_small_mv,
+        small_mv_min_voxels=args.small_mv_min_voxels,
+        embed_rescue_MtoN=use_MtoN,
+        v33_rescue_embed_dist=args.v33_rescue_embed_dist,
+        face_medoid_samples=use_face_medoid,
         tiered_uf=use_tiered,
         workers=args.workers,
     )

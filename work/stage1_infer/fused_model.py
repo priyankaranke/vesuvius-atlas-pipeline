@@ -58,6 +58,8 @@ class FusedAtlasMiniHEmbed(nn.Module):
         self,
         base_model: nn.Module,
         embed_head: Optional[nn.Module] = None,
+        *,
+        channels_last_3d: bool = False,
     ) -> None:
         super().__init__()
         self.base = base_model
@@ -65,6 +67,11 @@ class FusedAtlasMiniHEmbed(nn.Module):
         self.has_embed = embed_head is not None
         self.embed_dim = int(getattr(embed_head, "embed_dim", 0)) if embed_head is not None else 0
         self.model_type = "atlas_mini_h"
+        self.channels_last_3d = bool(channels_last_3d)
+        if self.channels_last_3d:
+            self.base.decoder.to(memory_format=torch.channels_last_3d)
+            if self.head is not None:
+                self.head.to(memory_format=torch.channels_last_3d)
 
     def forward_fused(
         self, ct: torch.Tensor
@@ -79,12 +86,18 @@ class FusedAtlasMiniHEmbed(nn.Module):
         )
         skips = features["embed_skips"][:3]
 
+        x_dec = x
+        if self.channels_last_3d:
+            tokens = tokens.contiguous(memory_format=torch.channels_last_3d)
+            skips = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
+            x_dec = x.contiguous(memory_format=torch.channels_last_3d)
+
         dec = self.base.decoder
         y = dec.bottom(dec.tokens(tokens))
         y = dec.block2(torch.cat((dec.up2(y), dec.skip2(skips[2])), dim=1))
         feat_half = dec.block1(torch.cat((dec.up1(y), dec.skip1(skips[1])), dim=1))
         y = dec.block0(
-            torch.cat((dec.up0(feat_half), dec.skip0(skips[0]), x.to(feat_half.dtype)), dim=1)
+            torch.cat((dec.up0(feat_half), dec.skip0(skips[0]), x_dec.to(feat_half.dtype)), dim=1)
         )
         y = dec.refine(y)
         band_logits = dec.band(y).float()
@@ -93,6 +106,8 @@ class FusedAtlasMiniHEmbed(nn.Module):
         if self.head is None:
             return band_logits, normal_xyz, None
         head_in = build_sign_invariant_half_features(feat_half, band_logits, normal_xyz)
+        if self.channels_last_3d:
+            head_in = head_in.contiguous(memory_format=torch.channels_last_3d)
         emb = self.head(head_in)
         return band_logits, normal_xyz, emb
 
@@ -105,16 +120,43 @@ class FusedAtlasMiniHEmbed(nn.Module):
 class _AtlasLargeFusedAdapter(nn.Module):
     """Thin adapter ensuring `AtlasLarge` exposes both `forward` and `forward_fused`."""
 
-    def __init__(self, inner: nn.Module, embed_dim: int = 16) -> None:
+    def __init__(
+        self,
+        inner: nn.Module,
+        embed_dim: int = 16,
+        *,
+        channels_last_3d: bool = False,
+    ) -> None:
         super().__init__()
         self.inner = inner
         self.has_embed = True
         self.embed_dim = int(getattr(inner, "embed_dim", embed_dim))
         self.model_type = "atlas_large"
+        self.channels_last_3d = bool(channels_last_3d)
+        if self.channels_last_3d and hasattr(self.inner, "decoder"):
+            # Convert 3D conv decoder + embed head weights to NDHWC (Hopper Tensor Core layout);
+            # DINOvol backbone stem already uses `deeper_embed_channels_last=True`.
+            self.inner.decoder.to(memory_format=torch.channels_last_3d)
 
     def forward_fused(
         self, ct: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            self.channels_last_3d
+            and hasattr(self.inner, "_forward_backbone")
+            and hasattr(self.inner, "decoder")
+        ):
+            x = _standardise_ct(ct)
+            tokens_3d, mid_3d, skips = self.inner._forward_backbone(x)
+            x_cl = x.contiguous(memory_format=torch.channels_last_3d)
+            tok_cl = tokens_3d.contiguous(memory_format=torch.channels_last_3d)
+            mid_cl = (
+                mid_3d.contiguous(memory_format=torch.channels_last_3d)
+                if mid_3d is not None
+                else None
+            )
+            skips_cl = [s.contiguous(memory_format=torch.channels_last_3d) for s in skips]
+            return self.inner.decoder(x_cl, tok_cl, skips_cl, mid_cl, return_aux=False)
         if hasattr(self.inner, "forward_fused"):
             out = self.inner.forward_fused(ct)
         else:
@@ -153,6 +195,8 @@ def load_fused_model(
     head_checkpoint: Optional[str] = None,
     device: torch.device | str = "cuda",
     compile_model: bool = False,
+    compile_mode: str = "default",
+    channels_last_3d: bool = False,
 ) -> Tuple[nn.Module, dict]:
     """Load unified single-pass Stage 1+1B model (`atlas-mini-h + embed2vx` OR `atlas-large`).
 
@@ -202,12 +246,17 @@ def load_fused_model(
             dinovol_path=dv_p,
             device=dev,
         ).eval()
-        net: nn.Module = _AtlasLargeFusedAdapter(inner).to(dev).eval()
+        net: nn.Module = _AtlasLargeFusedAdapter(
+            inner, channels_last_3d=channels_last_3d
+        ).to(dev).eval()
+        if channels_last_3d and hasattr(inner, "decoder"):
+            inner.decoder.to(memory_format=torch.channels_last_3d)
         info = {
             "model_type": "atlas_large",
             "checkpoint": str(large_ckpt),
             "has_embed": True,
             "embed_dim": int(net.embed_dim),
+            "channels_last_3d": bool(channels_last_3d),
         }
     elif resolved_type == "atlas_mini_h":
         if dinovol_path and Path(dinovol_path).exists():
@@ -251,13 +300,20 @@ def load_fused_model(
             embed_head.load_state_dict(ckpt["head_state"], strict=True)
             embed_head = embed_head.to(dev).eval()
 
-        net = FusedAtlasMiniHEmbed(base, embed_head).to(dev).eval()
+        net = FusedAtlasMiniHEmbed(
+            base, embed_head, channels_last_3d=channels_last_3d
+        ).to(dev).eval()
+        if channels_last_3d:
+            base.decoder.to(memory_format=torch.channels_last_3d)
+            if embed_head is not None:
+                embed_head.to(memory_format=torch.channels_last_3d)
         info = {
             "model_type": "atlas_mini_h",
             "weights_path": str(w_path) if w_path else None,
             "head_checkpoint": str(head_checkpoint) if (head_checkpoint and Path(head_checkpoint).exists()) else None,
             "has_embed": embed_head is not None,
             "embed_dim": int(net.embed_dim),
+            "channels_last_3d": bool(channels_last_3d),
         }
     else:
         raise ValueError(f"Unsupported model_type: {resolved_type!r}")
@@ -273,9 +329,12 @@ def load_fused_model(
             _inductor_cfg.emulate_precision_casts = True
         except Exception:
             pass
-        net = torch.compile(net, mode="default")
+        resolved_mode = str(compile_mode or "default")
+        net = torch.compile(net, mode=resolved_mode)
         info["compiled"] = True
+        info["compile_mode"] = resolved_mode
     else:
         info["compiled"] = False
+        info["compile_mode"] = None
 
     return net, info
