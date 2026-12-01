@@ -370,7 +370,7 @@ class SlabExtractStreamer:
             "rescue_orphans": True,
             "aff_min_cc": 0.55,
             "aff_min_sp": 0.65,
-            "aff_boost": 0.95,
+            "aff_boost": 2.0,
             "micro_crack_bridge": False,
             "h3_max_gap_vx": 5.5,
             "h3_min_normal_dot": 0.96,
@@ -661,6 +661,7 @@ def main() -> int:
     ap.add_argument("--poll-sec", type=float, default=5.0, help="Polling interval in seconds (default: 5.0)")
     ap.add_argument("--once", action="store_true", help="Extract currently ready cubes and exit")
     ap.add_argument("--no-resume", action="store_true", help="Ignore existing cube_*.npz files")
+    ap.add_argument("--aff-boost", type=float, default=2.0, help="Affinity rescue threshold (>1.0 disables aff_boost; default: 2.0 = OFF)")
     ap.add_argument("--micro-crack-bridge", action="store_true", help="Enable opt-in H3 intra-cube micro-crack bridging")
     ap.add_argument("--h3-max-gap-vx", type=float, default=5.5)
     ap.add_argument("--h3-min-normal-dot", type=float, default=0.96)
@@ -705,6 +706,7 @@ def main() -> int:
         poll_sec=args.poll_sec,
         resume=not args.no_resume,
         extract_params={
+            "aff_boost": float(args.aff_boost),
             "micro_crack_bridge": bool(args.micro_crack_bridge),
             "h3_max_gap_vx": float(args.h3_max_gap_vx),
             "h3_min_normal_dot": float(args.h3_min_normal_dot),
