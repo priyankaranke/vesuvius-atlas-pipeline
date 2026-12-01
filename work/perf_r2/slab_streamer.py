@@ -371,6 +371,13 @@ class SlabExtractStreamer:
             "aff_min_cc": 0.55,
             "aff_min_sp": 0.65,
             "aff_boost": 0.95,
+            "micro_crack_bridge": False,
+            "h3_max_gap_vx": 5.5,
+            "h3_min_normal_dot": 0.96,
+            "h3_max_coplanar_vx": 0.85,
+            "h3_max_embed_dist": 0.70,
+            "h3_min_step_aff": 0.85,
+            "h3_min_bridge_pairs": 6,
         }
         if extract_params:
             defaults.update(extract_params)
@@ -464,6 +471,13 @@ class SlabExtractStreamer:
             "aff_min_cc": p["aff_min_cc"],
             "aff_min_sp": p["aff_min_sp"],
             "aff_boost": p["aff_boost"],
+            "micro_crack_bridge": bool(p["micro_crack_bridge"]),
+            "h3_max_gap_vx": float(p["h3_max_gap_vx"]),
+            "h3_min_normal_dot": float(p["h3_min_normal_dot"]),
+            "h3_max_coplanar_vx": float(p["h3_max_coplanar_vx"]),
+            "h3_max_embed_dist": float(p["h3_max_embed_dist"]),
+            "h3_min_step_aff": float(p["h3_min_step_aff"]),
+            "h3_min_bridge_pairs": int(p["h3_min_bridge_pairs"]),
         }
 
     def build_manifest(self) -> Dict[str, Any]:
@@ -502,6 +516,13 @@ class SlabExtractStreamer:
                 "aff_min_cc": p["aff_min_cc"],
                 "aff_min_sp": p["aff_min_sp"],
                 "aff_boost": p["aff_boost"],
+                "micro_crack_bridge": bool(p["micro_crack_bridge"]),
+                "h3_max_gap_vx": float(p["h3_max_gap_vx"]),
+                "h3_min_normal_dot": float(p["h3_min_normal_dot"]),
+                "h3_max_coplanar_vx": float(p["h3_max_coplanar_vx"]),
+                "h3_max_embed_dist": float(p["h3_max_embed_dist"]),
+                "h3_min_step_aff": float(p["h3_min_step_aff"]),
+                "h3_min_bridge_pairs": int(p["h3_min_bridge_pairs"]),
             },
             "summary": {
                 "n_cubes_total": len(self.cube_specs),
@@ -640,6 +661,13 @@ def main() -> int:
     ap.add_argument("--poll-sec", type=float, default=5.0, help="Polling interval in seconds (default: 5.0)")
     ap.add_argument("--once", action="store_true", help="Extract currently ready cubes and exit")
     ap.add_argument("--no-resume", action="store_true", help="Ignore existing cube_*.npz files")
+    ap.add_argument("--micro-crack-bridge", action="store_true", help="Enable opt-in H3 intra-cube micro-crack bridging")
+    ap.add_argument("--h3-max-gap-vx", type=float, default=5.5)
+    ap.add_argument("--h3-min-normal-dot", type=float, default=0.96)
+    ap.add_argument("--h3-max-coplanar-vx", type=float, default=0.85)
+    ap.add_argument("--h3-max-embed-dist", type=float, default=0.70)
+    ap.add_argument("--h3-min-step-aff", type=float, default=0.85)
+    ap.add_argument("--h3-min-bridge-pairs", type=int, default=6)
     ap.add_argument("--dry-run", action="store_true", help="Print wave overlap schedule and exit without extracting")
     args = ap.parse_args()
 
@@ -676,6 +704,15 @@ def main() -> int:
         max_cpu_threads=args.max_cpu_threads,
         poll_sec=args.poll_sec,
         resume=not args.no_resume,
+        extract_params={
+            "micro_crack_bridge": bool(args.micro_crack_bridge),
+            "h3_max_gap_vx": float(args.h3_max_gap_vx),
+            "h3_min_normal_dot": float(args.h3_min_normal_dot),
+            "h3_max_coplanar_vx": float(args.h3_max_coplanar_vx),
+            "h3_max_embed_dist": float(args.h3_max_embed_dist),
+            "h3_min_step_aff": float(args.h3_min_step_aff),
+            "h3_min_bridge_pairs": int(args.h3_min_bridge_pairs),
+        },
     )
     manifest = streamer.run(once=args.once, verbose=True)
     print(json.dumps(manifest["summary"], indent=2))

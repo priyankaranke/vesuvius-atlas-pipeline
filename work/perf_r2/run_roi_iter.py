@@ -443,6 +443,8 @@ def build_roi_pipeline_commands(
     use_face_cache: bool = True,
     channels_last_3d: bool = False,
     compile_mode: str = "default",
+    tta: str = "none",
+    tta_z_min: int = -1,
 ) -> List[Tuple[str, List[str]]]:
     """Build exact production CLI steps for a targeted ROI iteration."""
     out = Path(out_dir)
@@ -475,6 +477,10 @@ def build_roi_pipeline_commands(
     ]
     if channels_last_3d:
         cmd_s1 += ["--channels-last-3d"]
+    if tta and tta != "none":
+        cmd_s1 += ["--tta", str(tta)]
+        if int(tta_z_min) >= 0:
+            cmd_s1 += ["--tta-z-min", str(int(tta_z_min))]
     if use_face_cache:
         cmd_s1 += [
             "--face-embed-cache", str(face_cache_dir),
@@ -600,6 +606,8 @@ def main() -> int:
         default="default",
     )
     ap.add_argument("--no-face-cache", action="store_true")
+    ap.add_argument("--tta", type=str, default="none")
+    ap.add_argument("--tta-z-min", type=int, default=-1)
     ap.add_argument("--skip-studio", action="store_true")
     ap.add_argument("--patch-into", type=str, default=None, help="Optional full-scroll stage2_extract/ dir to incrementally patch")
     ap.add_argument("--dry-run", action="store_true", help="Print snapped lattice plan, ETA, and commands without executing")
@@ -647,6 +655,8 @@ def main() -> int:
         use_face_cache=not args.no_face_cache,
         channels_last_3d=args.channels_last_3d,
         compile_mode=args.compile_mode,
+        tta=args.tta,
+        tta_z_min=args.tta_z_min,
     )
 
     plan = {

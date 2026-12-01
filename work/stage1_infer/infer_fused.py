@@ -201,6 +201,8 @@ def process_macro_tile_fused(
     runtime: Optional[_FusedRuntimeCache] = None,
     face_cache_writer: Optional[object] = None,
     pad_to_batch_size: bool = False,
+    tta_modes: Tuple[str, ...] = ("id",),
+    tta_z_min: int = -1,
 ) -> dict:
     """Run fused single-pass tiled inference + GPU-resident rolling accumulators + async dual Zarr writes."""
     mz0, mz1, my0, my1, mx0, mx1 = macro_bbox
@@ -401,6 +403,20 @@ def process_macro_tile_fused(
     t_gpu = 0.0
     keep_on_dev = accum_dev.type == "cuda"
 
+    # Lazily load exact 3D dihedral TTA transforms only when TTA is enabled
+    _tta_apply = None
+    _tta_inv_scalar = None
+    _tta_inv_normal = None
+    if len(tta_modes) > 1 or (len(tta_modes) == 1 and tta_modes[0] != "id"):
+        _tta_dir = str(_THIS_DIR.parent / "v2_exp_tta")
+        if _tta_dir not in sys.path:
+            sys.path.insert(0, _tta_dir)
+        from tta_transforms import apply_tta_input, invert_tta_normal_xyz, invert_tta_scalar
+
+        _tta_apply = apply_tta_input
+        _tta_inv_scalar = invert_tta_scalar
+        _tta_inv_normal = invert_tta_normal_xyz
+
     # Double-buffered pinned H2D staging so CPU slices batch k+1 while GPU computes batch k
     cur_h2d_slot = 0
     h2d_done_events: List[Optional[torch.cuda.Event]] = [None, None]
@@ -434,38 +450,56 @@ def process_macro_tile_fused(
             ev_h2d.record()
             h2d_done_events[slot] = ev_h2d
 
-        if use_bf16 and device.type == "cuda":
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                band_logits, normal_xyz, emb = model(t_in)
+        tz_cur = batch_coords[0][0]
+        if len(tta_modes) > 1 and (tta_z_min < 0 or (tz_cur + tile_size // 2) >= tta_z_min):
+            active_views = tta_modes
+        elif len(tta_modes) == 1:
+            active_views = tta_modes
         else:
-            band_logits, normal_xyz, emb = model(t_in)
+            active_views = ("id",)
 
-        if pad_to_batch_size and b < batch_size:
-            band_logits = band_logits[:b]
-            normal_xyz = normal_xyz[:b]
-            if emb is not None:
-                emb = emb[:b]
+        for v_idx, tta_mode in enumerate(active_views):
+            t_view = t_in if tta_mode == "id" else _tta_apply(t_in, tta_mode)  # type: ignore[misc]
+            if use_bf16 and device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    band_logits, normal_xyz, emb = model(t_view)
+            else:
+                band_logits, normal_xyz, emb = model(t_view)
 
-        band_prob = band_logits[:, 0].float().sigmoid()
-        normal_f32 = normal_xyz.float()
-        if face_cache_writer is not None and emb is not None:
-            face_cache_writer.maybe_capture_batch(batch_coords, band_prob, emb)
-        aff_13 = (
-            compute_13dir_affinities(emb, sigma=sigma)
-            if (want_aff and emb is not None)
-            else None
-        )
+            if pad_to_batch_size and b < batch_size:
+                band_logits = band_logits[:b]
+                normal_xyz = normal_xyz[:b]
+                if emb is not None:
+                    emb = emb[:b]
 
-        if not keep_on_dev:
-            band_prob = band_prob.cpu()
-            normal_f32 = normal_f32.cpu()
-            if aff_13 is not None:
-                aff_13 = aff_13.cpu()
+            band_prob = band_logits[:, 0].float().sigmoid()
+            normal_f32 = normal_xyz.float()
+            if tta_mode != "id":
+                band_prob = _tta_inv_scalar(band_prob, tta_mode)  # type: ignore[misc]
+                normal_f32 = _tta_inv_normal(normal_f32, tta_mode)  # type: ignore[misc]
 
-        for idx, (ctz, cty, ctx) in enumerate(batch_coords):
-            s1_acc.add_tile(ctz, cty, ctx, band_prob[idx], normal_f32[idx])
-            if aff_acc is not None and aff_13 is not None:
-                aff_acc.add_tile(ctz, cty, ctx, aff_13[idx])
+            # Capture face_embed_cache strictly on canonical `id` view so O(16) invariance stays 100% exact
+            is_canon_face_view = (tta_mode == "id") or (v_idx == 0 and "id" not in active_views)
+            if is_canon_face_view and face_cache_writer is not None and emb is not None:
+                emb_fc = emb if tta_mode == "id" else _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
+                face_cache_writer.maybe_capture_batch(batch_coords, band_prob, emb_fc)
+
+            if want_aff and emb is not None:
+                emb_aff = emb if tta_mode == "id" else _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
+                aff_13 = compute_13dir_affinities(emb_aff, sigma=sigma)
+            else:
+                aff_13 = None
+
+            if not keep_on_dev:
+                band_prob = band_prob.cpu()
+                normal_f32 = normal_f32.cpu()
+                if aff_13 is not None:
+                    aff_13 = aff_13.cpu()
+
+            for idx, (ctz, cty, ctx) in enumerate(batch_coords):
+                s1_acc.add_tile(ctz, cty, ctx, band_prob[idx], normal_f32[idx])
+                if aff_acc is not None and aff_13 is not None:
+                    aff_acc.add_tile(ctz, cty, ctx, aff_13[idx])
 
         if device.type == "cuda":
             ev_end.record()
@@ -628,6 +662,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--face-cache-band-thr", type=float, default=0.25)
     p.add_argument("--face-cache-phase-zyx", type=str, default="0,0,0")
     p.add_argument("--face-cache-fp16", action="store_true", help="Store face cache embeddings in fp16 instead of int8")
+    p.add_argument(
+        "--tta",
+        type=str,
+        default="none",
+        help="Optional 3D dihedral TTA preset (none|mirror_x|rot90_4|mirror_xy|mirror_xyz|mirror_rot90) or comma-separated modes",
+    )
+    p.add_argument(
+        "--tta-z-min",
+        type=int,
+        default=-1,
+        help="Optional minimum Z coordinate (L0) to activate --tta (-1 = all Z; e.g. 10240 for selective upper-Z TTA)",
+    )
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--resume", action="store_true")
@@ -648,6 +694,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     want_aff = args.embed_output is not None
     if want_aff:
         assert all(v % 2 == 0 for v in bbox), f"BBox must be even-aligned for 2-vx affinity: {bbox}"
+
+    if args.tta and args.tta != "none":
+        _tta_dir = str(_THIS_DIR.parent / "v2_exp_tta")
+        if _tta_dir not in sys.path:
+            sys.path.insert(0, _tta_dir)
+        from tta_transforms import resolve_tta_modes
+
+        tta_modes = tuple(resolve_tta_modes(args.tta))
+    else:
+        tta_modes = ("id",)
 
     print(f"[stage1+1b:fused] Opening CT source: {args.scan_url}", flush=True)
     reader = ZarrCTReader(
@@ -743,6 +799,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         if model_info["model_type"] == "atlas_large"
         else "Qualzz20/atlas-mini-h"
     )
+    s1_meta = {
+        "scroll": args.scroll,
+        "scan_url": args.scan_url,
+        "voxel_um": args.voxel_um,
+        "ct_mask_threshold": args.ct_threshold,
+        "normal_min_band": args.normal_min_band,
+        "model_repo": model_repo_tag,
+        "model_type": model_info["model_type"],
+        "base_model_repo": "scrollprize/g256_compassrope_qknorm_step_781000",
+        "tile_size": args.tile_size,
+        "stride": args.stride,
+        "border_crop": args.border_crop,
+        "slab_z": args.slab_z,
+        "block_yx": args.block_yx,
+        "batch_size": args.batch_size,
+        "precision": "fp32" if args.no_bf16 else "bf16",
+        "fused_stage1_1b": want_aff,
+    }
+    if tta_modes != ("id",):
+        s1_meta["tta"] = args.tta
+        s1_meta["tta_modes"] = list(tta_modes)
+        s1_meta["tta_z_min"] = int(args.tta_z_min)
+        print(
+            f"[stage1+1b:fused] Dihedral TTA ON: preset={args.tta} modes={list(tta_modes)} tta_z_min={args.tta_z_min}",
+            flush=True,
+        )
     s1_writer = Stage1ZarrWriter(
         args.output,
         bbox_zyx=bbox,
@@ -751,24 +833,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         clevel=args.clevel,
         write_empty_chunks=False,
         write_workers=args.write_workers,
-        metadata={
-            "scroll": args.scroll,
-            "scan_url": args.scan_url,
-            "voxel_um": args.voxel_um,
-            "ct_mask_threshold": args.ct_threshold,
-            "normal_min_band": args.normal_min_band,
-            "model_repo": model_repo_tag,
-            "model_type": model_info["model_type"],
-            "base_model_repo": "scrollprize/g256_compassrope_qknorm_step_781000",
-            "tile_size": args.tile_size,
-            "stride": args.stride,
-            "border_crop": args.border_crop,
-            "slab_z": args.slab_z,
-            "block_yx": args.block_yx,
-            "batch_size": args.batch_size,
-            "precision": "fp32" if args.no_bf16 else "bf16",
-            "fused_stage1_1b": want_aff,
-        },
+        metadata=s1_meta,
     )
 
     aff_writer = None
@@ -878,6 +943,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     runtime=runtime,
                     face_cache_writer=face_cache_writer,
                     pad_to_batch_size=bool(args.compile),
+                    tta_modes=tta_modes,
+                    tta_z_min=int(args.tta_z_min),
                 )
                 s1_writer.mark_completed(mt)
                 if aff_writer is not None:
@@ -935,6 +1002,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "peak_vram_gb": round(peak_vram_gb, 2),
         "stage1_output": str(args.output),
         "embed_output": str(args.embed_output) if args.embed_output else None,
+        "tta": {"preset": args.tta, "modes": list(tta_modes), "tta_z_min": int(args.tta_z_min)},
         "face_embed_cache": (
             {
                 "dir": str(args.face_embed_cache),

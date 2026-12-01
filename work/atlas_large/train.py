@@ -480,6 +480,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--no-grad-ckpt", action="store_true")
+    p.add_argument("--compile", action="store_true", help="torch.compile(model.forward_train) with emulate_precision_casts=True")
+    p.add_argument("--eval-step0", action="store_true", help="Log step-0 baseline eval metrics before step 1")
+    p.add_argument("--save-step-ckpts", action="store_true", help="Save periodic atlas_large_step_XXXXX.pt EMA checkpoints at each eval")
     p.add_argument("--eval-baseline", action="store_true", help="Score atlas-mini-h + embed2vx_best before training")
     p.add_argument("--resume", type=Path, default=None, help="Optional checkpoint to warm-start/resume from")
     p.add_argument("--checkpoint-name", default="atlas_large_r1_ema.pt", help="Best EMA output filename")
@@ -648,6 +651,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Full-model EMA state (kept on GPU for zero-overhead updates; ~360 MB on 98 GB GH200!)
     ema_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
+    train_forward = model.forward_train
+    if args.compile and device.type == "cuda":
+        try:
+            import torch._inductor.config as inductor_cfg
+
+            inductor_cfg.emulate_precision_casts = True
+        except Exception:
+            pass
+        train_forward = torch.compile(model.forward_train, mode="default", dynamic=False)
+        print("[train] Enabled torch.compile(model.forward_train, mode='default', dynamic=False) with emulate_precision_casts=True.", flush=True)
+
     total_steps = args.frozen_steps + args.unfrozen_steps
     phases = []
     if args.frozen_steps > 0:
@@ -660,6 +674,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     history: List[dict] = []
     global_step = 0
     t_wall0 = time.perf_counter()
+
+    if args.eval_step0 and val_loaders:
+        val_rep0 = evaluate_model(model, val_loaders, device, use_bf16=not args.no_bf16)
+        if val_rep0:
+            print(_format_val_line("[EVAL step     0]", val_rep0), flush=True)
+            rec0 = {
+                "step": 0,
+                "phase": "step0_init",
+                "elapsed_min": (time.perf_counter() - t_wall0) / 60.0,
+                "val": val_rep0,
+                "baseline": baseline_report,
+            }
+            history.append(rec0)
+            (args.out / "metrics.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
     for phase_name, phase_steps, bb_mode, lr_dec, lr_bb in phases:
         model.set_backbone_trainable(bb_mode)
@@ -677,7 +705,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
 
-        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
+        if device.type == "cuda":
+            try:
+                optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98), fused=True)
+            except Exception:
+                optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
+        else:
+            optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.98))
         warmup = min(300, max(20, phase_steps // 10))
         scheduler = torch.optim.lr_scheduler.LambdaLR(
             optimizer,
@@ -709,9 +743,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 if not args.no_bf16 and device.type == "cuda":
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        outputs = model.forward_train(ct)
+                        outputs = train_forward(ct)
                 else:
-                    outputs = model.forward_train(ct)
+                    outputs = train_forward(ct)
 
                 loss, stats = atlas_large_loss(
                     outputs,
@@ -810,6 +844,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                     best_meta = rec
                     model.save_checkpoint(args.out / args.checkpoint_name, ema_state=ema_state, meta=rec)
 
+                if args.save_step_ckpts:
+                    model.save_checkpoint(
+                        args.out / f"atlas_large_step_{global_step:05d}.pt",
+                        ema_state=ema_state,
+                        meta=rec,
+                    )
                 model.save_checkpoint(args.out / "atlas_large_last.pt", ema_state=ema_state, meta=rec)
                 model.load_state_dict(raw_state, strict=True)
 

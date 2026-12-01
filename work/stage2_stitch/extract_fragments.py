@@ -2158,6 +2158,74 @@ _WORKER_VOL_CACHE: Dict[str, PredictionVolume] = {}
 _WORKER_AFF_CACHE: Dict[str, AffinityVolume] = {}
 
 
+def _import_bridge_cube_npz():
+    """Lazily import H3 `bridge_cube_npz` from `v2_exp_tta` (works in both `work/` and GH200 layouts)."""
+    import sys
+
+    this_dir = Path(__file__).resolve().parent
+    for cand in (this_dir.parent, Path("/home/ubuntu/qual-reverse-eng")):
+        if (cand / "v2_exp_tta" / "micro_crack_bridge.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+    from v2_exp_tta.micro_crack_bridge import bridge_cube_npz
+
+    return bridge_cube_npz
+
+
+def _save_cube_with_optional_h3(
+    cpath: Path,
+    cmeta: Dict[str, Any],
+    arrays: Dict[str, np.ndarray],
+    aff_vol: Optional[AffinityVolume],
+    *,
+    micro_crack_bridge: bool = False,
+    h3_max_gap_vx: float = 5.5,
+    h3_min_normal_dot: float = 0.96,
+    h3_max_coplanar_vx: float = 0.85,
+    h3_max_embed_dist: float = 0.70,
+    h3_min_step_aff: float = 0.85,
+    h3_min_bridge_pairs: int = 6,
+) -> Dict[str, Any]:
+    """Save extracted cube atomically, optionally applying H3 intra-cube micro-crack bridging."""
+    if not micro_crack_bridge or aff_vol is None or int(cmeta.get("n_fragments", 0)) <= 1:
+        save_cube_fragments(cpath, cmeta, arrays)
+        return cmeta
+
+    import os
+
+    bridge_cube_npz = _import_bridge_cube_npz()
+    raw_tmp = cpath.with_name(cpath.stem + ".h3raw.npz")
+    out_tmp = cpath.with_name(cpath.stem + ".h3out.npz")
+    try:
+        save_cube_fragments(raw_tmp, cmeta, arrays)
+        h3_stats = bridge_cube_npz(
+            raw_tmp,
+            out_tmp,
+            aff_vol,
+            max_gap_vx=float(h3_max_gap_vx),
+            min_normal_dot=float(h3_min_normal_dot),
+            max_coplanar_vx=float(h3_max_coplanar_vx),
+            max_embed_dist=float(h3_max_embed_dist),
+            min_step_aff=float(h3_min_step_aff),
+            min_bridge_pairs=int(h3_min_bridge_pairs),
+        )
+        os.replace(out_tmp, cpath)
+    finally:
+        for p_tmp in (raw_tmp, out_tmp):
+            if p_tmp.exists():
+                try:
+                    p_tmp.unlink()
+                except OSError:
+                    pass
+
+    out_meta = dict(cmeta)
+    out_meta["n_fragments"] = int(h3_stats["n_out"])
+    out_meta["h3_bridge_stats"] = h3_stats
+    out_meta["elapsed_s"] = round(float(cmeta.get("elapsed_s", 0.0)) + float(h3_stats.get("elapsed_s", 0.0)), 3)
+    return out_meta
+
+
 def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
     """Worker entrypoint for multi-process cube extraction."""
     n_threads = job.get("numba_threads")
@@ -2267,7 +2335,19 @@ def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             n_threads=cpp_threads,
             **aff_kwargs,
         )
-        save_cube_fragments(cpath, cmeta, arrays)
+        cmeta = _save_cube_with_optional_h3(
+            cpath,
+            cmeta,
+            arrays,
+            aff_vol,
+            micro_crack_bridge=bool(job.get("micro_crack_bridge", False)),
+            h3_max_gap_vx=float(job.get("h3_max_gap_vx", 5.5)),
+            h3_min_normal_dot=float(job.get("h3_min_normal_dot", 0.96)),
+            h3_max_coplanar_vx=float(job.get("h3_max_coplanar_vx", 0.85)),
+            h3_max_embed_dist=float(job.get("h3_max_embed_dist", 0.70)),
+            h3_min_step_aff=float(job.get("h3_min_step_aff", 0.85)),
+            h3_min_bridge_pairs=int(job.get("h3_min_bridge_pairs", 6)),
+        )
     return {
         "cube_id": [cz, cy, cx],
         "file": job["rel_file"],
@@ -2275,6 +2355,7 @@ def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
         "n_splits": cmeta.get("n_splits", 0),
         "n_micro_patches": cmeta.get("n_micro_patches", 0),
         "n_cannot_link": len(cmeta.get("cannot_link_pairs", [])),
+        "h3_merges": int(cmeta.get("h3_bridge_stats", {}).get("n_merges", 0)),
         "elapsed_s": cmeta.get("elapsed_s", 0.0),
     }
 
@@ -2327,6 +2408,13 @@ def extract_volume_cubes(
     aff_min_cc: float = 0.55,
     aff_min_sp: float = 0.65,
     aff_boost: float = 0.95,
+    micro_crack_bridge: bool = False,
+    h3_max_gap_vx: float = 5.5,
+    h3_min_normal_dot: float = 0.96,
+    h3_max_coplanar_vx: float = 0.85,
+    h3_max_embed_dist: float = 0.70,
+    h3_min_step_aff: float = 0.85,
+    h3_min_bridge_pairs: int = 6,
     phase_zyx: Tuple[int, int, int] = (0, 0, 0),
     workers: int = 1,
     resume: bool = True,
@@ -2413,6 +2501,13 @@ def extract_volume_cubes(
                         "aff_min_cc": aff_min_cc,
                         "aff_min_sp": aff_min_sp,
                         "aff_boost": aff_boost,
+                        "micro_crack_bridge": micro_crack_bridge,
+                        "h3_max_gap_vx": h3_max_gap_vx,
+                        "h3_min_normal_dot": h3_min_normal_dot,
+                        "h3_max_coplanar_vx": h3_max_coplanar_vx,
+                        "h3_max_embed_dist": h3_max_embed_dist,
+                        "h3_min_step_aff": h3_min_step_aff,
+                        "h3_min_bridge_pairs": h3_min_bridge_pairs,
                     }
                 )
 
@@ -2515,7 +2610,19 @@ def extract_volume_cubes(
                     rescue_orphans=rescue_orphans,
                     **aff_kwargs,
                 )
-                save_cube_fragments(cpath, cmeta, arrays)
+                cmeta = _save_cube_with_optional_h3(
+                    cpath,
+                    cmeta,
+                    arrays,
+                    aff_vol,
+                    micro_crack_bridge=micro_crack_bridge,
+                    h3_max_gap_vx=h3_max_gap_vx,
+                    h3_min_normal_dot=h3_min_normal_dot,
+                    h3_max_coplanar_vx=h3_max_coplanar_vx,
+                    h3_max_embed_dist=h3_max_embed_dist,
+                    h3_min_step_aff=h3_min_step_aff,
+                    h3_min_bridge_pairs=h3_min_bridge_pairs,
+                )
 
             if cmeta["n_fragments"] > 0:
                 n_nonempty += 1
@@ -2570,6 +2677,13 @@ def extract_volume_cubes(
             "aff_min_cc": aff_min_cc,
             "aff_min_sp": aff_min_sp,
             "aff_boost": aff_boost,
+            "micro_crack_bridge": micro_crack_bridge,
+            "h3_max_gap_vx": h3_max_gap_vx,
+            "h3_min_normal_dot": h3_min_normal_dot,
+            "h3_max_coplanar_vx": h3_max_coplanar_vx,
+            "h3_max_embed_dist": h3_max_embed_dist,
+            "h3_min_step_aff": h3_min_step_aff,
+            "h3_min_bridge_pairs": h3_min_bridge_pairs,
         },
         "summary": {
             "n_cubes_total": n_total,
@@ -2608,6 +2722,13 @@ def main() -> None:
     ap.add_argument("--aff-min-cc", type=float, default=0.55, help="Min 2-vx embedding affinity for micro-block CC edges (default: 0.55)")
     ap.add_argument("--aff-min-sp", type=float, default=0.65, help="Min mean affinity for micro-block->640^3 super-patch seams (default: 0.65)")
     ap.add_argument("--aff-boost", type=float, default=0.95, help="Ultra-high affinity threshold allowing thinner seam contacts (default: 0.95)")
+    ap.add_argument("--micro-crack-bridge", action="store_true", help="H3: Intra-cube coplanar micro-crack bridging gated by 2-vx embed_aff (default: off)")
+    ap.add_argument("--h3-max-gap-vx", type=float, default=5.5, help="H3: Max 3D crack gap in vx (default: 5.5)")
+    ap.add_argument("--h3-min-normal-dot", type=float, default=0.96, help="H3: Min |n_p . n_q| across crack (default: 0.96)")
+    ap.add_argument("--h3-max-coplanar-vx", type=float, default=0.85, help="H3: Max normal-plane offset across crack in vx (default: 0.85)")
+    ap.add_argument("--h3-max-embed-dist", type=float, default=0.70, help="H3: Max 2-vx path embed distance (default: 0.70)")
+    ap.add_argument("--h3-min-step-aff", type=float, default=0.85, help="H3: Min per-step 2-vx affinity along crack path (default: 0.85)")
+    ap.add_argument("--h3-min-bridge-pairs", type=int, default=6, help="H3: Min spatially distinct crack pairs (default: 6)")
     ap.add_argument("--phase-zyx", type=str, default="0,0,0", help="Optional comma-separated Z,Y,X cube-lattice phase offset mod cube_size (e.g. 0,0,384)")
     ap.add_argument("--jobs", "--workers", dest="workers", type=int, default=1, help="Parallel cube worker processes (default: 1; auto-divides Numba threads per worker)")
     ap.add_argument("--no-resume", action="store_true", help="Re-extract existing cube files")
@@ -2639,6 +2760,13 @@ def main() -> None:
         aff_min_cc=args.aff_min_cc,
         aff_min_sp=args.aff_min_sp,
         aff_boost=args.aff_boost,
+        micro_crack_bridge=args.micro_crack_bridge,
+        h3_max_gap_vx=args.h3_max_gap_vx,
+        h3_min_normal_dot=args.h3_min_normal_dot,
+        h3_max_coplanar_vx=args.h3_max_coplanar_vx,
+        h3_max_embed_dist=args.h3_max_embed_dist,
+        h3_min_step_aff=args.h3_min_step_aff,
+        h3_min_bridge_pairs=args.h3_min_bridge_pairs,
         phase_zyx=(phase_parts[0], phase_parts[1], phase_parts[2]),
         workers=args.workers,
         resume=not args.no_resume,

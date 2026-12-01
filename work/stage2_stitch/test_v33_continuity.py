@@ -409,6 +409,78 @@ class TestStage2V33Continuity(unittest.TestCase):
             self.assertTrue(np.all(np.abs(pa - mid[None, :]) <= 44.0 + 1e-2))
             self.assertTrue(np.all(np.abs(pb - mid[None, :]) <= 44.0 + 1e-2))
 
+    def test_extract_fragments_micro_crack_bridge_h3_optin(self):
+        """Verify opt-in `--micro-crack-bridge` (H3) wired into `extract_fragments.py`
+        bridges a coplanar 4-vx intra-cube crack when affinity is high while keeping
+        parallel adjacent wraps strictly separate, and stays OFF by default."""
+        import extract_fragments as ef
+        from io_utils import OFFSETS_13_ZYX
+
+        D, H, W = 64, 64, 64
+        band = np.zeros((D, H, W), dtype=np.uint8)
+        nrm = np.zeros((3, D, H, W), dtype=np.int8)
+        nrm[1] = 127  # +Y normal (XYZ channel order: ch0=X, ch1=Y, ch2=Z)
+
+        # Sheet 1 at y=24 with a 4-vx in-plane crack at x in [29, 32] (gap=4 vx)
+        yy = np.arange(H, dtype=np.float32)[None, :, None]
+        s1_prof = np.clip(np.rint(240.0 * np.exp(-0.5 * ((yy - 24.0) / 1.2) ** 2)), 0, 255).astype(np.uint8)
+        s2_prof = np.clip(np.rint(240.0 * np.exp(-0.5 * ((yy - 32.0) / 1.2) ** 2)), 0, 255).astype(np.uint8)
+        band[8:56, :, 6:29] = np.maximum(band[8:56, :, 6:29], s1_prof)
+        band[8:56, :, 33:58] = np.maximum(band[8:56, :, 33:58], s1_prof)
+        # Parallel adjacent wrap at y=32 (8 vx normal offset, unbroken)
+        band[8:56, :, 6:58] = np.maximum(band[8:56, :, 6:58], s2_prof)
+
+        # 2-vx 13-dir affinity volume: high (250/255) for tangent steps (dy==0), low (20/255) across normal (dy!=0)
+        aff = np.full((13, D // 2, H // 2, W // 2), 250, dtype=np.uint8)
+        for k, (dz, dy, dx) in enumerate(OFFSETS_13_ZYX):
+            if dy != 0:
+                aff[k] = 20
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            pred_p = td_p / "stage1.npz"
+            aff_p = td_p / "embed_aff.npz"
+            np.savez(
+                pred_p,
+                band=band,
+                normal=nrm,
+                meta_json=np.array(json.dumps({
+                    "origin_zyx": [0, 0, 0], "voxel_um": 9.362, "normal_axis_order": "xyz",
+                })),
+            )
+            np.savez(
+                aff_p,
+                affinity=aff,
+                meta_json=np.array(json.dumps({
+                    "origin_l0_zyx": [0, 0, 0], "scale": 2,
+                })),
+            )
+
+            # 1) Default (micro_crack_bridge=False): 3 fragments (left, right, adj_wrap)
+            out_off = td_p / "ext_off"
+            m_off = ef.extract_volume_cubes(
+                pred_p, out_off, cube_size=64, halo=0, min_voxels=100,
+                embed_affinity_path=aff_p, micro_crack_bridge=False,
+                workers=1, resume=False, verbose=False,
+            )
+            self.assertEqual(m_off["summary"]["n_fragments_total"], 3)
+
+            # 2) Opt-in (micro_crack_bridge=True): bridges coplanar crack -> 2 fragments, adj wrap untouched!
+            out_on = td_p / "ext_on"
+            m_on = ef.extract_volume_cubes(
+                pred_p, out_on, cube_size=64, halo=0, min_voxels=100,
+                embed_affinity_path=aff_p, micro_crack_bridge=True,
+                workers=1, resume=False, verbose=False,
+            )
+            self.assertEqual(m_on["summary"]["n_fragments_total"], 2)
+            # Zero stray temp files and h3_bridge_stats saved cleanly inside cube meta!
+            cfiles = list((out_on / "cubes").iterdir())
+            self.assertEqual(len(cfiles), 1)
+            with np.load(cfiles[0], allow_pickle=False) as d:
+                cmeta = json.loads(str(d["meta_json"]))
+            self.assertEqual(cmeta["n_fragments"], 2)
+            self.assertEqual(cmeta["h3_bridge_stats"]["n_merges"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

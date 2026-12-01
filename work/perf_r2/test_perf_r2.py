@@ -633,6 +633,134 @@ def test_live_wiring_fused_model_and_cli_roundtrip() -> dict:
     }
 
 
+def test_tta_equivariance_and_z_min_in_infer_fused() -> dict:
+    """Verify exact 3D dihedral TTA (mirror_x, rot90_4), --tta-z-min gating, and O(16) face_embed_cache safety."""
+    work_root = _THIS_DIR.parent
+    for sub in ("stage1_infer", "stage1b_embed", "v2_exp_tta"):
+        p = str(work_root / sub)
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    import infer_fused
+    from tiling import dynamic_fetch_bounds
+
+    # 1. Verify CLI parser accepts --tta and --tta-z-min
+    a_tta = infer_fused.parse_args([
+        "--bbox", "0", "64", "0", "64", "0", "64",
+        "--output", "/tmp/s1.zarr",
+        "--tta", "mirror_x",
+        "--tta-z-min", "10240",
+    ])
+    assert a_tta.tta == "mirror_x" and a_tta.tta_z_min == 10240
+
+    # 2. Analytically dihedral-equivariant model: band = f(ct), normal = normalized finite-diff grad(ct) in XYZ
+    class _EquivGradientModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.n_forward_calls = 0
+
+        def forward(self, ct_in):
+            self.n_forward_calls += 1
+            x = ct_in.float()  # (B, D, H, W)
+            band = (x / 255.0) * 4.0 - 1.0
+            # Central finite differences along X (dim=-1), Y (dim=-2), Z (dim=-3)
+            gx = torch.zeros_like(x)
+            gy = torch.zeros_like(x)
+            gz = torch.zeros_like(x)
+            gx[..., 1:-1] = 0.5 * (x[..., 2:] - x[..., :-2])
+            gx[..., 0] = x[..., 1] - x[..., 0]
+            gx[..., -1] = x[..., -1] - x[..., -2]
+            gy[:, :, 1:-1, :] = 0.5 * (x[:, :, 2:, :] - x[:, :, :-2, :])
+            gy[:, :, 0, :] = x[:, :, 1, :] - x[:, :, 0, :]
+            gy[:, :, -1, :] = x[:, :, -1, :] - x[:, :, -2, :]
+            gz[:, 1:-1, :, :] = 0.5 * (x[:, 2:, :, :] - x[:, :-2, :, :])
+            gz[:, 0, :, :] = x[:, 1, :, :] - x[:, 0, :, :]
+            gz[:, -1, :, :] = x[:, -1, :, :] - x[:, -2, :, :]
+            nrm = torch.stack((gx, gy, gz), dim=1)
+            nrm = nrm / nrm.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            # Embedding at /2 res
+            x2 = x[:, ::2, ::2, ::2] / 255.0
+            emb = torch.zeros((x.shape[0], 16, x2.shape[1], x2.shape[2], x2.shape[3]), dtype=torch.float32)
+            emb[:, 0] = x2 * 2.0
+            return band[:, None], nrm, emb
+
+    class _CaptureS1Writer:
+        def __init__(self, shape_zyx):
+            self.band = np.zeros(shape_zyx, dtype=np.uint8)
+            self.normal = np.zeros((3, *shape_zyx), dtype=np.int8)
+
+        def clear_macro_tile(self, _bbox):
+            pass
+
+        def write_strip(self, cz0, cz1, _my0, _my1, _mx0, _mx1, band_u8, normal_i8, _mask_u8):
+            if band_u8 is not None:
+                self.band[cz0:cz1] = band_u8
+            if normal_i8 is not None:
+                self.normal[:, cz0:cz1] = normal_i8
+
+        def close(self):
+            pass
+
+    vol_shape = (128, 128, 128)
+    mt = (0, 128, 0, 128, 0, 128)
+    zz, yy, xx = np.meshgrid(np.arange(128), np.arange(128), np.arange(128), indexing="ij")
+    ct_vol = np.clip(np.rint(30.0 + 0.9 * xx + 0.5 * yy + 0.3 * zz), 10, 245).astype(np.uint8)
+    fb, axes = dynamic_fetch_bounds(mt, vol_shape, tile_size=128, stride=96, border_crop=4)
+
+    def _run_mode(modes, tta_z_min=-1, fc_dir=None):
+        m = _EquivGradientModel().eval()
+        w = _CaptureS1Writer(vol_shape)
+        fcw = (
+            FaceEmbedCacheWriter(fc_dir, bbox_origin_zyx=(0, 0, 0), cube_size=64, stride=96, tile_size=128, half_width_l0=16)
+            if fc_dir is not None
+            else None
+        )
+        infer_fused.process_macro_tile_fused(
+            macro_bbox=mt, fetch_bbox=fb, tile_axes=axes, ct_block=ct_vol, vol_shape=vol_shape,
+            model=m, s1_writer=w, aff_writer=None, device=torch.device("cpu"),
+            tile_size=128, stride=96, border_crop=4, chunk_z=128, batch_size=2,
+            ct_threshold=5, normal_min_band=10, band_gate=10, sigma=1.0,
+            min_fg_voxels=8, use_bf16=False, accum_device_mode="cpu",
+            face_cache_writer=fcw, tta_modes=modes, tta_z_min=tta_z_min,
+        )
+        fc_tiles = fcw.flush()["n_tiles_saved"] if fcw is not None else 0
+        return w.band, w.normal, m.n_forward_calls, fc_tiles
+
+    with tempfile.TemporaryDirectory(prefix="tta_test_") as tmp:
+        td = Path(tmp)
+        b_id, n_id, calls_id, fc_id = _run_mode(("id",), fc_dir=td / "fc_id")
+        b_mx, n_mx, calls_mx, fc_mx = _run_mode(("id", "flip_x"), fc_dir=td / "fc_mx")
+        b_r4, n_r4, calls_r4, fc_r4 = _run_mode(("id", "rot90_xy", "flip_xy", "rot270_xy"), fc_dir=td / "fc_r4")
+        # Selective --tta-z-min=10240 should skip extra views on Z=[0,128) -> exactly 1 forward call!
+        b_zm, n_zm, calls_zm, _ = _run_mode(("id", "flip_x"), tta_z_min=10240)
+
+    assert calls_id == 1 and calls_mx == 2 and calls_r4 == 4 and calls_zm == 1
+    assert fc_id == fc_mx == fc_r4, f"Face cache should capture strictly canonical id view: {fc_id}/{fc_mx}/{fc_r4}"
+    assert np.array_equal(b_id, b_zm) and np.array_equal(n_id, n_zm)
+
+    # Interior check [4:124, 4:124, 4:124] for exact dihedral equivariance (band & sign-invariant normals)
+    sl = (slice(4, 124), slice(4, 124), slice(4, 124))
+    max_b_mx = int(np.abs(b_id[sl].astype(np.int16) - b_mx[sl].astype(np.int16)).max())
+    max_b_r4 = int(np.abs(b_id[sl].astype(np.int16) - b_r4[sl].astype(np.int16)).max())
+    assert max_b_mx <= 1 and max_b_r4 <= 1, f"Band TTA equivariance mismatch: {max_b_mx}, {max_b_r4}"
+
+    def _min_abs_cos(na, nb):
+        a = na[:, 4:124, 4:124, 4:124].astype(np.float32) / 127.0
+        b = nb[:, 4:124, 4:124, 4:124].astype(np.float32) / 127.0
+        dots = np.abs(np.sum(a * b, axis=0)) / np.maximum(np.linalg.norm(a, axis=0) * np.linalg.norm(b, axis=0), 1e-6)
+        return float(dots.min())
+
+    cos_mx = _min_abs_cos(n_id, n_mx)
+    cos_r4 = _min_abs_cos(n_id, n_r4)
+    assert cos_mx >= 0.999 and cos_r4 >= 0.999, f"Normal TTA equivariance mismatch: {cos_mx}, {cos_r4}"
+    return {
+        "calls_id_mx_r4_zmin": [calls_id, calls_mx, calls_r4, calls_zm],
+        "max_band_diff_mx_r4": [max_b_mx, max_b_r4],
+        "min_norm_cos_mx_r4": [round(cos_mx, 6), round(cos_r4, 6)],
+        "face_cache_tiles_invariant": fc_id,
+    }
+
+
 def main() -> int:
     t0 = time.perf_counter()
     tests = [
@@ -641,6 +769,7 @@ def main() -> int:
         ("3_roi_iter_and_patch", test_roi_iter_lattice_snapping_and_incremental_patch),
         ("4_hopper_analysis_and_cl3d", test_hopper_atlas_large_analysis_and_cl3d_parity),
         ("5_live_wiring_cli_roundtrip", test_live_wiring_fused_model_and_cli_roundtrip),
+        ("6_tta_equivariance_and_z_min", test_tta_equivariance_and_z_min_in_infer_fused),
     ]
     summary = {}
     for name, fn in tests:
