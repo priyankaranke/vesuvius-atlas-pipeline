@@ -1,0 +1,1649 @@
+{
+  "generated_utc": "2026-12-01T07:20:09Z",
+  "total_elapsed_s": 590.62,
+  "stage1_total": {
+    "ct_mask_Mvx": 237565.81,
+    "band_ge35_Mvx": 84514.11,
+    "band_ge50_Mvx": 57529.89,
+    "band_weak_15_35_Mvx": 36927.32,
+    "band35_of_ct_pct": 35.58,
+    "weak_share_pct": 30.41,
+    "exp_cov_of_band35_pct": 34.21,
+    "exp_cov_of_ct_pct": 43.31
+  },
+  "radial_summary": [
+    {
+      "ring": 0,
+      "label": "0-20%R",
+      "ct_Mvx": 18814.5,
+      "band35_of_ct_pct": 35.69,
+      "weak_share_pct": 29.56,
+      "exp_cov_of_band35_pct": 32.02,
+      "exp_cov_of_ct_pct": 42.21
+    },
+    {
+      "ring": 1,
+      "label": "20-40%R",
+      "ct_Mvx": 52880.0,
+      "band35_of_ct_pct": 38.12,
+      "weak_share_pct": 29.07,
+      "exp_cov_of_band35_pct": 35.42,
+      "exp_cov_of_ct_pct": 47.22
+    },
+    {
+      "ring": 2,
+      "label": "40-60%R",
+      "ct_Mvx": 70689.9,
+      "band35_of_ct_pct": 37.75,
+      "weak_share_pct": 29.59,
+      "exp_cov_of_band35_pct": 35.47,
+      "exp_cov_of_ct_pct": 46.37
+    },
+    {
+      "ring": 3,
+      "label": "60-80%R",
+      "ct_Mvx": 62737.9,
+      "band35_of_ct_pct": 35.44,
+      "weak_share_pct": 31.1,
+      "exp_cov_of_band35_pct": 32.41,
+      "exp_cov_of_ct_pct": 40.87
+    },
+    {
+      "ring": 4,
+      "label": "80-100%R",
+      "ct_Mvx": 32443.6,
+      "band35_of_ct_pct": 26.88,
+      "weak_share_pct": 34.51,
+      "exp_cov_of_band35_pct": 33.82,
+      "exp_cov_of_ct_pct": 35.63
+    }
+  ],
+  "extract_total": {
+    "active_cubes": 1487,
+    "n_ridge_voxels": 31880448826,
+    "kept_core_vx": 20152491599,
+    "kept_total_vx": 25739179627,
+    "n_micro_patches": 42047243,
+    "n_splits": 6641802,
+    "n_cannot_link": 40414170,
+    "n_fragments": 2438522,
+    "total_area_mm2": 1553069.1061999972,
+    "bin_cnt": [
+      2100814,
+      140981,
+      77831,
+      57972,
+      27366,
+      19217,
+      14341
+    ],
+    "bin_area": [
+      274635.46609999985,
+      98179.56039999991,
+      108593.14199999999,
+      181464.0908000004,
+      192859.29760000002,
+      271681.4595000001,
+      425656.0897999996
+    ],
+    "face_cat_cnt": [
+      1157544,
+      98897,
+      1182081
+    ],
+    "face_cat_area": [
+      194217.10900000026,
+      17876.181999999997,
+      1340975.8152
+    ],
+    "n_self_stack": 2001132
+  },
+  "extract_params": {
+    "band_thr": 0.5,
+    "band_thr_low": 0.35,
+    "normal_angle_deg": 18.0,
+    "coplanar_thr": 0.7,
+    "micro_size": 96,
+    "min_face_contacts": 3,
+    "min_voxels": 600,
+    "core_bin_size": 2,
+    "strip_bin_size": 2,
+    "cannot_link_t_max": 42.0,
+    "cannot_link_min_hits": 12,
+    "cannot_link_min_frac": 0.03,
+    "rescue_orphans": true,
+    "embed_affinity_path": "/home/ubuntu/qual-reverse-eng/runs/pherc0211_full/embed_aff.zarr",
+    "aff_min_cc": 0.55,
+    "aff_min_sp": 0.65,
+    "aff_boost": 2.0
+  },
+  "cutoff_curve": [
+    {
+      "top_k": 100,
+      "area_cm2": 1598.47,
+      "pct_of_total": 10.29,
+      "min_sheet_mm2": 940.95
+    },
+    {
+      "top_k": 300,
+      "area_cm2": 2835.45,
+      "pct_of_total": 18.26,
+      "min_sheet_mm2": 434.91
+    },
+    {
+      "top_k": 600,
+      "area_cm2": 3809.2,
+      "pct_of_total": 24.53,
+      "min_sheet_mm2": 248.89
+    },
+    {
+      "top_k": 1200,
+      "area_cm2": 4927.03,
+      "pct_of_total": 31.72,
+      "min_sheet_mm2": 144.98
+    },
+    {
+      "top_k": 2400,
+      "area_cm2": 6211.31,
+      "pct_of_total": 39.99,
+      "min_sheet_mm2": 80.03
+    },
+    {
+      "top_k": 4000,
+      "area_cm2": 7206.13,
+      "pct_of_total": 46.4,
+      "min_sheet_mm2": 48.26
+    },
+    {
+      "top_k": 6000,
+      "area_cm2": 7971.55,
+      "pct_of_total": 51.33,
+      "min_sheet_mm2": 30.7
+    },
+    {
+      "top_k": 8396,
+      "area_cm2": 8569.71,
+      "pct_of_total": 55.18,
+      "min_sheet_mm2": 20.0
+    },
+    {
+      "top_k": 12000,
+      "area_cm2": 9142.91,
+      "pct_of_total": 58.87,
+      "min_sheet_mm2": 12.88
+    },
+    {
+      "top_k": 20000,
+      "area_cm2": 9903.05,
+      "pct_of_total": 63.76,
+      "min_sheet_mm2": 7.16
+    },
+    {
+      "top_k": 50000,
+      "area_cm2": 11147.74,
+      "pct_of_total": 71.78,
+      "min_sheet_mm2": 2.59
+    },
+    {
+      "top_k": 2133928,
+      "area_cm2": 15530.69,
+      "pct_of_total": 100.0,
+      "min_sheet_mm2": 0.02
+    }
+  ],
+  "cross_scroll": [
+    {
+      "label": "PHerc0211_full_v1",
+      "n_slabs_1280": 15.17,
+      "active_cubes": 1487,
+      "frags_total": 2438522,
+      "frags_per_cube": 1639.9,
+      "splits_per_cube": 4466.6,
+      "total_area_cm2": 15530.69,
+      "area_cm2_per_cube": 10.44,
+      "frag_area_mean_mm2": 0.637,
+      "frag_area_med_mm2": 0.107,
+      "frag_pct_area_lt1mm2": 24.01,
+      "frag_pct_area_lt5mm2": 42.68,
+      "frag_pct_area_ge5mm2": 57.32,
+      "feuilles_total": 2133928,
+      "ge20_count": 8396,
+      "ge20_cm2": 8569.71,
+      "ge20_pct_total": 55.18,
+      "ge50_count": 3874,
+      "ge50_cm2": 7144.26,
+      "ge50_pct_total": 46.0,
+      "ge100_count": 1901,
+      "ge100_cm2": 5767.32,
+      "ge500_count": 248,
+      "top1_cm2": 66.23,
+      "top1_cubes": 433,
+      "ge20_med_mm2": 45.63,
+      "n_exported": 1200,
+      "exported_per_slab": 79.1,
+      "exported_mesh_cm2": 4867.81,
+      "exported_pct_total": 31.72,
+      "top450_pct_total": 21.8,
+      "mm2_per_cube_exp_med": 12.17,
+      "accepted_seams": 327062,
+      "seams_per_cube": 219.9,
+      "seams_per_frag_pct": 13.41,
+      "uf_rej_pct_of_recip": 5.22,
+      "embed_scored": 247835,
+      "embed_rej": 7884
+    },
+    {
+      "label": "PHerc0211_cal_v32",
+      "n_slabs_1280": 1.0,
+      "active_cubes": 112,
+      "frags_total": 299355,
+      "frags_per_cube": 2672.8,
+      "splits_per_cube": 6135.1,
+      "total_area_cm2": 1397.48,
+      "area_cm2_per_cube": 12.48,
+      "frag_area_mean_mm2": 0.467,
+      "frag_area_med_mm2": 0.106,
+      "frag_pct_area_lt1mm2": 33.23,
+      "frag_pct_area_lt5mm2": 55.78,
+      "frag_pct_area_ge5mm2": 44.22,
+      "feuilles_total": 268939,
+      "ge20_count": 793,
+      "ge20_cm2": 522.51,
+      "ge20_pct_total": 37.39,
+      "ge50_count": 317,
+      "ge50_cm2": 378.1,
+      "ge50_pct_total": 27.06,
+      "ge100_count": 139,
+      "ge100_cm2": 254.91,
+      "ge500_count": 1,
+      "top1_cm2": 6.16,
+      "top1_cubes": 31,
+      "ge20_med_mm2": 38.64,
+      "n_exported": 600,
+      "exported_per_slab": 600.0,
+      "exported_mesh_cm2": 477.01,
+      "exported_pct_total": 34.23,
+      "top450_pct_total": 30.98,
+      "mm2_per_cube_exp_med": 9.52,
+      "accepted_seams": 31540,
+      "seams_per_cube": 281.6,
+      "seams_per_frag_pct": 10.54,
+      "uf_rej_pct_of_recip": 2.72,
+      "embed_scored": 12921,
+      "embed_rej": 526
+    },
+    {
+      "label": "PHerc0800_demo_v3",
+      "n_slabs_1280": 1.0,
+      "active_cubes": 166,
+      "frags_total": 111290,
+      "frags_per_cube": 670.4,
+      "splits_per_cube": 2207.0,
+      "total_area_cm2": 1643.02,
+      "area_cm2_per_cube": 9.9,
+      "frag_area_mean_mm2": 1.476,
+      "frag_area_med_mm2": 0.104,
+      "frag_pct_area_lt1mm2": 9.07,
+      "frag_pct_area_lt5mm2": 20.1,
+      "frag_pct_area_ge5mm2": 79.9,
+      "feuilles_total": 95394,
+      "ge20_count": 1385,
+      "ge20_cm2": 1265.35,
+      "ge20_pct_total": 77.01,
+      "ge50_count": 725,
+      "ge50_cm2": 1056.5,
+      "ge50_pct_total": 64.3,
+      "ge100_count": 349,
+      "ge100_cm2": 792.99,
+      "ge500_count": 18,
+      "top1_cm2": 7.64,
+      "top1_cubes": 43,
+      "ge20_med_mm2": 52.28,
+      "n_exported": 450,
+      "exported_per_slab": 450.0,
+      "exported_mesh_cm2": 863.61,
+      "exported_pct_total": 53.75,
+      "top450_pct_total": 53.75,
+      "mm2_per_cube_exp_med": 14.47,
+      "accepted_seams": 17415,
+      "seams_per_cube": 104.9,
+      "seams_per_frag_pct": 15.65,
+      "uf_rej_pct_of_recip": 8.2,
+      "embed_scored": 0,
+      "embed_rej": 0
+    },
+    {
+      "label": "PHerc0257_demo_embed",
+      "n_slabs_1280": 4.5,
+      "active_cubes": 475,
+      "frags_total": 322084,
+      "frags_per_cube": 678.1,
+      "splits_per_cube": 1937.7,
+      "total_area_cm2": 4712.11,
+      "area_cm2_per_cube": 9.92,
+      "frag_area_mean_mm2": 1.463,
+      "frag_area_med_mm2": 0.105,
+      "frag_pct_area_lt1mm2": 9.05,
+      "frag_pct_area_lt5mm2": 23.59,
+      "frag_pct_area_ge5mm2": 76.41,
+      "feuilles_total": 261903,
+      "ge20_count": 4386,
+      "ge20_cm2": 3407.79,
+      "ge20_pct_total": 72.32,
+      "ge50_count": 2078,
+      "ge50_cm2": 2671.67,
+      "ge50_pct_total": 56.7,
+      "ge100_count": 964,
+      "ge100_cm2": 1890.11,
+      "ge500_count": 29,
+      "top1_cm2": 10.22,
+      "top1_cubes": 64,
+      "ge20_med_mm2": 47.73,
+      "n_exported": 600,
+      "exported_per_slab": 133.3,
+      "exported_mesh_cm2": 1403.7,
+      "exported_pct_total": 31.16,
+      "top450_pct_total": 26.4,
+      "mm2_per_cube_exp_med": 12.66,
+      "accepted_seams": 64022,
+      "seams_per_cube": 134.8,
+      "seams_per_frag_pct": 19.88,
+      "uf_rej_pct_of_recip": 8.7,
+      "embed_scored": 80919,
+      "embed_rej": 5615
+    }
+  ],
+  "studio_n_scored": 763,
+  "face_stitch_probe": {
+    "n_faces_probed": 60,
+    "totals": {
+      "n_frags_a_strip": 30333,
+      "n_frags_b_strip": 30101,
+      "aabb_pairs": 962428,
+      "mutual_nn_ge10": 146567,
+      "pass_geom": 19655,
+      "fail_only_min_voxels": 1014,
+      "fail_only_recall": 3618,
+      "fail_both_support": 13769,
+      "fail_dist_4to8_good_angle": 55326,
+      "fail_angle_080to090_good_dist": 888,
+      "fail_other_or_parallel": 52297,
+      "embed_scored": 4423,
+      "embed_vetoed": 199,
+      "embed_pass_1to1_kept": 10111,
+      "embed_pass_1toN_rescued": 1606,
+      "embed_pass_reciprocity_lost": 7739,
+      "missed_min_vx_pairs_mv30to119": 745,
+      "missed_dist4to8_mv_ge120": 8683,
+      "missed_angle080_mv_ge120": 5
+    },
+    "by_axis": {
+      "+Z": {
+        "n_frags_a_strip": 8960,
+        "n_frags_b_strip": 8655,
+        "aabb_pairs": 296167,
+        "mutual_nn_ge10": 42509,
+        "pass_geom": 5142,
+        "fail_only_min_voxels": 230,
+        "fail_only_recall": 1022,
+        "fail_both_support": 3777,
+        "fail_dist_4to8_good_angle": 16562,
+        "fail_angle_080to090_good_dist": 234,
+        "fail_other_or_parallel": 15542,
+        "embed_scored": 1372,
+        "embed_vetoed": 65,
+        "embed_pass_1to1_kept": 2577,
+        "embed_pass_1toN_rescued": 502,
+        "embed_pass_reciprocity_lost": 1998,
+        "missed_min_vx_pairs_mv30to119": 171,
+        "missed_dist4to8_mv_ge120": 2846,
+        "missed_angle080_mv_ge120": 1
+      },
+      "+Y": {
+        "n_frags_a_strip": 9803,
+        "n_frags_b_strip": 10010,
+        "aabb_pairs": 309545,
+        "mutual_nn_ge10": 48143,
+        "pass_geom": 6193,
+        "fail_only_min_voxels": 364,
+        "fail_only_recall": 1219,
+        "fail_both_support": 4712,
+        "fail_dist_4to8_good_angle": 18600,
+        "fail_angle_080to090_good_dist": 270,
+        "fail_other_or_parallel": 16785,
+        "embed_scored": 1281,
+        "embed_vetoed": 64,
+        "embed_pass_1to1_kept": 3167,
+        "embed_pass_1toN_rescued": 431,
+        "embed_pass_reciprocity_lost": 2531,
+        "missed_min_vx_pairs_mv30to119": 265,
+        "missed_dist4to8_mv_ge120": 2991,
+        "missed_angle080_mv_ge120": 2
+      },
+      "+X": {
+        "n_frags_a_strip": 11570,
+        "n_frags_b_strip": 11436,
+        "aabb_pairs": 356716,
+        "mutual_nn_ge10": 55915,
+        "pass_geom": 8320,
+        "fail_only_min_voxels": 420,
+        "fail_only_recall": 1377,
+        "fail_both_support": 5280,
+        "fail_dist_4to8_good_angle": 20164,
+        "fail_angle_080to090_good_dist": 384,
+        "fail_other_or_parallel": 19970,
+        "embed_scored": 1770,
+        "embed_vetoed": 70,
+        "embed_pass_1to1_kept": 4367,
+        "embed_pass_1toN_rescued": 673,
+        "embed_pass_reciprocity_lost": 3210,
+        "missed_min_vx_pairs_mv30to119": 309,
+        "missed_dist4to8_mv_ge120": 2846,
+        "missed_angle080_mv_ge120": 2
+      }
+    },
+    "elapsed_s": 68.67
+  },
+  "per_slab": [
+    {
+      "slab_idx": 0,
+      "z0": 0,
+      "z1": 1280,
+      "center_yx": [
+        3740.2,
+        3366.7
+      ],
+      "radius_vx": 4440.9,
+      "ct_mask_Mvx": 3835.07,
+      "band_ge35_Mvx": 392.18,
+      "band_ge50_Mvx": 31.84,
+      "band_weak_15_35_Mvx": 1214.84,
+      "band35_of_ct_pct": 10.23,
+      "weak_share_pct": 75.6,
+      "exp_cov_of_band35_pct": 0.0,
+      "exp_cov_of_ct_pct": 0.0,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 1.91,
+          "weak_share_pct": 94.66,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 4.45,
+          "weak_share_pct": 88.36,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 10.07,
+          "weak_share_pct": 80.46,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 22.26,
+          "weak_share_pct": 64.48,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 4.76,
+          "weak_share_pct": 60.86,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        }
+      ],
+      "active_cubes": 86,
+      "frags_per_cube": 76.7,
+      "splits_per_cube": 521.2,
+      "ridge_kept_pct": 13.83,
+      "trapped_area_pct": 44.94,
+      "lt120face_area_pct": 2.56,
+      "extract_cm2": 10.69,
+      "ge20_cm2": 0.97,
+      "ge50_cm2": 0.0,
+      "top1200_cm2": 0.0,
+      "top2400_cm2": 0.0,
+      "top4000_cm2": 0.0,
+      "max_feuille_cm2": 0.26,
+      "ge20_med_mm2": 23.8,
+      "n_ge20_centered": 4,
+      "n_top1200_touching": 0,
+      "studio_scored_sheets": 0,
+      "studio_ink_gt05_mm2": 0.0,
+      "studio_ink_density_pct": 0.0
+    },
+    {
+      "slab_idx": 1,
+      "z0": 1280,
+      "z1": 2560,
+      "center_yx": [
+        4741.0,
+        4377.7
+      ],
+      "radius_vx": 5371.7,
+      "ct_mask_Mvx": 10741.46,
+      "band_ge35_Mvx": 3649.65,
+      "band_ge50_Mvx": 2345.81,
+      "band_weak_15_35_Mvx": 1689.11,
+      "band35_of_ct_pct": 33.98,
+      "weak_share_pct": 31.64,
+      "exp_cov_of_band35_pct": 17.86,
+      "exp_cov_of_ct_pct": 23.88,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 38.48,
+          "weak_share_pct": 30.36,
+          "exp_cov_of_band35_pct": 10.41,
+          "exp_cov_of_ct_pct": 15.84
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 36.91,
+          "weak_share_pct": 31.36,
+          "exp_cov_of_band35_pct": 23.66,
+          "exp_cov_of_ct_pct": 34.07
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 31.81,
+          "weak_share_pct": 33.79,
+          "exp_cov_of_band35_pct": 4.49,
+          "exp_cov_of_ct_pct": 7.17
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 0.65,
+          "weak_share_pct": 94.68,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 0.04,
+          "weak_share_pct": 98.38,
+          "exp_cov_of_band35_pct": 0.0,
+          "exp_cov_of_ct_pct": 0.0
+        }
+      ],
+      "active_cubes": 95,
+      "frags_per_cube": 1579.2,
+      "splits_per_cube": 4387.1,
+      "ridge_kept_pct": 72.39,
+      "trapped_area_pct": 17.59,
+      "lt120face_area_pct": 1.62,
+      "extract_cm2": 671.37,
+      "ge20_cm2": 279.77,
+      "ge50_cm2": 215.49,
+      "top1200_cm2": 111.23,
+      "top2400_cm2": 166.69,
+      "top4000_cm2": 218.73,
+      "max_feuille_cm2": 39.4,
+      "ge20_med_mm2": 42.86,
+      "n_ge20_centered": 330,
+      "n_top1200_touching": 137,
+      "studio_scored_sheets": 13,
+      "studio_ink_gt05_mm2": 1210.35,
+      "studio_ink_density_pct": 13.7
+    },
+    {
+      "slab_idx": 2,
+      "z0": 2560,
+      "z1": 3840,
+      "center_yx": [
+        4680.6,
+        3945.6
+      ],
+      "radius_vx": 2785.5,
+      "ct_mask_Mvx": 16073.46,
+      "band_ge35_Mvx": 5722.93,
+      "band_ge50_Mvx": 3970.21,
+      "band_weak_15_35_Mvx": 2443.9,
+      "band35_of_ct_pct": 35.6,
+      "weak_share_pct": 29.92,
+      "exp_cov_of_band35_pct": 38.99,
+      "exp_cov_of_ct_pct": 51.18,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 36.47,
+          "weak_share_pct": 28.79,
+          "exp_cov_of_band35_pct": 35.66,
+          "exp_cov_of_ct_pct": 50.48
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 38.47,
+          "weak_share_pct": 28.68,
+          "exp_cov_of_band35_pct": 40.09,
+          "exp_cov_of_ct_pct": 56.49
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 36.24,
+          "weak_share_pct": 29.22,
+          "exp_cov_of_band35_pct": 42.86,
+          "exp_cov_of_ct_pct": 56.73
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 34.91,
+          "weak_share_pct": 30.32,
+          "exp_cov_of_band35_pct": 38.17,
+          "exp_cov_of_ct_pct": 48.56
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 29.35,
+          "weak_share_pct": 34.79,
+          "exp_cov_of_band35_pct": 28.22,
+          "exp_cov_of_ct_pct": 32.06
+        }
+      ],
+      "active_cubes": 95,
+      "frags_per_cube": 1455.1,
+      "splits_per_cube": 4126.1,
+      "ridge_kept_pct": 84.23,
+      "trapped_area_pct": 10.22,
+      "lt120face_area_pct": 0.93,
+      "extract_cm2": 1076.89,
+      "ge20_cm2": 668.1,
+      "ge50_cm2": 555.08,
+      "top1200_cm2": 364.31,
+      "top2400_cm2": 482.22,
+      "top4000_cm2": 559.18,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 48.14,
+      "n_ge20_centered": 711,
+      "n_top1200_touching": 271,
+      "studio_scored_sheets": 75,
+      "studio_ink_gt05_mm2": 4633.67,
+      "studio_ink_density_pct": 15.98
+    },
+    {
+      "slab_idx": 3,
+      "z0": 3840,
+      "z1": 5120,
+      "center_yx": [
+        4250.3,
+        3759.8
+      ],
+      "radius_vx": 2824.5,
+      "ct_mask_Mvx": 15013.88,
+      "band_ge35_Mvx": 5079.02,
+      "band_ge50_Mvx": 3550.27,
+      "band_weak_15_35_Mvx": 2316.91,
+      "band35_of_ct_pct": 33.83,
+      "weak_share_pct": 31.33,
+      "exp_cov_of_band35_pct": 56.84,
+      "exp_cov_of_ct_pct": 64.96,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 39.39,
+          "weak_share_pct": 28.14,
+          "exp_cov_of_band35_pct": 41.75,
+          "exp_cov_of_ct_pct": 56.77
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 36.94,
+          "weak_share_pct": 28.84,
+          "exp_cov_of_band35_pct": 62.29,
+          "exp_cov_of_ct_pct": 75.63
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 32.9,
+          "weak_share_pct": 31.77,
+          "exp_cov_of_band35_pct": 58.9,
+          "exp_cov_of_ct_pct": 67.58
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 32.51,
+          "weak_share_pct": 31.55,
+          "exp_cov_of_band35_pct": 60.03,
+          "exp_cov_of_ct_pct": 63.92
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 27.59,
+          "weak_share_pct": 39.39,
+          "exp_cov_of_band35_pct": 40.82,
+          "exp_cov_of_ct_pct": 40.02
+        }
+      ],
+      "active_cubes": 84,
+      "frags_per_cube": 1195.0,
+      "splits_per_cube": 3641.2,
+      "ridge_kept_pct": 86.82,
+      "trapped_area_pct": 7.76,
+      "lt120face_area_pct": 0.68,
+      "extract_cm2": 983.29,
+      "ge20_cm2": 703.52,
+      "ge50_cm2": 635.05,
+      "top1200_cm2": 495.22,
+      "top2400_cm2": 581.73,
+      "top4000_cm2": 636.75,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 58.08,
+      "n_ge20_centered": 504,
+      "n_top1200_touching": 365,
+      "studio_scored_sheets": 84,
+      "studio_ink_gt05_mm2": 6755.56,
+      "studio_ink_density_pct": 15.57
+    },
+    {
+      "slab_idx": 4,
+      "z0": 5120,
+      "z1": 6400,
+      "center_yx": [
+        4084.3,
+        3616.9
+      ],
+      "radius_vx": 2748.4,
+      "ct_mask_Mvx": 14056.05,
+      "band_ge35_Mvx": 4789.66,
+      "band_ge50_Mvx": 3400.58,
+      "band_weak_15_35_Mvx": 2098.62,
+      "band35_of_ct_pct": 34.08,
+      "weak_share_pct": 30.47,
+      "exp_cov_of_band35_pct": 61.62,
+      "exp_cov_of_ct_pct": 70.38,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 33.31,
+          "weak_share_pct": 27.01,
+          "exp_cov_of_band35_pct": 76.74,
+          "exp_cov_of_ct_pct": 87.7
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 36.53,
+          "weak_share_pct": 29.27,
+          "exp_cov_of_band35_pct": 63.27,
+          "exp_cov_of_ct_pct": 77.01
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 35.93,
+          "weak_share_pct": 30.82,
+          "exp_cov_of_band35_pct": 58.8,
+          "exp_cov_of_ct_pct": 69.42
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 31.31,
+          "weak_share_pct": 31.8,
+          "exp_cov_of_band35_pct": 59.45,
+          "exp_cov_of_ct_pct": 63.06
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 27.62,
+          "weak_share_pct": 33.07,
+          "exp_cov_of_band35_pct": 57.89,
+          "exp_cov_of_ct_pct": 56.57
+        }
+      ],
+      "active_cubes": 87,
+      "frags_per_cube": 965.0,
+      "splits_per_cube": 3120.9,
+      "ridge_kept_pct": 88.04,
+      "trapped_area_pct": 7.35,
+      "lt120face_area_pct": 0.63,
+      "extract_cm2": 938.19,
+      "ge20_cm2": 694.7,
+      "ge50_cm2": 633.61,
+      "top1200_cm2": 520.3,
+      "top2400_cm2": 585.93,
+      "top4000_cm2": 635.27,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 53.23,
+      "n_ge20_centered": 407,
+      "n_top1200_touching": 379,
+      "studio_scored_sheets": 60,
+      "studio_ink_gt05_mm2": 7259.28,
+      "studio_ink_density_pct": 15.45
+    },
+    {
+      "slab_idx": 5,
+      "z0": 6400,
+      "z1": 7680,
+      "center_yx": [
+        3978.2,
+        3443.1
+      ],
+      "radius_vx": 2620.5,
+      "ct_mask_Mvx": 12881.73,
+      "band_ge35_Mvx": 4200.85,
+      "band_ge50_Mvx": 3075.72,
+      "band_weak_15_35_Mvx": 1794.01,
+      "band35_of_ct_pct": 32.61,
+      "weak_share_pct": 29.93,
+      "exp_cov_of_band35_pct": 75.5,
+      "exp_cov_of_ct_pct": 79.28,
+      "ext_cov_of_band35_pct": 99.8,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 33.03,
+          "weak_share_pct": 25.71,
+          "exp_cov_of_band35_pct": 86.94,
+          "exp_cov_of_ct_pct": 93.92
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 35.07,
+          "weak_share_pct": 28.4,
+          "exp_cov_of_band35_pct": 79.57,
+          "exp_cov_of_ct_pct": 87.95
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 33.42,
+          "weak_share_pct": 30.89,
+          "exp_cov_of_band35_pct": 74.73,
+          "exp_cov_of_ct_pct": 78.63
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 29.97,
+          "weak_share_pct": 30.63,
+          "exp_cov_of_band35_pct": 71.68,
+          "exp_cov_of_ct_pct": 72.01
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 28.68,
+          "weak_share_pct": 32.72,
+          "exp_cov_of_band35_pct": 63.47,
+          "exp_cov_of_ct_pct": 62.56
+        }
+      ],
+      "active_cubes": 81,
+      "frags_per_cube": 581.6,
+      "splits_per_cube": 2225.0,
+      "ridge_kept_pct": 93.18,
+      "trapped_area_pct": 4.45,
+      "lt120face_area_pct": 0.37,
+      "extract_cm2": 857.55,
+      "ge20_cm2": 708.9,
+      "ge50_cm2": 665.8,
+      "top1200_cm2": 579.72,
+      "top2400_cm2": 624.58,
+      "top4000_cm2": 666.75,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 68.3,
+      "n_ge20_centered": 360,
+      "n_top1200_touching": 338,
+      "studio_scored_sheets": 63,
+      "studio_ink_gt05_mm2": 8330.2,
+      "studio_ink_density_pct": 15.78
+    },
+    {
+      "slab_idx": 6,
+      "z0": 7680,
+      "z1": 8960,
+      "center_yx": [
+        3838.4,
+        3394.2
+      ],
+      "radius_vx": 2620.5,
+      "ct_mask_Mvx": 12710.22,
+      "band_ge35_Mvx": 4058.05,
+      "band_ge50_Mvx": 3021.44,
+      "band_weak_15_35_Mvx": 1628.44,
+      "band35_of_ct_pct": 31.93,
+      "weak_share_pct": 28.64,
+      "exp_cov_of_band35_pct": 77.93,
+      "exp_cov_of_ct_pct": 82.2,
+      "ext_cov_of_band35_pct": 99.88,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 28.32,
+          "weak_share_pct": 26.61,
+          "exp_cov_of_band35_pct": 86.37,
+          "exp_cov_of_ct_pct": 89.81
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 34.8,
+          "weak_share_pct": 26.86,
+          "exp_cov_of_band35_pct": 85.01,
+          "exp_cov_of_ct_pct": 94.47
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 31.67,
+          "weak_share_pct": 29.12,
+          "exp_cov_of_band35_pct": 79.53,
+          "exp_cov_of_ct_pct": 81.33
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 31.71,
+          "weak_share_pct": 29.91,
+          "exp_cov_of_band35_pct": 68.72,
+          "exp_cov_of_ct_pct": 73.47
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 29.29,
+          "weak_share_pct": 30.85,
+          "exp_cov_of_band35_pct": 62.59,
+          "exp_cov_of_ct_pct": 64.73
+        }
+      ],
+      "active_cubes": 76,
+      "frags_per_cube": 561.9,
+      "splits_per_cube": 2219.6,
+      "ridge_kept_pct": 94.1,
+      "trapped_area_pct": 4.07,
+      "lt120face_area_pct": 0.34,
+      "extract_cm2": 843.3,
+      "ge20_cm2": 706.08,
+      "ge50_cm2": 658.49,
+      "top1200_cm2": 575.52,
+      "top2400_cm2": 626.95,
+      "top4000_cm2": 660.08,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 66.64,
+      "n_ge20_centered": 366,
+      "n_top1200_touching": 349,
+      "studio_scored_sheets": 75,
+      "studio_ink_gt05_mm2": 8211.06,
+      "studio_ink_density_pct": 15.5
+    },
+    {
+      "slab_idx": 7,
+      "z0": 8960,
+      "z1": 10240,
+      "center_yx": [
+        3587.7,
+        3427.3
+      ],
+      "radius_vx": 2642.5,
+      "ct_mask_Mvx": 12348.9,
+      "band_ge35_Mvx": 3939.65,
+      "band_ge50_Mvx": 2926.37,
+      "band_weak_15_35_Mvx": 1599.07,
+      "band35_of_ct_pct": 31.9,
+      "weak_share_pct": 28.87,
+      "exp_cov_of_band35_pct": 74.96,
+      "exp_cov_of_ct_pct": 80.43,
+      "ext_cov_of_band35_pct": 99.84,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 29.58,
+          "weak_share_pct": 28.01,
+          "exp_cov_of_band35_pct": 77.96,
+          "exp_cov_of_ct_pct": 84.77
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 35.41,
+          "weak_share_pct": 27.4,
+          "exp_cov_of_band35_pct": 76.6,
+          "exp_cov_of_ct_pct": 89.72
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 31.31,
+          "weak_share_pct": 29.33,
+          "exp_cov_of_band35_pct": 75.9,
+          "exp_cov_of_ct_pct": 79.5
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 31.34,
+          "weak_share_pct": 29.8,
+          "exp_cov_of_band35_pct": 73.15,
+          "exp_cov_of_ct_pct": 74.94
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 27.29,
+          "weak_share_pct": 31.08,
+          "exp_cov_of_band35_pct": 65.21,
+          "exp_cov_of_ct_pct": 63.05
+        }
+      ],
+      "active_cubes": 77,
+      "frags_per_cube": 608.9,
+      "splits_per_cube": 2394.0,
+      "ridge_kept_pct": 93.44,
+      "trapped_area_pct": 4.4,
+      "lt120face_area_pct": 0.33,
+      "extract_cm2": 825.03,
+      "ge20_cm2": 673.32,
+      "ge50_cm2": 618.27,
+      "top1200_cm2": 526.5,
+      "top2400_cm2": 578.71,
+      "top4000_cm2": 620.4,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 55.63,
+      "n_ge20_centered": 387,
+      "n_top1200_touching": 313,
+      "studio_scored_sheets": 85,
+      "studio_ink_gt05_mm2": 7378.7,
+      "studio_ink_density_pct": 15.39
+    },
+    {
+      "slab_idx": 8,
+      "z0": 10240,
+      "z1": 11520,
+      "center_yx": [
+        3206.4,
+        3646.2
+      ],
+      "radius_vx": 2808.2,
+      "ct_mask_Mvx": 14751.63,
+      "band_ge35_Mvx": 5217.28,
+      "band_ge50_Mvx": 3636.53,
+      "band_weak_15_35_Mvx": 2227.06,
+      "band35_of_ct_pct": 35.37,
+      "weak_share_pct": 29.92,
+      "exp_cov_of_band35_pct": 45.41,
+      "exp_cov_of_ct_pct": 58.5,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 35.82,
+          "weak_share_pct": 27.73,
+          "exp_cov_of_band35_pct": 53.81,
+          "exp_cov_of_ct_pct": 68.23
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 39.69,
+          "weak_share_pct": 28.7,
+          "exp_cov_of_band35_pct": 42.24,
+          "exp_cov_of_ct_pct": 60.46
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 35.23,
+          "weak_share_pct": 30.12,
+          "exp_cov_of_band35_pct": 43.41,
+          "exp_cov_of_ct_pct": 56.81
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 33.31,
+          "weak_share_pct": 31.18,
+          "exp_cov_of_band35_pct": 48.98,
+          "exp_cov_of_ct_pct": 58.45
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 28.55,
+          "weak_share_pct": 32.47,
+          "exp_cov_of_band35_pct": 47.9,
+          "exp_cov_of_ct_pct": 51.12
+        }
+      ],
+      "active_cubes": 96,
+      "frags_per_cube": 1366.8,
+      "splits_per_cube": 3835.9,
+      "ridge_kept_pct": 84.63,
+      "trapped_area_pct": 9.99,
+      "lt120face_area_pct": 0.9,
+      "extract_cm2": 1028.1,
+      "ge20_cm2": 630.5,
+      "ge50_cm2": 520.85,
+      "top1200_cm2": 376.05,
+      "top2400_cm2": 450.16,
+      "top4000_cm2": 526.04,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 40.83,
+      "n_ge20_centered": 584,
+      "n_top1200_touching": 326,
+      "studio_scored_sheets": 38,
+      "studio_ink_gt05_mm2": 5024.14,
+      "studio_ink_density_pct": 16.52
+    },
+    {
+      "slab_idx": 9,
+      "z0": 11520,
+      "z1": 12800,
+      "center_yx": [
+        3077.3,
+        4006.1
+      ],
+      "radius_vx": 2891.4,
+      "ct_mask_Mvx": 20508.89,
+      "band_ge35_Mvx": 7904.24,
+      "band_ge50_Mvx": 5219.86,
+      "band_weak_15_35_Mvx": 3227.99,
+      "band35_of_ct_pct": 38.54,
+      "weak_share_pct": 29.0,
+      "exp_cov_of_band35_pct": 19.17,
+      "exp_cov_of_ct_pct": 28.52,
+      "ext_cov_of_band35_pct": 98.38,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 43.14,
+          "weak_share_pct": 27.8,
+          "exp_cov_of_band35_pct": 1.47,
+          "exp_cov_of_ct_pct": 3.23
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 44.87,
+          "weak_share_pct": 26.84,
+          "exp_cov_of_band35_pct": 6.16,
+          "exp_cov_of_ct_pct": 11.61
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 40.59,
+          "weak_share_pct": 28.14,
+          "exp_cov_of_band35_pct": 18.95,
+          "exp_cov_of_ct_pct": 29.08
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 34.75,
+          "weak_share_pct": 30.16,
+          "exp_cov_of_band35_pct": 31.35,
+          "exp_cov_of_ct_pct": 41.25
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 29.61,
+          "weak_share_pct": 34.29,
+          "exp_cov_of_band35_pct": 31.55,
+          "exp_cov_of_ct_pct": 37.62
+        }
+      ],
+      "active_cubes": 112,
+      "frags_per_cube": 2665.1,
+      "splits_per_cube": 6550.4,
+      "ridge_kept_pct": 75.48,
+      "trapped_area_pct": 17.12,
+      "lt120face_area_pct": 1.64,
+      "extract_cm2": 1396.64,
+      "ge20_cm2": 557.61,
+      "ge50_cm2": 436.12,
+      "top1200_cm2": 247.58,
+      "top2400_cm2": 359.71,
+      "top4000_cm2": 440.44,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 44.95,
+      "n_ge20_centered": 725,
+      "n_top1200_touching": 190,
+      "studio_scored_sheets": 62,
+      "studio_ink_gt05_mm2": 3035.19,
+      "studio_ink_density_pct": 17.07
+    },
+    {
+      "slab_idx": 10,
+      "z0": 12800,
+      "z1": 14080,
+      "center_yx": [
+        3205.6,
+        4147.5
+      ],
+      "radius_vx": 2833.8,
+      "ct_mask_Mvx": 24831.07,
+      "band_ge35_Mvx": 9574.31,
+      "band_ge50_Mvx": 6322.67,
+      "band_weak_15_35_Mvx": 3942.11,
+      "band35_of_ct_pct": 38.56,
+      "weak_share_pct": 29.17,
+      "exp_cov_of_band35_pct": 12.16,
+      "exp_cov_of_ct_pct": 19.16,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 34.15,
+          "weak_share_pct": 29.54,
+          "exp_cov_of_band35_pct": 10.04,
+          "exp_cov_of_ct_pct": 16.78
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 39.49,
+          "weak_share_pct": 28.07,
+          "exp_cov_of_band35_pct": 7.19,
+          "exp_cov_of_ct_pct": 13.39
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 43.93,
+          "weak_share_pct": 27.26,
+          "exp_cov_of_band35_pct": 9.18,
+          "exp_cov_of_ct_pct": 15.66
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 39.96,
+          "weak_share_pct": 28.76,
+          "exp_cov_of_band35_pct": 15.49,
+          "exp_cov_of_ct_pct": 23.83
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 29.7,
+          "weak_share_pct": 34.23,
+          "exp_cov_of_band35_pct": 16.23,
+          "exp_cov_of_ct_pct": 21.09
+        }
+      ],
+      "active_cubes": 133,
+      "frags_per_cube": 2783.1,
+      "splits_per_cube": 6902.7,
+      "ridge_kept_pct": 74.94,
+      "trapped_area_pct": 17.62,
+      "lt120face_area_pct": 1.72,
+      "extract_cm2": 1681.97,
+      "ge20_cm2": 630.97,
+      "ge50_cm2": 439.91,
+      "top1200_cm2": 183.29,
+      "top2400_cm2": 336.16,
+      "top4000_cm2": 448.84,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 39.72,
+      "n_ge20_centered": 962,
+      "n_top1200_touching": 217,
+      "studio_scored_sheets": 21,
+      "studio_ink_gt05_mm2": 2213.38,
+      "studio_ink_density_pct": 18.14
+    },
+    {
+      "slab_idx": 11,
+      "z0": 14080,
+      "z1": 15360,
+      "center_yx": [
+        3520.9,
+        3925.9
+      ],
+      "radius_vx": 2861.6,
+      "ct_mask_Mvx": 25884.52,
+      "band_ge35_Mvx": 10087.16,
+      "band_ge50_Mvx": 6700.89,
+      "band_weak_15_35_Mvx": 4229.44,
+      "band35_of_ct_pct": 38.97,
+      "weak_share_pct": 29.54,
+      "exp_cov_of_band35_pct": 15.38,
+      "exp_cov_of_ct_pct": 23.52,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 37.22,
+          "weak_share_pct": 28.88,
+          "exp_cov_of_band35_pct": 10.4,
+          "exp_cov_of_ct_pct": 19.09
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 40.69,
+          "weak_share_pct": 28.34,
+          "exp_cov_of_band35_pct": 10.78,
+          "exp_cov_of_ct_pct": 18.55
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 45.41,
+          "weak_share_pct": 27.15,
+          "exp_cov_of_band35_pct": 14.78,
+          "exp_cov_of_ct_pct": 23.57
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 40.28,
+          "weak_share_pct": 29.83,
+          "exp_cov_of_band35_pct": 14.54,
+          "exp_cov_of_ct_pct": 22.07
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 27.51,
+          "weak_share_pct": 34.88,
+          "exp_cov_of_band35_pct": 25.82,
+          "exp_cov_of_ct_pct": 30.98
+        }
+      ],
+      "active_cubes": 137,
+      "frags_per_cube": 2611.6,
+      "splits_per_cube": 6502.0,
+      "ridge_kept_pct": 76.56,
+      "trapped_area_pct": 16.33,
+      "lt120face_area_pct": 1.55,
+      "extract_cm2": 1750.19,
+      "ge20_cm2": 694.94,
+      "ge50_cm2": 497.84,
+      "top1200_cm2": 259.65,
+      "top2400_cm2": 383.51,
+      "top4000_cm2": 509.15,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 40.35,
+      "n_ge20_centered": 991,
+      "n_top1200_touching": 225,
+      "studio_scored_sheets": 52,
+      "studio_ink_gt05_mm2": 3575.62,
+      "studio_ink_density_pct": 17.64
+    },
+    {
+      "slab_idx": 12,
+      "z0": 15360,
+      "z1": 16640,
+      "center_yx": [
+        3866.1,
+        3639.5
+      ],
+      "radius_vx": 2820.0,
+      "ct_mask_Mvx": 24044.33,
+      "band_ge35_Mvx": 8816.08,
+      "band_ge50_Mvx": 5957.24,
+      "band_weak_15_35_Mvx": 3786.26,
+      "band35_of_ct_pct": 36.67,
+      "weak_share_pct": 30.04,
+      "exp_cov_of_band35_pct": 27.26,
+      "exp_cov_of_ct_pct": 37.23,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 41.31,
+          "weak_share_pct": 27.74,
+          "exp_cov_of_band35_pct": 16.27,
+          "exp_cov_of_ct_pct": 29.64
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 40.46,
+          "weak_share_pct": 28.41,
+          "exp_cov_of_band35_pct": 14.23,
+          "exp_cov_of_ct_pct": 24.13
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 41.32,
+          "weak_share_pct": 28.17,
+          "exp_cov_of_band35_pct": 26.37,
+          "exp_cov_of_ct_pct": 38.27
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 36.33,
+          "weak_share_pct": 31.01,
+          "exp_cov_of_band35_pct": 32.19,
+          "exp_cov_of_ct_pct": 41.57
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 24.78,
+          "weak_share_pct": 35.15,
+          "exp_cov_of_band35_pct": 40.47,
+          "exp_cov_of_ct_pct": 41.28
+        }
+      ],
+      "active_cubes": 129,
+      "frags_per_cube": 2151.4,
+      "splits_per_cube": 5647.5,
+      "ridge_kept_pct": 79.91,
+      "trapped_area_pct": 14.02,
+      "lt120face_area_pct": 1.28,
+      "extract_cm2": 1601.72,
+      "ge20_cm2": 801.09,
+      "ge50_cm2": 641.35,
+      "top1200_cm2": 397.93,
+      "top2400_cm2": 543.78,
+      "top4000_cm2": 648.63,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 44.54,
+      "n_ge20_centered": 943,
+      "n_top1200_touching": 279,
+      "studio_scored_sheets": 74,
+      "studio_ink_gt05_mm2": 4397.92,
+      "studio_ink_density_pct": 14.67
+    },
+    {
+      "slab_idx": 13,
+      "z0": 16640,
+      "z1": 17920,
+      "center_yx": [
+        4397.3,
+        3429.9
+      ],
+      "radius_vx": 2660.6,
+      "ct_mask_Mvx": 19555.92,
+      "band_ge35_Mvx": 7440.83,
+      "band_ge50_Mvx": 4968.62,
+      "band_weak_15_35_Mvx": 3043.27,
+      "band35_of_ct_pct": 38.05,
+      "weak_share_pct": 29.03,
+      "exp_cov_of_band35_pct": 21.07,
+      "exp_cov_of_ct_pct": 31.06,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 40.52,
+          "weak_share_pct": 28.21,
+          "exp_cov_of_band35_pct": 10.8,
+          "exp_cov_of_ct_pct": 19.85
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 42.26,
+          "weak_share_pct": 26.87,
+          "exp_cov_of_band35_pct": 12.91,
+          "exp_cov_of_ct_pct": 23.81
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 41.52,
+          "weak_share_pct": 27.62,
+          "exp_cov_of_band35_pct": 22.57,
+          "exp_cov_of_ct_pct": 34.53
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 36.16,
+          "weak_share_pct": 30.28,
+          "exp_cov_of_band35_pct": 26.53,
+          "exp_cov_of_ct_pct": 35.52
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 29.44,
+          "weak_share_pct": 33.12,
+          "exp_cov_of_band35_pct": 21.37,
+          "exp_cov_of_ct_pct": 27.24
+        }
+      ],
+      "active_cubes": 116,
+      "frags_per_cube": 2286.2,
+      "splits_per_cube": 6208.1,
+      "ridge_kept_pct": 75.01,
+      "trapped_area_pct": 16.67,
+      "lt120face_area_pct": 1.49,
+      "extract_cm2": 1267.52,
+      "ge20_cm2": 562.41,
+      "ge50_cm2": 443.67,
+      "top1200_cm2": 244.36,
+      "top2400_cm2": 365.06,
+      "top4000_cm2": 449.93,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 45.75,
+      "n_ge20_centered": 695,
+      "n_top1200_touching": 195,
+      "studio_scored_sheets": 57,
+      "studio_ink_gt05_mm2": 1693.17,
+      "studio_ink_density_pct": 10.36
+    },
+    {
+      "slab_idx": 14,
+      "z0": 17920,
+      "z1": 19200,
+      "center_yx": [
+        4722.1,
+        3213.6
+      ],
+      "radius_vx": 2275.2,
+      "ct_mask_Mvx": 10134.03,
+      "band_ge35_Mvx": 3591.59,
+      "band_ge50_Mvx": 2372.32,
+      "band_weak_15_35_Mvx": 1655.48,
+      "band35_of_ct_pct": 35.44,
+      "weak_share_pct": 31.55,
+      "exp_cov_of_band35_pct": 9.15,
+      "exp_cov_of_ct_pct": 14.8,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 33.16,
+          "weak_share_pct": 32.06,
+          "exp_cov_of_band35_pct": 7.6,
+          "exp_cov_of_ct_pct": 12.38
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 36.83,
+          "weak_share_pct": 30.42,
+          "exp_cov_of_band35_pct": 8.78,
+          "exp_cov_of_ct_pct": 15.14
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 40.48,
+          "weak_share_pct": 29.43,
+          "exp_cov_of_band35_pct": 6.58,
+          "exp_cov_of_ct_pct": 11.97
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 32.93,
+          "weak_share_pct": 33.78,
+          "exp_cov_of_band35_pct": 10.65,
+          "exp_cov_of_ct_pct": 15.4
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 25.79,
+          "weak_share_pct": 35.4,
+          "exp_cov_of_band35_pct": 18.62,
+          "exp_cov_of_ct_pct": 22.98
+        }
+      ],
+      "active_cubes": 76,
+      "frags_per_cube": 1592.2,
+      "splits_per_cube": 4138.2,
+      "ridge_kept_pct": 75.8,
+      "trapped_area_pct": 16.02,
+      "lt120face_area_pct": 1.45,
+      "extract_cm2": 592.95,
+      "ge20_cm2": 254.81,
+      "ge50_cm2": 181.51,
+      "top1200_cm2": 45.15,
+      "top2400_cm2": 125.6,
+      "top4000_cm2": 184.74,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 42.92,
+      "n_ge20_centered": 425,
+      "n_top1200_touching": 53,
+      "studio_scored_sheets": 4,
+      "studio_ink_gt05_mm2": 225.41,
+      "studio_ink_density_pct": 8.48
+    },
+    {
+      "slab_idx": 15,
+      "z0": 19200,
+      "z1": 19416,
+      "center_yx": [
+        3775.5,
+        3033.9
+      ],
+      "radius_vx": 849.8,
+      "ct_mask_Mvx": 194.67,
+      "band_ge35_Mvx": 50.64,
+      "band_ge50_Mvx": 29.49,
+      "band_weak_15_35_Mvx": 30.81,
+      "band35_of_ct_pct": 26.01,
+      "weak_share_pct": 37.83,
+      "exp_cov_of_band35_pct": 4.62,
+      "exp_cov_of_ct_pct": 6.59,
+      "ext_cov_of_band35_pct": null,
+      "radial_rings": [
+        {
+          "ring": 0,
+          "band35_of_ct_pct": 39.75,
+          "weak_share_pct": 33.06,
+          "exp_cov_of_band35_pct": 2.93,
+          "exp_cov_of_ct_pct": 5.03
+        },
+        {
+          "ring": 1,
+          "band35_of_ct_pct": 28.97,
+          "weak_share_pct": 37.02,
+          "exp_cov_of_band35_pct": 4.63,
+          "exp_cov_of_ct_pct": 6.93
+        },
+        {
+          "ring": 2,
+          "band35_of_ct_pct": 25.43,
+          "weak_share_pct": 38.01,
+          "exp_cov_of_band35_pct": 2.54,
+          "exp_cov_of_ct_pct": 4.13
+        },
+        {
+          "ring": 3,
+          "band35_of_ct_pct": 19.1,
+          "weak_share_pct": 42.46,
+          "exp_cov_of_band35_pct": 6.91,
+          "exp_cov_of_ct_pct": 7.78
+        },
+        {
+          "ring": 4,
+          "band35_of_ct_pct": 12.45,
+          "weak_share_pct": 45.03,
+          "exp_cov_of_band35_pct": 19.71,
+          "exp_cov_of_ct_pct": 13.61
+        }
+      ],
+      "active_cubes": 7,
+      "frags_per_cube": 177.3,
+      "splits_per_cube": 529.7,
+      "ridge_kept_pct": 70.61,
+      "trapped_area_pct": 6.87,
+      "lt120face_area_pct": 1.46,
+      "extract_cm2": 5.28,
+      "ge20_cm2": 2.01,
+      "ge50_cm2": 1.22,
+      "top1200_cm2": 0.21,
+      "top2400_cm2": 0.52,
+      "top4000_cm2": 1.22,
+      "max_feuille_cm2": 66.23,
+      "ge20_med_mm2": 36.2,
+      "n_ge20_centered": 2,
+      "n_top1200_touching": 3,
+      "studio_scored_sheets": 0,
+      "studio_ink_gt05_mm2": 0.99,
+      "studio_ink_density_pct": 5.47
+    }
+  ]
+}

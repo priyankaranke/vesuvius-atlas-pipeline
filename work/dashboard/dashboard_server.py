@@ -44,14 +44,23 @@ from PIL import Image, ImageDraw
 import tifffile
 
 DEFAULT_TRACK_SPECS = [
+    ("pherc0211_v2", "Full PHerc0211 Baseline v2: Continuous Scroll (AtlasLarge-v2 + v3.3)", "pherc0211_v2/export"),
+    ("pherc0211_full", "Full PHerc0211: Complete Scroll (Atlas-Large + v3.2)", "pherc0211_full/export"),
+    ("pherc0211_full_v32", "Full PHerc0211: Complete Scroll (Stage 2 v3.2)", "pherc0211_full_stage2_v32/export"),
+    ("pherc0211_cal_atlas_large_v32", "PHerc0211 Cal: Atlas-Large + Stage 2 v3.2", "pherc0211_cal_atlas_large_v32/export"),
+    ("pherc0211_cal_atlas_large", "PHerc0211 Cal: Atlas-Large + Stage 2 v3.1", "pherc0211_cal_atlas_large/export"),
+    ("pherc0211_cal_ref_v32", "PHerc0211 Cal: Atlas-Mini-H + Stage 2 v3.2", "pherc0211_cal_ref_v32/export"),
+    ("pherc0211_cal_ref", "PHerc0211 Cal: Atlas-Mini-H Reference (v3.1)", "pherc0211_cal_ref/export"),
     ("full_v3", "Full PHerc0257: Complete Scroll (v3 Embed + Oracle)", "pherc0257_full_stage2_v3/export"),
     ("full_embed", "Full PHerc0257: Complete Scroll (Embed + Oracle)", "pherc0257_full_stage2_embed/export"),
-    ("track_c", "Track C: Demo Slab Embed + Oracle (Flagship)", "pherc0257_demo_slab_stage2_embed/export"),
-    ("demo_v3", "Track C v3: Solid & Continuous (Demo Slab)", "pherc0257_demo_slab_stage2_v3/export"),
-    ("track_b", "Track B: Demo Slab Base + Oracle", "pherc0257_demo_slab_stage2_base_oracle/export"),
-    ("track_a", "Track A: Demo Slab Baseline", "pherc0257_demo_slab_stage2_base/export"),
+    ("track_c", "Track C: PHerc0257 Demo Slab Embed + Oracle", "pherc0257_demo_slab_stage2_embed/export"),
+    ("demo_v3", "Track C v3: PHerc0257 Solid & Continuous (Demo Slab)", "pherc0257_demo_slab_stage2_v3/export"),
+    ("track_b", "Track B: PHerc0257 Demo Slab Base + Oracle", "pherc0257_demo_slab_stage2_base_oracle/export"),
+    ("track_a", "Track A: PHerc0257 Demo Slab Baseline", "pherc0257_demo_slab_stage2_base/export"),
     ("full_base_v3", "Full PHerc0257: Base Fit (No Embeddings, v3)", "pherc0257_full_stage2_base_v3/export"),
-    ("demo_base_v3", "Track A v3: Base Fit Only (Demo Slab)", "pherc0257_demo_slab_stage2_base_v3/export"),
+    ("demo_base_v3", "Track A v3: PHerc0257 Base Fit Only (Demo Slab)", "pherc0257_demo_slab_stage2_base_v3/export"),
+    ("pherc0800_v3", "PHerc0800 Demo: Stage 2 v3.1", "pherc0800_demo_stage2_v3/export"),
+    ("pherc0800_vcgrow", "PHerc0800 Demo: C++ vc_grow", "pherc0800_demo_vcgrow/export"),
     ("full_vcgrow", "Full PHerc0257: C++ vc_grow (Experimental)", "pherc0257_full_vcgrow/export"),
     ("cal_vcgrow", "Calibration: C++ vc_grow", "pherc0257_cal_vcgrow/export"),
     ("cal_embed", "Calibration: Embed", "pherc0257_cal_stage2_embed/export"),
@@ -1618,6 +1627,11 @@ class SliceService:
         st = self.registry.get(track_id) if track_id else None
 
         if st is not None:
+            # Check direct sibling stage1.zarr first (e.g. runs/pherc0211_full/stage1.zarr)
+            sib_zarr = st.export_dir.parent / "stage1.zarr"
+            if sib_zarr.is_dir() and (sib_zarr / ".zattrs").is_file():
+                pred_p = sib_zarr
+
             for cand_mf in (
                 st.export_dir / "export_manifest.json",
                 st.export_dir.parent / "extract" / "extract_manifest.json",
@@ -1639,18 +1653,26 @@ class SliceService:
                 except Exception:
                     pass
 
-        # Fallback: scan runs_dir for any Stage 1 Zarr whose bbox contains (z, y, x)
+        # Fallback: scan runs_dir (top-level and nested run dirs) for any Stage 1 Zarr containing (z, y, x)
         if pred_p is None and self.registry.runs_dir and self.registry.runs_dir.is_dir():
             want_scroll = st.scroll.lower() if st is not None else ""
             cands: List[Tuple[int, int, Path, Optional[str]]] = []
-            for za in sorted(self.registry.runs_dir.glob("*stage1*.zarr/.zattrs")):
+            zattr_paths = list(self.registry.runs_dir.glob("*stage1*.zarr/.zattrs")) + list(
+                self.registry.runs_dir.glob("*/*stage1*.zarr/.zattrs")
+            )
+            seen_z: set[Path] = set()
+            for za in sorted(zattr_paths):
+                zp = za.parent.resolve()
+                if zp in seen_z:
+                    continue
+                seen_z.add(zp)
                 try:
                     attrs = json.loads(za.read_text(encoding="utf-8"))
-                    bb = attrs.get("bbox_zyx")
+                    bb = attrs.get("bbox_zyx") or attrs.get("bbox")
                     if bb and len(bb) == 6:
                         if bb[0] <= z < bb[1] and bb[2] <= y < bb[3] and bb[4] <= x < bb[5]:
                             vol = (bb[1] - bb[0]) * (bb[3] - bb[2]) * (bb[5] - bb[4])
-                            z_scroll = str(attrs.get("scroll") or za.parent.name).lower()
+                            z_scroll = str(attrs.get("scroll") or za.parent.parent.name + "_" + za.parent.name).lower()
                             scroll_rank = 0 if (want_scroll and want_scroll in z_scroll) else 1
                             cands.append((scroll_rank, -vol, za.parent, attrs.get("scan_url") or attrs.get("ct_url")))
                 except Exception:
@@ -1689,7 +1711,13 @@ class SliceService:
                 import zarr
                 g = zarr.open_group(str(pred_p), mode="r")
                 b_arr = g["band"]
-                orig = (int(g.attrs.get("z0", 0)), int(g.attrs.get("y0", 0)), int(g.attrs.get("x0", 0)))
+                bb = g.attrs.get("bbox_zyx") or g.attrs.get("bbox")
+                if "z0" in g.attrs:
+                    orig = (int(g.attrs.get("z0", 0)), int(g.attrs.get("y0", 0)), int(g.attrs.get("x0", 0)))
+                elif bb and len(bb) == 6:
+                    orig = (int(bb[0]), int(bb[2]), int(bb[4]))
+                else:
+                    orig = (0, 0, 0)
                 entry = (b_arr, orig, tuple(int(v) for v in b_arr.shape))
             else:
                 return None
@@ -1788,9 +1816,18 @@ class SliceService:
 
         img = Image.fromarray(canvas)
         draw = ImageDraw.Draw(img)
+        band_lbl = "Stage 1 Band"
+        if pred_p is not None and (pred_p / ".zattrs").is_file():
+            try:
+                _ma = json.loads((pred_p / ".zattrs").read_text(encoding="utf-8"))
+                _mr = str(_ma.get("model_repo") or _ma.get("model_type") or "").strip()
+                if _mr:
+                    band_lbl = f"{_mr.split('/')[-1]} Band"
+            except Exception:
+                pass
         labels = [
             f"Raw CT L0 ({plane.upper()})",
-            f"CT + atlas-mini-h Band @ Z={z} Y={y} X={x}",
+            f"CT + {band_lbl} @ Z={z} Y={y} X={x}",
             f"Band Prob ({'OK' if has_band else 'N/A'})",
         ]
         for pi, lbl in enumerate(labels):

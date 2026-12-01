@@ -390,15 +390,16 @@ class AtlasLarge(nn.Module):
         self.set_backbone_trainable(backbone_mode)
 
     def set_backbone_trainable(self, mode: str) -> None:
-        """Configure which backbone parameters receive gradients: 'frozen', 'upper4', or 'all'."""
-        if mode not in ("frozen", "upper4", "all"):
+        """Configure which backbone parameters receive gradients: 'frozen', 'upper4', 'upper6', or 'all'."""
+        if mode not in ("frozen", "upper4", "upper6", "all"):
             raise ValueError(f"Unknown backbone mode: {mode!r}")
         self.backbone.requires_grad_(False)
         if mode == "frozen":
             return
         blocks = list(self.backbone.blocks)
-        if mode == "upper4":
-            for blk in blocks[len(blocks) - 4 :]:
+        if mode in ("upper4", "upper6"):
+            k = 4 if mode == "upper4" else 6
+            for blk in blocks[len(blocks) - k :]:
                 blk.requires_grad_(True)
             self.backbone.norm.requires_grad_(True)
         elif mode == "all":
@@ -407,6 +408,24 @@ class AtlasLarge(nn.Module):
             self.backbone.norm.requires_grad_(True)
             if hasattr(self.backbone, "down_projection"):
                 self.backbone.down_projection.requires_grad_(True)
+
+    def enable_grad_checkpointing(self, enabled: bool = True) -> None:
+        """Toggle activation checkpointing + pure FlashAttention pin (safe for Hopper warm-start refit)."""
+        self.backbone.grad_checkpointing = bool(enabled)
+        if enabled and not self.cfg.use_dummy_backbone:
+            try:
+                from torch.nn.attention import SDPBackend
+
+                for blk in self.backbone.blocks:
+                    if hasattr(blk, "attn") and hasattr(blk.attn, "attention_priority"):
+                        blk.attn.attention_priority = [SDPBackend.FLASH_ATTENTION]
+            except Exception:
+                pass
+
+    def enable_channels_last_3d(self) -> "AtlasLarge":
+        """Convert 3D conv decoder parameters to channels_last_3d for Hopper Tensor Core throughput."""
+        self.decoder.to(memory_format=torch.channels_last_3d)
+        return self
 
     def train(self, mode: bool = True):
         super().train(mode)

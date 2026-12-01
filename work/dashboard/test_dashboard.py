@@ -549,6 +549,78 @@ class TestDashboardServer(unittest.TestCase):
             self.assertEqual(nf2, 3)
             self.assertGreater(nv2, nv1)
 
+    def test_pherc0211_default_track_priority_and_nested_stage1_slice(self):
+        """Verify PHerc0211 full-scroll takes #1 default track priority while keeping
+        PHerc0257 & PHerc0800 tracks intact, and /api/slice auto-discovers nested
+        `pherc0211_full/stage1.zarr` returning X-Slice-Has-CT=1 & X-Slice-Has-Band=1."""
+        import zarr
+        from dashboard_server import SliceService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = Path(tmp) / "runs"
+            # Populate existing PHerc0257 + PHerc0800 + PHerc0211 cal + PHerc0211 full!
+            for rel in (
+                "pherc0257_demo_slab_stage2_embed/export",
+                "pherc0800_demo_stage2_v3/export",
+                "pherc0211_cal_ref/export",
+                "pherc0211_cal_atlas_large_v32/export",
+                "pherc0211_full/export",
+            ):
+                _make_synthetic_export(runs / rel)
+
+            # Create local synthetic CT NPZ and nested PHerc0211 sibling stage1.zarr!
+            ct_npz = runs / "pherc0211_ct.npz"
+            ct_vol = np.full((32, 64, 64), 135, dtype=np.uint8)
+            np.savez(ct_npz, ct=ct_vol, meta_json=json.dumps({"z0": 11520, "y0": 2000, "x0": 3000}))
+
+            s1_zarr = runs / "pherc0211_full" / "stage1.zarr"
+            g = zarr.open_group(str(s1_zarr), mode="w")
+            band = np.zeros((32, 64, 64), dtype=np.uint8)
+            band[:, 28:36, :] = 220
+            g.create_dataset("band", data=band, chunks=(16, 32, 32))
+            g.attrs["scroll"] = "PHerc0211"
+            g.attrs["model_type"] = "atlas_large"
+            g.attrs["z0"] = 11520
+            g.attrs["y0"] = 2000
+            g.attrs["x0"] = 3000
+            g.attrs["bbox_zyx"] = [11520, 11552, 2000, 2064, 3000, 3064]
+            g.attrs["scan_url"] = str(ct_npz)
+
+            reg = DashboardRegistry(runs_dir=runs)
+            tracks = reg.list_tracks()
+            tids = [t["id"] for t in tracks]
+            # PHerc0211 full-scroll MUST be #1 default track; ablations & PHerc0257/0800 all intact!
+            self.assertEqual(tids[0], "pherc0211_full")
+            self.assertIn("pherc0211_cal_atlas_large_v32", tids)
+            self.assertIn("pherc0211_cal_ref", tids)
+            self.assertIn("track_c", tids)
+            self.assertIn("pherc0800_v3", tids)
+
+            # Live /api/slice with NO default_pred_zarr / default_ct_url -> must auto-discover sibling stage1.zarr!
+            static_dir = Path(__file__).resolve().parent / "static"
+            sserv = SliceService(reg)
+            srv = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                make_handler(reg, static_dir, slice_service=sserv),
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                mf = json.loads(urllib.request.urlopen(f"{base}/api/track/pherc0211_full/manifest").read())
+                self.assertEqual(mf["scroll"], "PHerc0211")
+                with urllib.request.urlopen(
+                    f"{base}/api/slice?track=pherc0211_full&x=3032&y=2032&z=11536&plane=xy&size=64"
+                ) as resp:
+                    self.assertEqual(resp.headers.get("X-Slice-Has-CT"), "1")
+                    self.assertEqual(resp.headers.get("X-Slice-Has-Band"), "1")
+                    png = resp.read()
+                self.assertTrue(png.startswith(b"\x89PNG"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

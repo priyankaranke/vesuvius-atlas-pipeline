@@ -18,13 +18,14 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import math
 import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -45,8 +46,17 @@ from .prepare_dataset import (
 from .targets import MARGIN, SIDE, apply_3d_geometric_augment, rasterize_all_targets
 
 
+def load_callable(spec: str) -> Callable:
+    """Import `module.path:func_name` dynamically (used for `--synth-deform-module`)."""
+    if ":" not in spec:
+        raise ValueError(f"Expected 'module.path:callable_name', got {spec!r}")
+    mod_name, fn_name = spec.split(":", 1)
+    mod = importlib.import_module(mod_name)
+    return getattr(mod, fn_name)
+
+
 class AtlasLargeDataset(Dataset):
-    """Cached ATLAS-15k dataset with on-the-fly GT-preserving void-first compression & 3D augmentations."""
+    """Cached ATLAS-15k / v2 multi-source dataset with ignore_mask, synth-deform hook, & SheetCompaction."""
 
     def __init__(
         self,
@@ -54,10 +64,20 @@ class AtlasLargeDataset(Dataset):
         *,
         augment: bool = False,
         p_compress: float = 0.50,
+        default_sample_weight: float = 1.0,
+        synth_augment_fn: Optional[Callable] = None,
+        p_synth: float = 0.0,
+        ct_appearance_fn: Optional[Callable] = None,
+        p_ct_appear: float = 0.50,
     ) -> None:
         self.paths = list(paths)
         self.augment = augment
         self.p_compress = float(p_compress) if augment else 0.0
+        self.default_sample_weight = float(default_sample_weight)
+        self.synth_augment_fn = synth_augment_fn if augment else None
+        self.p_synth = float(p_synth) if (augment and synth_augment_fn is not None) else 0.0
+        self.ct_appearance_fn = ct_appearance_fn if augment else None
+        self.p_ct_appear = float(p_ct_appear) if (augment and ct_appearance_fn is not None) else 0.0
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -66,8 +86,104 @@ class AtlasLargeDataset(Dataset):
         path = self.paths[idx]
         with np.load(path, allow_pickle=False) as item:
             has_src = "ct_src" in item
-            scroll = str(item["scroll"])
-            if not self.augment or not has_src:
+            scroll = str(item["scroll"]) if "scroll" in item else path.stem.split("_")[0]
+            file_sw = float(item["sample_weight"]) if "sample_weight" in item else 1.0
+            sample_weight = float(self.default_sample_weight * file_sw)
+            has_ign = "ignore_mask" in item
+            has_ign_src = "ignore_mask_src" in item
+
+            used_warped = False
+            ignore_mask = None
+
+            if self.augment and has_src and "pts_zyx_f16" in item and len(item["pts_zyx_f16"]) >= 64:
+                rng = np.random.default_rng()
+                # 1) Optional v2 synthetic 3D deformation suite (`work/v2_synth/`)
+                if self.synth_augment_fn is not None and rng.random() < self.p_synth:
+                    ct_src = item["ct_src"]
+                    pts_src = item["pts_zyx_f16"].astype(np.float32)
+                    nrm_src = item["pts_nrm_i8"].astype(np.float32) / 127.0
+                    sid_src = item["pts_sid_u8"]
+                    ign_src = item["ignore_mask_src"] if has_ign_src else None
+                    try:
+                        res = self.synth_augment_fn(
+                            ct_src, pts_src, nrm_src, sid_src, rng,
+                            ignore_mask_src=ign_src, out_side=SIDE, margin=MARGIN,
+                        )
+                        if res is not None and len(res.get("pts_zyx", ())) >= 64:
+                            ct_w = res["ct"]
+                            inside = res.get("inside")
+                            ign_w = res.get("ignore_mask")
+                            targs = rasterize_all_targets(
+                                ct_w, res["pts_zyx"], res["nrm_xyz"], res["sid"],
+                                inside_mask=inside, ignore_mask=ign_w,
+                            )
+                            if (targs["code"] > 0).sum() >= 512:
+                                ct = ct_w
+                                target = targs["target"]
+                                surface = targs["surface"]
+                                code = targs["code"]
+                                normal = targs["normal"]
+                                curv = targs["curv"]
+                                inst_id = targs["inst_id"]
+                                adj_pairs = targs["adj_pairs"]
+                                ignore_mask = (
+                                    np.asarray(ign_w, dtype=np.uint8)
+                                    if ign_w is not None
+                                    else np.zeros((SIDE, SIDE, SIDE), dtype=np.uint8)
+                                )
+                                used_warped = True
+                    except Exception:
+                        used_warped = False
+
+                # 2) Standard Qual-style void-first SheetCompaction fallback
+                if not used_warped:
+                    material, void, kind = sample_compression_factors(rng, p_compress=self.p_compress)
+                    if kind != "native":
+                        ct_src = item["ct_src"]
+                        pts_src = item["pts_zyx_f16"].astype(np.float32)
+                        nrm_src = item["pts_nrm_i8"].astype(np.float32) / 127.0
+                        sid_src = item["pts_sid_u8"]
+                        try:
+                            n_est, _ = estimate_sheet_normal_zyx(
+                                ct_src, gt_normals_xyz=nrm_src, gt_pts_zyx=pts_src
+                            )
+                            warp = SheetCompaction(ct_src, n_est, material, void)
+                            ct_w, inside = warp.warp_ct(ct_src, out_side=SIDE, antialias=True)
+                            ign_w = None
+                            if has_ign_src:
+                                ign_raw, _ = warp.warp_ct(
+                                    (item["ignore_mask_src"] > 0).astype(np.uint8) * 255,
+                                    out_side=SIDE,
+                                    antialias=False,
+                                )
+                                ign_w = (ign_raw > 10).astype(np.uint8)
+                            pts_w, nrm_w, kept = warp.warp_points_and_normals(
+                                pts_src, nrm_src, out_side=SIDE, margin=MARGIN
+                            )
+                            if inside.mean() >= 0.75 and len(pts_w) >= 64 and nrm_w is not None:
+                                sid_w = sid_src[kept]
+                                targs = rasterize_all_targets(
+                                    ct_w, pts_w, nrm_w, sid_w, inside_mask=inside, ignore_mask=ign_w
+                                )
+                                if (targs["code"] > 0).sum() >= 512:
+                                    ct = ct_w
+                                    target = targs["target"]
+                                    surface = targs["surface"]
+                                    code = targs["code"]
+                                    normal = targs["normal"]
+                                    curv = targs["curv"]
+                                    inst_id = targs["inst_id"]
+                                    adj_pairs = targs["adj_pairs"]
+                                    ignore_mask = (
+                                        ign_w
+                                        if ign_w is not None
+                                        else np.zeros((SIDE, SIDE, SIDE), dtype=np.uint8)
+                                    )
+                                    used_warped = True
+                        except Exception:
+                            used_warped = False
+
+            if not used_warped:
                 ct = (
                     item["ct"].copy()
                     if "ct" in item
@@ -80,61 +196,40 @@ class AtlasLargeDataset(Dataset):
                 curv = item["curv"].copy()
                 inst_id = item["inst_id"].copy()
                 adj_pairs = item["adj_pairs"].copy()
-            else:
-                rng = np.random.default_rng()
-                material, void, kind = sample_compression_factors(rng, p_compress=self.p_compress)
-                used_compressed = False
-                if kind != "native" and "pts_zyx_f16" in item and len(item["pts_zyx_f16"]) >= 64:
-                    ct_src = item["ct_src"]
-                    pts_src = item["pts_zyx_f16"].astype(np.float32)
-                    nrm_src = item["pts_nrm_i8"].astype(np.float32) / 127.0
-                    sid_src = item["pts_sid_u8"]
-                    try:
-                        n_est, _ = estimate_sheet_normal_zyx(
-                            ct_src, gt_normals_xyz=nrm_src, gt_pts_zyx=pts_src
-                        )
-                        warp = SheetCompaction(ct_src, n_est, material, void)
-                        ct_w, inside = warp.warp_ct(ct_src, out_side=SIDE, antialias=True)
-                        pts_w, nrm_w, kept = warp.warp_points_and_normals(
-                            pts_src, nrm_src, out_side=SIDE, margin=MARGIN
-                        )
-                        if inside.mean() >= 0.75 and len(pts_w) >= 64 and nrm_w is not None:
-                            sid_w = sid_src[kept]
-                            targs = rasterize_all_targets(ct_w, pts_w, nrm_w, sid_w, inside_mask=inside)
-                            if (targs["code"] > 0).sum() >= 512:
-                                ct = ct_w
-                                target = targs["target"]
-                                surface = targs["surface"]
-                                code = targs["code"]
-                                normal = targs["normal"]
-                                curv = targs["curv"]
-                                inst_id = targs["inst_id"]
-                                adj_pairs = targs["adj_pairs"]
-                                used_compressed = True
-                    except Exception:
-                        used_compressed = False
-
-                if not used_compressed:
-                    ct = item["ct_src"][SRC_HALO : SRC_HALO + SIDE, SRC_HALO : SRC_HALO + SIDE, SRC_HALO : SRC_HALO + SIDE].copy()
-                    target = item["target"].copy()
-                    surface = item["surface"].copy()
-                    code = item["code"].copy()
-                    normal = item["normal"].copy()
-                    curv = item["curv"].copy()
-                    inst_id = item["inst_id"].copy()
-                    adj_pairs = item["adj_pairs"].copy()
+                ignore_mask = (
+                    item["ignore_mask"].astype(np.uint8, copy=True)
+                    if has_ign
+                    else np.zeros((SIDE, SIDE, SIDE), dtype=np.uint8)
+                )
 
         if self.augment:
             rng = np.random.default_rng()
             flips = (bool(rng.random() < 0.5), bool(rng.random() < 0.5), bool(rng.random() < 0.5))
             rot_k = int(rng.integers(0, 4))
-            ct, target, surface, code, normal, curv, inst_id = apply_3d_geometric_augment(
+            ct, target, surface, code, normal, curv, inst_id, ignore_mask = apply_3d_geometric_augment(
                 ct, target, surface, code, normal, curv, inst_id,
                 flip_axes=flips,
                 rot_k_xy=rot_k,
+                ignore_mask=ignore_mask,
             )
-            # CT intensity & mild noise augmentation (matches AtlasMiniH + embed2vx)
-            if rng.random() < 0.5:
+            # Physical CT appearance degradation + optional transverse micro-cracks (applied AFTER
+            # rasterization & 3D flip/rot so GT code==3 & sheet identity are never corrupted!)
+            if self.ct_appearance_fn is not None and rng.random() < self.p_ct_appear:
+                n_sub = normal[:, ::4, ::4, ::4].astype(np.float32) / 127.0
+                mag2 = (n_sub ** 2).sum(axis=0)
+                valid_n = mag2 > 0.25
+                sn_zyx = None
+                if valid_n.sum() >= 16:
+                    nv = n_sub[:, valid_n].T[:, ::-1]  # (K, 3) ZYX
+                    _, vecs = np.linalg.eigh((nv.T @ nv) / float(len(nv)))
+                    sn_zyx = vecs[:, -1].astype(np.float32)
+                try:
+                    res_ct = self.ct_appearance_fn(ct, rng, sheet_normal_zyx=sn_zyx)
+                    ct = res_ct[0] if isinstance(res_ct, tuple) else res_ct
+                except Exception:
+                    pass
+            elif rng.random() < 0.5:
+                # Standard CT intensity & mild noise augmentation (matches AtlasMiniH + embed2vx)
                 ctf = ct.astype(np.float32)
                 ctf = 255.0 * np.power(np.clip(ctf / 255.0, 0.0, 1.0), rng.uniform(0.80, 1.25))
                 ctf = ctf * rng.uniform(0.85, 1.15) + rng.normal(0.0, rng.uniform(0.0, 6.0), ctf.shape)
@@ -150,7 +245,35 @@ class AtlasLargeDataset(Dataset):
             torch.from_numpy(np.ascontiguousarray(inst_id)),
             adj_pairs,
             scroll,
+            torch.from_numpy(np.ascontiguousarray(ignore_mask)),
+            float(sample_weight),
         )
+
+
+class WeightedMultiSourceDataset(Dataset):
+    """Samples cleanly across multiple `AtlasLargeDataset` sources with exact mixture probabilities."""
+
+    def __init__(
+        self,
+        datasets: Sequence[AtlasLargeDataset],
+        probs: Sequence[float],
+        epoch_length: int = 10000,
+    ) -> None:
+        assert len(datasets) == len(probs) and len(datasets) > 0
+        self.datasets = list(datasets)
+        p = np.asarray(probs, dtype=np.float64)
+        self.probs = p / p.sum()
+        self.epoch_length = int(epoch_length)
+
+    def __len__(self) -> int:
+        return self.epoch_length
+
+    def __getitem__(self, _idx: int):
+        rng = np.random.default_rng()
+        ds_i = int(rng.choice(len(self.datasets), p=self.probs))
+        ds = self.datasets[ds_i]
+        inner_i = int(rng.integers(0, len(ds)))
+        return ds[inner_i]
 
 
 def collate_atlas(batch):
@@ -164,6 +287,8 @@ def collate_atlas(batch):
         torch.stack([b[6] for b in batch], dim=0),
         [b[7] for b in batch],
         [b[8] for b in batch],
+        torch.stack([b[9] for b in batch], dim=0),
+        torch.tensor([b[10] for b in batch], dtype=torch.float32),
     )
 
 
@@ -205,7 +330,8 @@ def evaluate_model(
     results: Dict[str, Dict[str, float]] = {}
     for name, loader in val_loaders.items():
         acc = ValidationAccumulator()
-        for ct, target, _surface, code, normal, _curv, inst_id, adj_pairs, _scrolls in loader:
+        for batch in loader:
+            ct, target, _surface, code, normal, _curv, inst_id, adj_pairs, _scrolls = batch[:9]
             ct_d = ct.to(device, non_blocking=True)
             if use_bf16 and device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -275,9 +401,28 @@ def _infinite_batches(loader: DataLoader):
         yield from loader
 
 
+def parse_source_spec(spec: str) -> Tuple[Path, float, float, str]:
+    """Parse `--source-dir path:prob[:sample_weight[:tag]]`."""
+    parts = spec.split(":")
+    if len(parts) < 2 or len(parts) > 4:
+        raise ValueError(f"Expected path:prob[:sample_weight[:tag]], got {spec!r}")
+    p = Path(parts[0])
+    prob = float(parts[1])
+    sw = float(parts[2]) if len(parts) >= 3 and parts[2] else 1.0
+    tag = parts[3] if len(parts) == 4 and parts[3] else p.name
+    return p, prob, sw, tag
+
+
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data-dir", type=Path, required=True)
+    p.add_argument("--data-dir", type=Path, default=None, help="Primary dataset dir containing train/ and val_*/")
+    p.add_argument(
+        "--source-dir",
+        action="append",
+        default=[],
+        help="Weighted multi-source train dir spec `path:prob[:sample_weight[:tag]]` (repeatable, overrides --data-dir/train)",
+    )
+    p.add_argument("--val-dir", action="append", default=[], help="Optional explicit validation .npz dir(s) `name=path` or `path`")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument(
         "--base-checkpoint",
@@ -288,18 +433,27 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--mini-weights", default="/home/ubuntu/qual-reverse-eng/weights/atlas-mini-h/atlas-mini-h.safetensors")
     p.add_argument("--embed-checkpoint", default="/home/ubuntu/qual-reverse-eng/runs/embed2vx_model/embed2vx_best.pt")
 
-    # Zero-leakage verification config
+    # Holdout / Baseline v2 config
+    p.add_argument("--no-holdout", action="store_true", help="Lift PHerc0211/scroll holdout checks (Baseline v2)")
     p.add_argument("--val-scrolls", default=",".join(DEFAULT_VAL_SCROLLS))
     p.add_argument("--exclude-bbox", action="append", default=None)
     p.add_argument("--val-bbox", action="append", default=None)
 
-    # Architecture
+    # Architecture & acceleration
     p.add_argument("--widths", type=int, nargs=4, default=[256, 160, 96, 48])
     p.add_argument("--embed-dim", type=int, default=16)
     p.add_argument("--embed-hidden", type=int, default=128)
+    p.add_argument("--backbone-mode", choices=("all", "upper6", "upper4", "frozen"), default="all")
+    p.add_argument("--channels-last-3d", action="store_true")
     p.add_argument("--use-dummy-backbone", action="store_true")
 
-    # Training schedule (~2.5-3.5h on GH200 at bs=6, accum=2 -> eff_bs=12, 9000 steps = 108k patches!)
+    # Synthetic deformation hook (`work/v2_synth/`)
+    p.add_argument("--synth-deform-module", default=None, help="Optional callable spec `module.path:fn_name`")
+    p.add_argument("--p-synth", type=float, default=0.35, help="Probability of applying v2 synth deform when module set")
+    p.add_argument("--ct-appearance-module", default=None, help="Optional post-rasterization CT appearance callable `module:fn`")
+    p.add_argument("--p-ct-appear", type=float, default=0.60, help="Probability of applying CT appearance degradation")
+
+    # Training schedule
     p.add_argument("--frozen-steps", type=int, default=1500)
     p.add_argument("--unfrozen-steps", type=int, default=7500)
     p.add_argument("--batch-size", type=int, default=6)
@@ -327,7 +481,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--no-grad-ckpt", action="store_true")
     p.add_argument("--eval-baseline", action="store_true", help="Score atlas-mini-h + embed2vx_best before training")
-    p.add_argument("--resume", type=Path, default=None, help="Optional checkpoint to resume from")
+    p.add_argument("--resume", type=Path, default=None, help="Optional checkpoint to warm-start/resume from")
+    p.add_argument("--checkpoint-name", default="atlas_large_r1_ema.pt", help="Best EMA output filename")
     return p.parse_args(argv)
 
 
@@ -339,34 +494,90 @@ def main(argv: Optional[List[str]] = None) -> int:
     np.random.seed(args.seed)
     args.out.mkdir(parents=True, exist_ok=True)
 
-    train_paths = sorted(p for p in (args.data_dir / "train").glob("*.npz") if not p.name.endswith(".tmp.npz"))
-    if not train_paths:
-        raise RuntimeError(f"No training .npz files found under {args.data_dir / 'train'}")
+    synth_fn = load_callable(args.synth_deform_module) if args.synth_deform_module else None
+    if synth_fn is not None:
+        print(f"[train] Loaded v2 synth-deform hook: {args.synth_deform_module} (p_synth={args.p_synth})", flush=True)
+    ct_appear_fn = load_callable(args.ct_appearance_module) if args.ct_appearance_module else None
+    if ct_appear_fn is not None:
+        print(f"[train] Loaded v2 CT-appearance hook: {args.ct_appearance_module} (p_ct_appear={args.p_ct_appear})", flush=True)
 
-    val_scrolls = [s.strip() for s in args.val_scrolls.split(",") if s.strip()]
-    excl_specs = DEFAULT_EXCLUDE_BBOXES if args.exclude_bbox is None else args.exclude_bbox
-    valb_specs = DEFAULT_VAL_BBOXES if args.val_bbox is None else args.val_bbox
-    exclusions = [ExclusionBox.parse(s) for s in excl_specs]
-    val_bboxes = [ExclusionBox.parse(s) for s in valb_specs]
+    # Build training dataset (either multi-source weighted mix OR single --data-dir/train)
+    all_train_paths: List[Path] = []
+    if args.source_dir:
+        src_datasets: List[AtlasLargeDataset] = []
+        src_probs: List[float] = []
+        for spec in args.source_dir:
+            sdir, prob, sw, tag = parse_source_spec(spec)
+            spaths = sorted(p for p in sdir.glob("*.npz") if not p.name.endswith(".tmp.npz"))
+            if not spaths:
+                raise RuntimeError(f"No .npz windows found in --source-dir {sdir}")
+            all_train_paths.extend(spaths)
+            src_datasets.append(
+                AtlasLargeDataset(
+                    spaths,
+                    augment=True,
+                    p_compress=args.p_compress,
+                    default_sample_weight=sw,
+                    synth_augment_fn=synth_fn,
+                    p_synth=args.p_synth,
+                    ct_appearance_fn=ct_appear_fn,
+                    p_ct_appear=args.p_ct_appear,
+                )
+            )
+            src_probs.append(prob)
+            print(f"[train] Source '{tag}': {len(spaths)} windows, prob={prob:.3f}, sample_weight={sw:.2f} ({sdir})", flush=True)
+        train_ds: Dataset = WeightedMultiSourceDataset(src_datasets, src_probs, epoch_length=max(len(all_train_paths), 8000))
+    else:
+        if args.data_dir is None:
+            raise RuntimeError("Specify either --data-dir or one or more --source-dir specs")
+        all_train_paths = sorted(p for p in (args.data_dir / "train").glob("*.npz") if not p.name.endswith(".tmp.npz"))
+        if not all_train_paths:
+            raise RuntimeError(f"No training .npz files found under {args.data_dir / 'train'}")
+        train_ds = AtlasLargeDataset(
+            all_train_paths,
+            augment=True,
+            p_compress=args.p_compress,
+            synth_augment_fn=synth_fn,
+            p_synth=args.p_synth,
+            ct_appearance_fn=ct_appear_fn,
+            p_ct_appear=args.p_ct_appear,
+        )
 
-    # Hard zero-leakage gate BEFORE touching GPU!
-    verify_train_dir_zero_leakage(train_paths, val_scrolls, exclusions, val_bboxes)
-    print(f"[train] Zero-leakage verified on {len(train_paths)} training windows!", flush=True)
+    if not args.no_holdout:
+        val_scrolls = [s.strip() for s in args.val_scrolls.split(",") if s.strip()]
+        excl_specs = DEFAULT_EXCLUDE_BBOXES if args.exclude_bbox is None else args.exclude_bbox
+        valb_specs = DEFAULT_VAL_BBOXES if args.val_bbox is None else args.val_bbox
+        exclusions = [ExclusionBox.parse(s) for s in excl_specs]
+        val_bboxes = [ExclusionBox.parse(s) for s in valb_specs]
+        verify_train_dir_zero_leakage(all_train_paths, val_scrolls, exclusions, val_bboxes)
+        print(f"[train] Zero-leakage verified on {len(all_train_paths)} training windows!", flush=True)
+    else:
+        print(f"[train] Baseline v2 --no-holdout mode: {len(all_train_paths)} total training windows active.", flush=True)
 
-    # Discover all val_* directories (prioritizing val_pherc0211 at 100% full coverage)
+    # Discover validation directories (explicit --val-dir and/or val_* under --data-dir)
     val_loaders: Dict[str, DataLoader] = {}
     device = torch.device(args.device)
-    for vd in sorted(args.data_dir.glob("val_*")):
-        if not vd.is_dir():
-            continue
+    val_specs: List[Tuple[str, Path]] = []
+    for vs in args.val_dir:
+        if "=" in vs:
+            vname, vpath = vs.split("=", 1)
+            val_specs.append((vname.strip(), Path(vpath.strip())))
+        else:
+            vp = Path(vs.strip())
+            val_specs.append((vp.name, vp))
+    if args.data_dir is not None:
+        for vd in sorted(args.data_dir.glob("val_*")):
+            if vd.is_dir():
+                val_specs.append((vd.name, vd))
+
+    for vname, vd in val_specs:
         vpaths = sorted(p for p in vd.glob("*.npz") if not p.name.endswith(".tmp.npz"))
         if not vpaths:
             continue
-        if vd.name != "val_pherc0211" and args.max_val_secondary > 0 and len(vpaths) > args.max_val_secondary:
-            # Deterministic evenly-spaced subsample across scroll Z/Y/X
+        if vname != "val_pherc0211" and args.max_val_secondary > 0 and len(vpaths) > args.max_val_secondary:
             idx_sub = np.linspace(0, len(vpaths) - 1, args.max_val_secondary, dtype=int)
             vpaths = [vpaths[int(i)] for i in idx_sub]
-        val_loaders[vd.name] = DataLoader(
+        val_loaders[vname] = DataLoader(
             AtlasLargeDataset(vpaths, augment=False),
             batch_size=max(1, args.batch_size * 2),
             shuffle=False,
@@ -374,17 +585,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             pin_memory=(device.type == "cuda"),
             collate_fn=collate_atlas,
         )
-        print(f"[train] Val split {vd.name}: {len(vpaths)} windows", flush=True)
+        print(f"[train] Val split {vname}: {len(vpaths)} windows", flush=True)
 
-    if not val_loaders:
-        raise RuntimeError(f"No val_* splits found under {args.data_dir}")
-
-    primary_val = "val_pherc0211" if "val_pherc0211" in val_loaders else next(iter(val_loaders.keys()))
+    primary_val = (
+        "val_pherc0211"
+        if "val_pherc0211" in val_loaders
+        else (next(iter(val_loaders.keys())) if val_loaders else None)
+    )
     print(f"[train] Primary model selection split: {primary_val}", flush=True)
 
     baseline_report = None
-    if args.eval_baseline and not args.use_dummy_backbone:
-        print("[train] Evaluating legacy baseline (atlas-mini-h + embed2vx_best.pt) on held-out val splits...", flush=True)
+    if args.eval_baseline and val_loaders and not args.use_dummy_backbone:
+        print("[train] Evaluating legacy baseline (atlas-mini-h + embed2vx_best.pt) on val splits...", flush=True)
         baseline_report = eval_legacy_baseline(val_loaders, args, device)
         print(_format_val_line("[BASELINE atlas-mini-h+embed2vx]", baseline_report), flush=True)
         (args.out / "baseline_eval.json").write_text(json.dumps(baseline_report, indent=2), encoding="utf-8")
@@ -397,7 +609,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     model = AtlasLarge(
         cfg,
-        base_checkpoint=None if args.use_dummy_backbone else args.base_checkpoint,
+        base_checkpoint=None if (args.use_dummy_backbone or (args.resume and args.resume.exists())) else args.base_checkpoint,
         dinovol_path=args.dinovol_path,
         grad_checkpointing=(not args.no_grad_ckpt) and (not args.use_dummy_backbone),
         backbone_mode="frozen",
@@ -407,7 +619,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         ckpt = torch.load(str(args.resume), map_location="cpu", weights_only=False)
         state = ckpt.get("ema_state") or ckpt.get("model_state") or ckpt
         model.load_state_dict(state, strict=False)
-        print(f"[train] Loaded weights from {args.resume}", flush=True)
+        print(f"[train] Warm-started weights from {args.resume}", flush=True)
+
+    if args.channels_last_3d:
+        model.enable_channels_last_3d()
+        print("[train] Enabled channels_last_3d on 3D decoder.", flush=True)
 
     total_params = sum(p.numel() for p in model.parameters())
     dec_params = sum(p.numel() for p in model.decoder.parameters())
@@ -418,7 +634,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     train_loader = DataLoader(
-        AtlasLargeDataset(train_paths, augment=True, p_compress=args.p_compress),
+        train_ds,
         batch_size=args.batch_size,
         shuffle=True,
         num_workers=args.workers,
@@ -437,7 +653,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.frozen_steps > 0:
         phases.append(("frozen", args.frozen_steps, "frozen", args.lr_frozen, 0.0))
     if args.unfrozen_steps > 0:
-        phases.append(("unfrozen_all", args.unfrozen_steps, "all", args.lr_decoder, args.lr_backbone))
+        phases.append((f"unfrozen_{args.backbone_mode}", args.unfrozen_steps, args.backbone_mode, args.lr_decoder, args.lr_backbone))
 
     best_score = -1e9
     best_meta: Dict[str, object] = {}
@@ -480,7 +696,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             accum_stats: Dict[str, float] = {}
             valid_micro = 0
             for _ in range(args.accum):
-                ct, target, surface, code, normal, curv, inst_id, adj_pairs, _ = next(stream)
+                ct, target, surface, code, normal, curv, inst_id, adj_pairs, _scrolls, ign_mask, sw = next(stream)
                 ct = ct.to(device, non_blocking=True)
                 target = target.to(device, non_blocking=True)
                 surface = surface.to(device, non_blocking=True)
@@ -488,6 +704,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 normal = normal.to(device, non_blocking=True)
                 curv = curv.to(device, non_blocking=True)
                 inst_id = inst_id.to(device, non_blocking=True)
+                ign_mask = ign_mask.to(device, non_blocking=True)
+                sw = sw.to(device, non_blocking=True)
 
                 if not args.no_bf16 and device.type == "cuda":
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -504,6 +722,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     curv_u8=curv,
                     inst_id_u8=inst_id,
                     adj_pairs_batch=adj_pairs,
+                    ignore_mask_u8=ign_mask,
+                    sample_weights=sw,
                     separation_weight=args.separation_weight,
                     background_weight=args.background_weight,
                     bend_boost=args.bend_boost,
@@ -558,8 +778,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             if global_step % args.eval_every == 0 or local_step == phase_steps or global_step == total_steps:
                 raw_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
                 model.load_state_dict(ema_state, strict=True)
-                val_rep = evaluate_model(model, val_loaders, device, use_bf16=not args.no_bf16)
-                print(_format_val_line(f"[EVAL step {global_step:5d}]", val_rep), flush=True)
+                val_rep = evaluate_model(model, val_loaders, device, use_bf16=not args.no_bf16) if val_loaders else {}
+                if val_rep:
+                    print(_format_val_line(f"[EVAL step {global_step:5d}]", val_rep), flush=True)
 
                 rec = {
                     "step": global_step,
@@ -571,26 +792,30 @@ def main(argv: Optional[List[str]] = None) -> int:
                 history.append(rec)
                 (args.out / "metrics.json").write_text(json.dumps(history, indent=2), encoding="utf-8")
 
-                score = val_rep[primary_val]["composite"]
-                if score > best_score:
-                    best_score = score
+                if primary_val is not None and primary_val in val_rep:
+                    score = val_rep[primary_val]["composite"]
+                    if score > best_score:
+                        best_score = score
+                        best_meta = rec
+                        model.save_checkpoint(args.out / args.checkpoint_name, ema_state=ema_state, meta=rec)
+                        (args.out / "best.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
+                        print(
+                            f"[train] *** NEW BEST ({primary_val} composite={score:.4f}, "
+                            f"dice={val_rep[primary_val]['band_dice']:.4f}, "
+                            f"nrm={val_rep[primary_val]['normal_deg']:.2f}deg, "
+                            f"auc={val_rep[primary_val]['embed_roc_auc']:.4f}) -> saved {args.checkpoint_name} ***",
+                            flush=True,
+                        )
+                else:
                     best_meta = rec
-                    model.save_checkpoint(args.out / "atlas_large_r1_ema.pt", ema_state=ema_state, meta=rec)
-                    (args.out / "best.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
-                    print(
-                        f"[train] *** NEW BEST ({primary_val} composite={score:.4f}, "
-                        f"dice={val_rep[primary_val]['band_dice']:.4f}, "
-                        f"nrm={val_rep[primary_val]['normal_deg']:.2f}deg, "
-                        f"auc={val_rep[primary_val]['embed_roc_auc']:.4f}) -> saved atlas_large_r1_ema.pt ***",
-                        flush=True,
-                    )
+                    model.save_checkpoint(args.out / args.checkpoint_name, ema_state=ema_state, meta=rec)
 
-                model.save_checkpoint(args.out / "atlas_large_r1_last.pt", ema_state=ema_state, meta=rec)
+                model.save_checkpoint(args.out / "atlas_large_last.pt", ema_state=ema_state, meta=rec)
                 model.load_state_dict(raw_state, strict=True)
 
     print(
         f"[train] DONE in {(time.perf_counter() - t_wall0)/60:.1f} min | best {primary_val}: "
-        f"{json.dumps(best_meta.get('val', {}).get(primary_val, {}))}",
+        f"{json.dumps(best_meta.get('val', {}).get(primary_val, {}) if primary_val else {})}",
         flush=True,
     )
     return 0

@@ -113,6 +113,7 @@ def rasterize_all_targets(
     sheet_ids: np.ndarray,
     *,
     inside_mask: Optional[np.ndarray] = None,
+    ignore_mask: Optional[np.ndarray] = None,
     side: int = SIDE,
     margin: int = MARGIN,
 ) -> Dict[str, np.ndarray]:
@@ -124,6 +125,7 @@ def rasterize_all_targets(
         normals_xyz: `(N, 3)` float32 unit surface normals in `(X, Y, Z)` order.
         sheet_ids:   `(N,)` int/uint8 physical sheet IDs (`>= 1`).
         inside_mask: optional `(side, side, side)` bool mask of valid source-domain voxels (for compression).
+        ignore_mask: optional `(side, side, side)` bool/uint8 mask (`>0` = unlabeled/filtered wrap; zero loss).
 
     Returns dict with:
         target:    uint8 `(side, side, side)` [0..255] 3-vx band target (kept apart between sheets)
@@ -216,6 +218,11 @@ def rasterize_all_targets(
     if inside_mask is not None:
         code[~inside_mask] = 0
         normal_valid &= inside_mask
+    ign_bool: Optional[np.ndarray] = None
+    if ignore_mask is not None:
+        ign_bool = np.asarray(ignore_mask) > 0
+        code[ign_bool] = 0
+        normal_valid &= ~ign_bool
 
     normal_i8 = np.where(normal_valid[None], np.rint(127.0 * nearest), 0.0).astype(np.int8)
     curv_u8 = compute_curvature_map(nearest, normal_valid)
@@ -225,6 +232,9 @@ def rasterize_all_targets(
     inside_2vx = None
     if inside_mask is not None:
         inside_2vx = inside_mask.reshape(half_side, 2, half_side, 2, half_side, 2).all(axis=(1, 3, 5))
+    ign_2vx = None
+    if ign_bool is not None:
+        ign_2vx = ign_bool.reshape(half_side, 2, half_side, 2, half_side, 2).any(axis=(1, 3, 5))
 
     in_core = ((pts_zyx >= 0.0) & (pts_zyx < float(side))).all(axis=1)
     pts_c = pts_zyx[in_core]
@@ -258,6 +268,8 @@ def rasterize_all_targets(
 
     if inside_2vx is not None:
         inst_id[~inside_2vx] = 0
+    if ign_2vx is not None:
+        inst_id[ign_2vx] = np.where(inst_id[ign_2vx] > 0, np.uint8(IGNORE_INST_ID), np.uint8(0))
 
     surviving_vox: List[np.ndarray] = []
     clean_inst = np.zeros_like(inst_id)
@@ -303,7 +315,8 @@ def apply_3d_geometric_augment(
     *,
     flip_axes: Tuple[bool, bool, bool],
     rot_k_xy: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ignore_mask: Optional[np.ndarray] = None,
+):
     """Exact 3D flip + XY 90-deg rotation with provably equivariant XYZ normal transformation.
 
     Array axes are `(Z=0, Y=1, X=2)`; normal channels are `(0=nx, 1=ny, 2=nz)`.
@@ -319,6 +332,8 @@ def apply_3d_geometric_augment(
             code = np.flip(code, axis=axis)
             curv = np.flip(curv, axis=axis)
             inst_id = np.flip(inst_id, axis=axis)
+            if ignore_mask is not None:
+                ignore_mask = np.flip(ignore_mask, axis=axis)
             normal = np.flip(normal, axis=axis + 1).copy()
             normal[2 - axis] *= -1
 
@@ -330,6 +345,8 @@ def apply_3d_geometric_augment(
         code = np.rot90(code, k=k, axes=(1, 2))
         curv = np.rot90(curv, k=k, axes=(1, 2))
         inst_id = np.rot90(inst_id, k=k, axes=(1, 2))
+        if ignore_mask is not None:
+            ignore_mask = np.rot90(ignore_mask, k=k, axes=(1, 2))
         normal = np.rot90(normal, k=k, axes=(2, 3)).copy()
         nx, ny, nz = normal[0].copy(), normal[1].copy(), normal[2].copy()
         if k == 1:
@@ -339,7 +356,7 @@ def apply_3d_geometric_augment(
         elif k == 3:
             normal[0], normal[1], normal[2] = -ny, nx, nz
 
-    return (
+    base = (
         np.ascontiguousarray(ct),
         np.ascontiguousarray(target),
         np.ascontiguousarray(surface),
@@ -348,3 +365,6 @@ def apply_3d_geometric_augment(
         np.ascontiguousarray(curv),
         np.ascontiguousarray(inst_id),
     )
+    if ignore_mask is not None:
+        return (*base, np.ascontiguousarray(ignore_mask))
+    return base

@@ -712,6 +712,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Spatial val holdout box scroll:z0:z1:y0:y1:x0:x1[:guard] (repeatable; defaults to PHerc0211 Z=[8704,9472] & [15104,15744])",
     )
+    p.add_argument(
+        "--no-holdout",
+        action="store_true",
+        help="Lift all scroll and PHerc0211 spatial holdouts so ALL 103 PHerc0211 patches + all 28 scrolls enter train (Baseline v2).",
+    )
     p.add_argument("--num-train-multi", type=int, default=5200)
     p.add_argument("--num-train-single", type=int, default=1600)
     p.add_argument("--fetch-workers", type=int, default=32)
@@ -724,11 +729,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     args = parse_args(argv)
-    val_scrolls = [s.strip() for s in args.val_scrolls.split(",") if s.strip()]
-    excl_specs = DEFAULT_EXCLUDE_BBOXES if args.exclude_bbox is None else args.exclude_bbox
-    valb_specs = DEFAULT_VAL_BBOXES if args.val_bbox is None else args.val_bbox
-    exclusions = [ExclusionBox.parse(s) for s in excl_specs]
-    val_bboxes = [ExclusionBox.parse(s) for s in valb_specs]
+    if args.no_holdout:
+        val_scrolls: List[str] = []
+        exclusions: List[ExclusionBox] = []
+        val_bboxes: List[ExclusionBox] = []
+    else:
+        val_scrolls = [s.strip() for s in args.val_scrolls.split(",") if s.strip()]
+        excl_specs = DEFAULT_EXCLUDE_BBOXES if args.exclude_bbox is None else args.exclude_bbox
+        valb_specs = DEFAULT_VAL_BBOXES if args.val_bbox is None else args.val_bbox
+        exclusions = [ExclusionBox.parse(s) for s in excl_specs]
+        val_bboxes = [ExclusionBox.parse(s) for s in valb_specs]
     args.out.mkdir(parents=True, exist_ok=True)
 
     print(f"[prep] Loading ATLAS-15k metadata from {args.atlas_dir}...", flush=True)

@@ -33,6 +33,7 @@ try:
         window_overlaps_exclusion,
     )
     from atlas_large.targets import apply_3d_geometric_augment, rasterize_all_targets
+    from atlas_large.train import AtlasLargeDataset, WeightedMultiSourceDataset, collate_atlas
 except ImportError:
     from work.atlas_large.compression import SheetCompaction
     from work.atlas_large.losses import ValidationAccumulator, atlas_large_loss
@@ -45,6 +46,7 @@ except ImportError:
         window_overlaps_exclusion,
     )
     from work.atlas_large.targets import apply_3d_geometric_augment, rasterize_all_targets
+    from work.atlas_large.train import AtlasLargeDataset, WeightedMultiSourceDataset, collate_atlas
 
 
 def test_zero_leakage_holdout():
@@ -306,6 +308,158 @@ def test_model_forward_backward_llrd_and_fused_contract():
     assert 0.0 <= summary["band_dice"] <= 1.0 and 0.0 <= summary["embed_roc_auc"] <= 1.0
 
 
+def test_ignore_mask_zero_gradient_leakage():
+    """Verify arbitrary labels inside ignore_mask==1 produce EXACTLY zero loss & gradient change."""
+    torch.manual_seed(7)
+    cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
+    m_a = AtlasLarge(cfg, backbone_mode="all")
+    m_b = AtlasLarge(cfg, backbone_mode="all")
+    m_b.load_state_dict(m_a.state_dict())
+
+    b, side = 2, 32
+    ct = torch.randint(0, 255, (b, side, side, side), dtype=torch.uint8)
+    target_a = torch.randint(0, 255, (b, side, side, side), dtype=torch.uint8)
+    surface_a = torch.randint(0, 255, (b, side, side, side), dtype=torch.uint8)
+    code_a = torch.ones((b, side, side, side), dtype=torch.uint8)
+    normal_a = torch.zeros((b, 3, side, side, side), dtype=torch.int8)
+    normal_a[:, 0] = 127
+    curv_a = torch.zeros((b, side, side, side), dtype=torch.uint8)
+    inst_a = torch.zeros((b, side // 2, side // 2, side // 2), dtype=torch.uint8)
+    inst_a[:, :, :, 2:6] = 1
+    inst_a[:, :, :, 8:12] = 2
+
+    # Ignore the entire right half (x >= 16 at 1-vx => x2 >= 8 at 2-vx)
+    ign = torch.zeros((b, side, side, side), dtype=torch.uint8)
+    ign[:, :, :, 16:] = 1
+
+    # Inject wildly corrupted targets strictly inside ign == 1
+    target_b = target_a.clone()
+    surface_b = surface_a.clone()
+    code_b = code_a.clone()
+    normal_b = normal_a.clone()
+    curv_b = curv_a.clone()
+    inst_b = inst_a.clone()
+    target_b[ign > 0] = 255
+    surface_b[ign > 0] = 255
+    code_b[ign > 0] = 2
+    normal_b[:, 0][ign > 0] = 0
+    normal_b[:, 1][ign > 0] = 127
+    curv_b[ign > 0] = 255
+    inst_b[:, :, :, 8:] = 7  # bogus extra sheet strictly inside ignored 2-vx cells!
+
+    adjs = [np.array([[1, 2]], dtype=np.uint8), np.array([[1, 2]], dtype=np.uint8)]
+    sw = torch.tensor([1.0, 0.7], dtype=torch.float32)
+
+    out_a = m_a.forward_train(ct)
+    loss_a, stats_a = atlas_large_loss(
+        out_a, target_u8=target_a, surface_u8=surface_a, code_u8=code_a, normal_i8=normal_a,
+        curv_u8=curv_a, inst_id_u8=inst_a, adj_pairs_batch=adjs, ignore_mask_u8=ign, sample_weights=sw,
+    )
+    loss_a.backward()
+
+    out_b = m_b.forward_train(ct)
+    loss_b, stats_b = atlas_large_loss(
+        out_b, target_u8=target_b, surface_u8=surface_b, code_u8=code_b, normal_i8=normal_b,
+        curv_u8=curv_b, inst_id_u8=inst_b, adj_pairs_batch=adjs, ignore_mask_u8=ign, sample_weights=sw,
+    )
+    loss_b.backward()
+
+    assert abs(float(loss_a.item()) - float(loss_b.item())) < 1e-6, f"Ignore mask leaked into loss! {stats_a} vs {stats_b}"
+    for (na, pa), (nb, pb) in zip(m_a.named_parameters(), m_b.named_parameters()):
+        assert na == nb
+        if pa.grad is not None:
+            assert torch.allclose(pa.grad, pb.grad, atol=1e-6), f"Ignore mask leaked into grad of {na}!"
+
+
+def test_ignore_mask_3d_augment_alignment():
+    side = 16
+    ct = np.zeros((side, side, side), dtype=np.uint8)
+    ign = np.zeros((side, side, side), dtype=np.uint8)
+    ct[3:6, 2:5, 10:13] = 200
+    ign[3:6, 2:5, 10:13] = 1
+    dummy = np.zeros((side, side, side), dtype=np.uint8)
+    nrm = np.zeros((3, side, side, side), dtype=np.int8)
+    half = np.zeros((side // 2, side // 2, side // 2), dtype=np.uint8)
+    for fz in (False, True):
+        for fy in (False, True):
+            for fx in (False, True):
+                for rk in range(4):
+                    ct_a, _, _, _, _, _, _, ign_a = apply_3d_geometric_augment(
+                        ct, dummy, dummy, dummy, nrm, dummy, half,
+                        flip_axes=(fz, fy, fx), rot_k_xy=rk, ignore_mask=ign,
+                    )
+                    assert np.array_equal(ct_a > 0, ign_a > 0), f"ignore_mask misaligned for flip={(fz,fy,fx)}, rot={rk}"
+
+
+def test_v2_multi_source_synth_hook_and_warmstart():
+    """Verify WeightedMultiSourceDataset + synth_augment_fn + warm-start + channels_last_3d."""
+    called = {"count": 0}
+
+    def dummy_synth_fn(ct_src, pts_src, nrm_src, sid_src, rng, *, ignore_mask_src=None, out_side=128, margin=8):
+        called["count"] += 1
+        h = (ct_src.shape[0] - out_side) // 2
+        ct_c = ct_src[h : h + out_side, h : h + out_side, h : h + out_side].copy()
+        ign_c = ignore_mask_src[h : h + out_side, h : h + out_side, h : h + out_side].copy() if ignore_mask_src is not None else None
+        return {
+            "ct": ct_c,
+            "inside": np.ones((out_side,) * 3, dtype=bool),
+            "pts_zyx": pts_src - float(h),
+            "nrm_xyz": nrm_src,
+            "sid": sid_src,
+            "ignore_mask": ign_c,
+        }
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        d_gt = td_p / "gt"
+        d_boot = td_p / "boot"
+        d_gt.mkdir()
+        d_boot.mkdir()
+
+        yy, zz = np.meshgrid(np.linspace(56, 168, 60), np.linspace(56, 168, 60), indexing="ij")
+        pts = np.stack([zz.ravel(), yy.ravel(), np.full(zz.size, 112.0)], axis=1).astype(np.float32)
+        nrm = np.tile(np.array([[1.0, 0.0, 0.0]], dtype=np.float32), (len(pts), 1))
+        sid = np.ones(len(pts), dtype=np.uint8)
+        ct_src = np.full((224, 224, 224), 10, dtype=np.uint8)
+        ct_src[:, :, 110:114] = 180
+        ign_src = np.zeros((224, 224, 224), dtype=np.uint8)
+        ign_src[:, :, :64] = 1
+        targs = rasterize_all_targets(ct_src[48:176, 48:176, 48:176], pts - 48.0, nrm, sid, ignore_mask=ign_src[48:176, 48:176, 48:176])
+
+        np.savez(
+            d_gt / "PHerc0211_00000_00000_00000.npz",
+            ct_src=ct_src, pts_zyx_f16=pts.astype(np.float16), pts_nrm_i8=(nrm * 127).astype(np.int8),
+            pts_sid_u8=sid, scroll=np.array("PHerc0211"), sample_weight=np.float32(1.0), **targs,
+        )
+        np.savez(
+            d_boot / "PHerc0211_00128_00000_00000.npz",
+            ct_src=ct_src, pts_zyx_f16=pts.astype(np.float16), pts_nrm_i8=(nrm * 127).astype(np.int8),
+            pts_sid_u8=sid, ignore_mask=ign_src[48:176, 48:176, 48:176], ignore_mask_src=ign_src,
+            scroll=np.array("PHerc0211"), sample_weight=np.float32(0.7), **targs,
+        )
+
+        ds1 = AtlasLargeDataset(list(d_gt.glob("*.npz")), augment=True, p_compress=0.0, default_sample_weight=1.0, synth_augment_fn=dummy_synth_fn, p_synth=1.0)
+        ds2 = AtlasLargeDataset(list(d_boot.glob("*.npz")), augment=True, p_compress=0.0, default_sample_weight=0.7, synth_augment_fn=dummy_synth_fn, p_synth=1.0)
+        multi = WeightedMultiSourceDataset([ds1, ds2], [0.5, 0.5], epoch_length=4)
+        batch = collate_atlas([multi[0], multi[1]])
+        assert len(batch) == 11 and batch[9].shape == (2, 128, 128, 128) and batch[10].shape == (2,)
+        assert called["count"] == 2
+
+        # Warm-start + upper6 + enable_grad_checkpointing + enable_channels_last_3d check
+        cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
+        m = AtlasLarge(cfg, backbone_mode="upper6")
+        ckpt_p = td_p / "r1_ema.pt"
+        m.save_checkpoint(ckpt_p)
+        m2 = load_atlas_large(ckpt_p, device="cpu")
+        m2.enable_grad_checkpointing(True)
+        m2.set_backbone_trainable("upper6")
+        m2.enable_channels_last_3d()
+        m2.train()
+        x = torch.randint(0, 255, (1, 32, 32, 32), dtype=torch.uint8)
+        out = m2.forward_train(x)
+        assert out["band"].shape == (1, 1, 32, 32, 32) and out["embed"].shape == (1, 16, 16, 16, 16)
+
+
 if __name__ == "__main__":
     test_zero_leakage_holdout()
     print("[PASS] test_zero_leakage_holdout")
@@ -315,4 +469,10 @@ if __name__ == "__main__":
     print("[PASS] test_3d_rotation_and_flip_normal_equivariance")
     test_model_forward_backward_llrd_and_fused_contract()
     print("[PASS] test_model_forward_backward_llrd_and_fused_contract")
-    print("ALL ATLAS-LARGE UNIT TESTS PASSED!")
+    test_ignore_mask_zero_gradient_leakage()
+    print("[PASS] test_ignore_mask_zero_gradient_leakage")
+    test_ignore_mask_3d_augment_alignment()
+    print("[PASS] test_ignore_mask_3d_augment_alignment")
+    test_v2_multi_source_synth_hook_and_warmstart()
+    print("[PASS] test_v2_multi_source_synth_hook_and_warmstart")
+    print("ALL ATLAS-LARGE V2 UNIT TESTS PASSED (7/7)!")
