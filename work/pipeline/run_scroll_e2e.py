@@ -1,0 +1,1080 @@
+#!/usr/bin/env python3
+"""Turnkey Scroll-Agnostic E2E Pipeline Runner (1x GH200 & Dual-GH200).
+
+Executes the complete Vesuvius Atlas pipeline end-to-end on ANY CT Zarr volume
+with ZERO hardcoded scroll names, volume shapes, Z-ranges, S3 URLs, or umbilicus
+coordinates:
+
+  Stage 0   : Auto-detect Zarr geometry & umbilicus (`scroll_config.py`) +
+              optional parallel surface mining/packing (`v2_data/mine_scroll_pool.py`)
+  Stage 1   : Optional warm-start `AtlasLarge` finetune (1x GPU or 2x VPC DDP)
+  Stage 1+1B: Fused Stage 1+1B inference + overlapped streaming fragment extraction
+              (1x GPU or 2x GPU 640-vx cube-aligned Z-sharded over 50 Gbps VPC)
+  Stage 2   : `stitch_raccords` pass 1 -> `score_seams_embed` -> `stitch_raccords` pass 2
+              -> `export_and_render` -> exact-shape `verify_tifxyz`
+  Stage 3   : 100% Studio Ink (1x GPU 3-shard or 2x GPU 6-shard over 50 Gbps VPC)
+              + `text_clarity_score` + `subturbo_v2` WebP gallery thumbnails
+  Stage 4   : Live registration verification in `:8911` & `:8910` (default `Text Clarity ↓`)
+  Stage 5   : Lossless `.tar.zst` archive + SHA256SUMS + rehydration README +
+              optional `rclone` upload & clean offloading of heavy intermediates
+
+Examples:
+  # Single-GH200 fast full-scroll run
+  python work/pipeline/run_scroll_e2e.py \
+    --scroll <SCROLL_ID> --ct-url <S3_CT_ZARR_URL> \
+    --single-gpu --mode fast --base-checkpoint ./runs/atlas_large_v2/atlas_large_v2_ema.pt
+
+  # Dual-GH200 E2E run over private VPC (with Stage 5 archive)
+  python work/pipeline/run_scroll_e2e.py \
+    --scroll <SCROLL_ID> --ct-url <S3_CT_ZARR_URL> \
+    --hosts <HOST_A_PRIVATE_IP>,<HOST_B_PRIVATE_IP> \
+    --mode fast --archive
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_THIS_DIR = Path(__file__).resolve().parent
+_CODE_ROOT = _THIS_DIR.parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+if str(_CODE_ROOT) not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT))
+
+import archive_scroll
+import scroll_config
+
+
+_HELP_CACHE: Dict[str, str] = {}
+
+
+def _script_help(py: str, script: Path) -> str:
+    key = str(script.resolve())
+    if key in _HELP_CACHE:
+        return _HELP_CACHE[key]
+    if not script.is_file():
+        _HELP_CACHE[key] = ""
+        return ""
+    try:
+        out = subprocess.check_output(
+            [py, str(script), "--help"],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+    except Exception as e:
+        out = getattr(e, "output", "") or ""
+    _HELP_CACHE[key] = out
+    return out
+
+
+def _supports_flag(py: str, script: Path, flag: str) -> bool:
+    return flag in _script_help(py, script)
+
+
+def _sample_vram_loop(stop_evt: threading.Event, state: Dict[str, int]) -> None:
+    peak = 0
+    while not stop_evt.is_set():
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=5,
+            ).strip()
+            val = int(out.splitlines()[0].strip())
+            if val > peak:
+                peak = val
+        except Exception:
+            pass
+        stop_evt.wait(1.0)
+    state["peak_vram_mib"] = peak
+
+
+def split_z_bbox_for_dual_host(
+    bbox_zyx: Sequence[int],
+    *,
+    cube_size: int = 640,
+) -> Tuple[List[int], List[int]]:
+    """Split `[z0, z1, y0, y1, x0, x1]` cleanly at a `cube_size`-aligned Z boundary for 0% seam loss."""
+    z0, z1, y0, y1, x0, x1 = [int(v) for v in bbox_zyx]
+    span = z1 - z0
+    if span <= cube_size:
+        return ([z0, z1, y0, y1, x0, x1], [z1, z1, y0, y1, x0, x1])
+    n_cubes = max(2, math.ceil(span / cube_size))
+    n_lo = n_cubes // 2
+    z_mid = min(z1 - 2, max(z0 + 2, z0 + n_lo * cube_size))
+    z_mid = z_mid & ~1
+    return (
+        [z0, z_mid, y0, y1, x0, x1],
+        [z_mid, z1, y0, y1, x0, x1],
+    )
+
+
+def merge_extract_manifests(manifest_paths: Sequence[Path], out_path: Path) -> Dict[str, Any]:
+    """Merge Z-sharded `extract_manifest.json` files from multiple hosts into one canonical manifest."""
+    cubes_by_key: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
+    base: Dict[str, Any] = {}
+    for mp in manifest_paths:
+        if not mp.is_file():
+            continue
+        data = json.loads(mp.read_text(encoding="utf-8"))
+        if not base:
+            base = dict(data)
+        for c in data.get("cubes", []):
+            key = (int(c.get("cz", c.get("z0", 0))), int(c.get("cy", c.get("y0", 0))), int(c.get("cx", c.get("x0", 0))))
+            cubes_by_key[key] = c
+
+    merged_cubes = [cubes_by_key[k] for k in sorted(cubes_by_key.keys())]
+    n_tot = len(merged_cubes)
+    n_nonempty = sum(1 for c in merged_cubes if int(c.get("n_fragments", 0)) > 0)
+    n_frags = sum(int(c.get("n_fragments", 0)) for c in merged_cubes)
+    base["cubes"] = merged_cubes
+    summ = dict(base.get("summary", {}))
+    summ.update(
+        {
+            "n_cubes_total": n_tot,
+            "n_cubes_completed": n_tot,
+            "n_cubes_nonempty": n_nonempty,
+            "n_fragments_total": n_frags,
+        }
+    )
+    base["summary"] = summ
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(base, indent=2), encoding="utf-8")
+    os.replace(tmp, out_path)
+    return base
+
+
+def merge_studio_indices(index_paths: Sequence[Path], out_path: Path) -> Dict[str, Any]:
+    """Merge multi-shard / multi-host `studio_index.json` files atomically."""
+    merged: Dict[str, Any] = {"schema_version": 1, "feuilles": {}}
+    for ip in index_paths:
+        if not ip.is_file():
+            continue
+        data = json.loads(ip.read_text(encoding="utf-8"))
+        for k, v in data.items():
+            if k != "feuilles":
+                merged[k] = v
+        merged["feuilles"].update(data.get("feuilles", {}))
+    merged["n_scored"] = len(merged["feuilles"])
+    merged["updated_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    os.replace(tmp, out_path)
+    return merged
+
+
+def _run_cmd_logged(
+    root: Path,
+    timings_path: Path,
+    timings: Dict[str, Any],
+    name: str,
+    cmd: List[str],
+    env_extra: Dict[str, str],
+    *,
+    use_gpu: bool,
+    allow_fail: bool = False,
+) -> int:
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"\n==================== [{name}] START {ts} ====================", flush=True)
+    print("CMD:", " ".join(shlex.quote(c) for c in cmd), flush=True)
+    env = os.environ.copy()
+    env.update(env_extra)
+    env["PYTHONUNBUFFERED"] = "1"
+    log_path = root / f"{name}.log"
+
+    stop_evt = threading.Event()
+    vram_state: Dict[str, int] = {"peak_vram_mib": 0}
+    t_mon = None
+    if use_gpu:
+        t_mon = threading.Thread(target=_sample_vram_loop, args=(stop_evt, vram_state), daemon=True)
+        t_mon.start()
+
+    t0 = time.perf_counter()
+    with open(log_path, "w", encoding="utf-8") as lf:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, text=True, bufsize=1
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            lf.write(line)
+        rc = proc.wait()
+    dt = time.perf_counter() - t0
+    if t_mon is not None:
+        stop_evt.set()
+        t_mon.join(timeout=3)
+
+    pv = vram_state.get("peak_vram_mib", 0) if use_gpu else 0
+    timings[name] = {
+        "wall_sec": round(dt, 3),
+        "wall_min": round(dt / 60.0, 3),
+        "returncode": rc,
+        "peak_vram_mib": pv,
+        "log": str(log_path),
+    }
+    timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+    print(
+        f"==================== [{name}] END rc={rc} wall={dt:.2f}s ({dt/60:.2f}m) peak_vram={pv} MiB ====================",
+        flush=True,
+    )
+    if rc != 0 and not allow_fail:
+        raise RuntimeError(f"Stage {name} failed with rc={rc} (see {log_path})")
+    return rc
+
+
+def _ensure_stream_runner_script(root: Path, code_root: Path) -> Path:
+    """Write a scroll-agnostic `run_stream_extract.py` wrapper invoking `perf_r2.slab_streamer`."""
+    script_p = root / "run_stream_extract.py"
+    script_p.write_text(
+        "#!/usr/bin/env python3\n"
+        "import argparse, sys\n"
+        f"sys.path.insert(0, {str(code_root)!r})\n"
+        "from perf_r2.slab_streamer import SlabExtractStreamer\n"
+        "def main():\n"
+        "    ap = argparse.ArgumentParser()\n"
+        "    ap.add_argument('--pred', required=True)\n"
+        "    ap.add_argument('--embed-affinity', required=True)\n"
+        "    ap.add_argument('--out', required=True)\n"
+        "    ap.add_argument('--jobs', type=int, default=28)\n"
+        "    ap.add_argument('--max-cpu-threads', type=int, default=28)\n"
+        "    ap.add_argument('--poll-sec', type=float, default=5.0)\n"
+        "    ap.add_argument('--band-thr', type=float, default=0.50)\n"
+        "    ap.add_argument('--band-thr-low', type=float, default=0.35)\n"
+        "    ap.add_argument('--min-voxels', type=int, default=600)\n"
+        "    ap.add_argument('--aff-min-cc', type=float, default=0.55)\n"
+        "    ap.add_argument('--aff-min-sp', type=float, default=0.65)\n"
+        "    ap.add_argument('--aff-boost', type=float, default=2.0)\n"
+        "    ap.add_argument('--micro-crack-bridge', action='store_true')\n"
+        "    a = ap.parse_args()\n"
+        "    s = SlabExtractStreamer(\n"
+        "        pred_zarr=a.pred, embed_aff_zarr=a.embed_affinity, out_dir=a.out,\n"
+        "        jobs=a.jobs, max_cpu_threads=a.max_cpu_threads, poll_sec=a.poll_sec,\n"
+        "        band_thr=a.band_thr, band_thr_low=a.band_thr_low, min_voxels=a.min_voxels,\n"
+        "        aff_min_cc=a.aff_min_cc, aff_min_sp=a.aff_min_sp, aff_boost=a.aff_boost,\n"
+        "        micro_crack_bridge=a.micro_crack_bridge,\n"
+        "    )\n"
+        "    s.run()\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n",
+        encoding="utf-8",
+    )
+    return script_p
+
+
+def _build_stage1_infer_cmd(
+    py: str,
+    code_root: Path,
+    cfg: Dict[str, Any],
+    bbox_zyx: Sequence[int],
+    run_dir: Path,
+    checkpoint: str,
+    args: argparse.Namespace,
+) -> List[str]:
+    infer_script = code_root / "stage1_infer" / "infer_fused.py"
+    cmd = [
+        py,
+        str(infer_script),
+        "--scan-url", str(cfg["ct_url"]),
+        "--scroll", str(cfg["scroll"]),
+        "--voxel-um", str(cfg["voxel_um"]),
+        "--bbox", *[str(int(v)) for v in bbox_zyx],
+        "--output", str(run_dir / "stage1.zarr"),
+        "--embed-output", str(run_dir / "embed_aff.zarr"),
+        "--atlas-large-checkpoint", str(checkpoint),
+        "--slab-z", str(args.slab_z),
+        "--block-yx", str(args.block_yx),
+        "--batch-size", str(args.infer_batch_size),
+        "--stride", str(args.infer_stride),
+        "--normal-min-band", "15",
+        "--band-gate", "10",
+        "--clevel", "1",
+        "--write-workers", "8",
+        "--workers", str(args.fetch_workers),
+        "--channels-last-3d",
+        "--compile",
+        "--compile-mode", args.compile_mode,
+        "--face-embed-cache", str(run_dir / "face_embed_cache"),
+        "--face-cache-half-width", str(args.face_cache_half_width),
+        "--face-cache-band-thr", str(args.face_cache_band_thr),
+        "--tta", args.tta,
+        "--tta-z-min", str(args.tta_z_min),
+        "--stats-json", str(run_dir / "fused_timing.json"),
+        "--resume",
+    ]
+    # Auto-enable new verified acceleration flags when present in infer_fused.py
+    if args.no_stage1_zarr and _supports_flag(py, infer_script, "--no-stage1-zarr"):
+        cmd.append("--no-stage1-zarr")
+    if args.fp8 and _supports_flag(py, infer_script, "--fp8"):
+        cmd.append("--fp8")
+    return cmd
+
+
+def _run_local_stage1_and_extract(
+    py: str,
+    code_root: Path,
+    root: Path,
+    timings_path: Path,
+    timings: Dict[str, Any],
+    cfg: Dict[str, Any],
+    bbox_zyx: Sequence[int],
+    checkpoint: str,
+    args: argparse.Namespace,
+    gpu_env: Dict[str, str],
+    cpu_env: Dict[str, str],
+) -> None:
+    stream_script = _ensure_stream_runner_script(root, code_root)
+    infer_cmd = _build_stage1_infer_cmd(py, code_root, cfg, bbox_zyx, root, checkpoint, args)
+    stream_cmd = [
+        py,
+        str(stream_script),
+        "--pred", str(root / "stage1.zarr"),
+        "--embed-affinity", str(root / "embed_aff.zarr"),
+        "--out", str(root / "extract"),
+        "--jobs", str(args.stream_jobs),
+        "--max-cpu-threads", str(args.stream_jobs),
+        "--poll-sec", "3.0",
+        "--band-thr", str(args.band_thr),
+        "--band-thr-low", str(args.band_thr_low),
+        "--min-voxels", str(args.min_voxels),
+        "--aff-min-cc", str(args.aff_min_cc),
+        "--aff-min-sp", str(args.aff_min_sp),
+        "--aff-boost", str(args.aff_boost),
+    ]
+    if args.micro_crack_bridge:
+        stream_cmd.append("--micro-crack-bridge")
+
+    env_gpu = {**os.environ, **gpu_env, "PYTHONUNBUFFERED": "1"}
+    env_cpu = {**os.environ, **cpu_env, "PYTHONUNBUFFERED": "1"}
+
+    stop_evt = threading.Event()
+    vram_state: Dict[str, int] = {"peak_vram_mib": 0}
+    t_mon = threading.Thread(target=_sample_vram_loop, args=(stop_evt, vram_state), daemon=True)
+    t_mon.start()
+
+    t0 = time.perf_counter()
+    s1_log = root / "stage1_plus_1b_fused.log"
+    st_log = root / "extract_fragments_stream.log"
+
+    def _pump(proc: subprocess.Popen, log_p: Path, echo: bool) -> None:
+        with open(log_p, "w", encoding="utf-8") as lf:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lf.write(line)
+                lf.flush()
+                if echo:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+
+    p_gpu = subprocess.Popen(infer_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env_gpu, text=True, bufsize=1)
+    p_cpu = subprocess.Popen(stream_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env_cpu, text=True, bufsize=1)
+    t_g = threading.Thread(target=_pump, args=(p_gpu, s1_log, True), daemon=True)
+    t_c = threading.Thread(target=_pump, args=(p_cpu, st_log, False), daemon=True)
+    t_g.start()
+    t_c.start()
+
+    rc_gpu = p_gpu.wait()
+    t_gpu_done = time.perf_counter() - t0
+    stop_evt.set()
+    t_mon.join(timeout=3)
+    t_g.join(timeout=5)
+    if rc_gpu != 0:
+        p_cpu.terminate()
+        raise RuntimeError(f"stage1_plus_1b_fused failed rc={rc_gpu} (see {s1_log})")
+
+    rc_cpu = p_cpu.wait()
+    t_all_done = time.perf_counter() - t0
+    t_c.join(timeout=5)
+    tail_s = max(0.0, t_all_done - t_gpu_done)
+    if rc_cpu != 0:
+        raise RuntimeError(f"extract_fragments_stream failed rc={rc_cpu} (see {st_log})")
+
+    timings["stage1_plus_1b_fused"] = {
+        "wall_sec": round(t_gpu_done, 3),
+        "wall_min": round(t_gpu_done / 60.0, 3),
+        "returncode": rc_gpu,
+        "peak_vram_mib": vram_state.get("peak_vram_mib", 0),
+        "log": str(s1_log),
+    }
+    timings["extract_fragments_stream_tail"] = {
+        "wall_sec": round(tail_s, 3),
+        "wall_min": round(tail_s / 60.0, 3),
+        "total_overlap_sec": round(t_all_done, 3),
+        "returncode": rc_cpu,
+        "peak_vram_mib": 0,
+        "log": str(st_log),
+    }
+    timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+
+    # Verify 100% cube extraction before reclaiming disposable embed_aff.zarr
+    em = json.loads((root / "extract" / "extract_manifest.json").read_text(encoding="utf-8"))
+    n_tot = int(em["summary"]["n_cubes_total"])
+    n_done = int(em["summary"].get("n_cubes_completed", len(em.get("cubes", []))))
+    if n_done != n_tot or n_tot <= 0:
+        raise RuntimeError(f"Extract incomplete: {n_done}/{n_tot}")
+    aff_dir = root / "embed_aff.zarr"
+    if aff_dir.exists() and not args.keep_embed_aff:
+        shutil.rmtree(aff_dir)
+
+
+def _run_dual_host_stage1_and_extract(
+    py: str,
+    code_root: Path,
+    root: Path,
+    timings_path: Path,
+    timings: Dict[str, Any],
+    cfg: Dict[str, Any],
+    bbox_zyx: Sequence[int],
+    checkpoint: str,
+    peer_host: str,
+    args: argparse.Namespace,
+    gpu_env: Dict[str, str],
+    cpu_env: Dict[str, str],
+) -> None:
+    """Run lower-Z half locally on Host A and upper-Z half on `peer_host` concurrently, then merge over VPC."""
+    bbox_a, bbox_b = split_z_bbox_for_dual_host(bbox_zyx, cube_size=640)
+    if bbox_b[0] >= bbox_b[1]:
+        _run_local_stage1_and_extract(py, code_root, root, timings_path, timings, cfg, bbox_zyx, checkpoint, args, gpu_env, cpu_env)
+        return
+
+    print(
+        f"[dual-gh200] Stage 1+1B Z-split: local={bbox_a[0]}:{bbox_a[1]} | peer({peer_host})={bbox_b[0]}:{bbox_b[1]}",
+        flush=True,
+    )
+    remote_shard_dir = Path(str(root) + "_peer_z1")
+    local_shard_dir = root / "_local_z0"
+    local_shard_dir.mkdir(parents=True, exist_ok=True)
+
+    # Sync checkpoint if needed over 50 Gbps VPC
+    ckpt_p = Path(checkpoint).resolve()
+    subprocess.check_call(["ssh", "-o", "BatchMode=yes", peer_host, f"mkdir -p {shlex.quote(str(ckpt_p.parent))} {shlex.quote(str(remote_shard_dir))}"])
+    subprocess.check_call(["rsync", "-az", str(ckpt_p), f"{peer_host}:{ckpt_p}"])
+
+    # Launch peer shard via recursive single-stage invocation on peer_host
+    peer_cmd = [
+        py,
+        str(Path(__file__).resolve()),
+        "--scroll", str(cfg["scroll"]),
+        "--ct-url", str(cfg["ct_url"]),
+        "--voxel-um", str(cfg["voxel_um"]),
+        "--run-dir", str(remote_shard_dir),
+        "--run-id", f"{args.run_id}_z1",
+        "--bbox", *[str(v) for v in bbox_b],
+        "--base-checkpoint", str(ckpt_p),
+        "--single-gpu",
+        "--skip-finetune",
+        "--only-stage1",
+        "--infer-batch-size", str(args.infer_batch_size),
+        "--compile-mode", args.compile_mode,
+        "--tta", args.tta,
+        "--tta-z-min", str(args.tta_z_min),
+        "--face-cache-half-width", str(args.face_cache_half_width),
+        "--face-cache-band-thr", str(args.face_cache_band_thr),
+        "--stream-jobs", str(args.stream_jobs),
+    ]
+    if args.micro_crack_bridge:
+        peer_cmd.append("--micro-crack-bridge")
+    if args.no_stage1_zarr:
+        peer_cmd.append("--no-stage1-zarr")
+    if args.fp8:
+        peer_cmd.append("--fp8")
+
+    peer_log = root / "stage1_peer_z1.log"
+    t0 = time.perf_counter()
+    with open(peer_log, "w", encoding="utf-8") as plf:
+        p_peer = subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", peer_host, " ".join(shlex.quote(c) for c in peer_cmd)],
+            stdout=plf,
+            stderr=subprocess.STDOUT,
+        )
+        # Run local lower-Z shard concurrently
+        _run_local_stage1_and_extract(
+            py, code_root, local_shard_dir, local_shard_dir / "stage_timings.json", {},
+            cfg, bbox_a, str(ckpt_p), args, gpu_env, cpu_env,
+        )
+        rc_peer = p_peer.wait()
+    if rc_peer != 0:
+        raise RuntimeError(f"Peer Stage 1+1B failed on {peer_host} rc={rc_peer} (see {peer_log})")
+
+    # Merge local + peer compact extract/ and face_embed_cache/ over 50 Gbps VPC
+    t_sync0 = time.perf_counter()
+    (root / "extract").mkdir(parents=True, exist_ok=True)
+    (root / "face_embed_cache").mkdir(parents=True, exist_ok=True)
+    subprocess.check_call(["rsync", "-a", f"{local_shard_dir}/extract/", f"{root}/extract/"])
+    subprocess.check_call(["rsync", "-a", f"{local_shard_dir}/face_embed_cache/", f"{root}/face_embed_cache/"])
+    subprocess.check_call(
+        ["rsync", "-a", "--exclude", "extract_manifest.json", f"{peer_host}:{remote_shard_dir}/extract/", f"{root}/extract/"]
+    )
+    subprocess.check_call(["rsync", "-a", f"{peer_host}:{remote_shard_dir}/face_embed_cache/", f"{root}/face_embed_cache/"])
+    peer_mf = root / "extract" / "extract_manifest_peer_z1.json"
+    subprocess.check_call(["rsync", "-a", f"{peer_host}:{remote_shard_dir}/extract/extract_manifest.json", str(peer_mf)])
+    merge_extract_manifests([local_shard_dir / "extract" / "extract_manifest.json", peer_mf], root / "extract" / "extract_manifest.json")
+    dt_tot = time.perf_counter() - t0
+    dt_sync = time.perf_counter() - t_sync0
+    timings["stage1_plus_1b_dual_gh200"] = {
+        "wall_sec": round(dt_tot, 3),
+        "wall_min": round(dt_tot / 60.0, 3),
+        "vpc_merge_sec": round(dt_sync, 2),
+        "returncode": 0,
+        "peer_host": peer_host,
+        "bbox_local": bbox_a,
+        "bbox_peer": bbox_b,
+    }
+    timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+
+
+def _run_studio_ink_stage(
+    py: str,
+    code_root: Path,
+    root: Path,
+    timings_path: Path,
+    timings: Dict[str, Any],
+    cfg: Dict[str, Any],
+    peer_host: Optional[str],
+    args: argparse.Namespace,
+    gpu_env: Dict[str, str],
+) -> None:
+    """Run 100% Studio Ink (1x GPU 3-shard or 2x GPU 6-shard) + Text Clarity + WebP Thumbs."""
+    fast_studio = code_root / "fast_refit" / "fast_studio.py"
+    umb = cfg["geometry"]["umbilicus_xy"]
+    export_dir = root / "export"
+
+    # Build base command arguments
+    def _shard_cmd(target_export: Path, shard_idx: int, num_shards: int) -> List[str]:
+        cmd = [
+            py,
+            str(fast_studio),
+            "--export-dir", str(target_export),
+            "--ct-url", str(cfg["ct_url"]),
+            "--checkpoint", str(args.studio_checkpoint),
+            "--fli-repo", str(args.fli_repo),
+            "--batch-size", str(args.studio_batch_size),
+            "--max-feuilles", "999999",
+            "--min-area-mm2", "0.0",
+            "--sign-mode", args.sign_mode,
+            "--fetch-workers", str(args.studio_fetch_workers),
+            "--inductor-cache-dir", str(args.inductor_cache),
+        ]
+        if _supports_flag(py, fast_studio, "--umbilicus"):
+            cmd += ["--umbilicus", f"{umb[0]},{umb[1]}"]
+        if num_shards > 1 and _supports_flag(py, fast_studio, "--shard-idx"):
+            cmd += ["--shard-idx", str(shard_idx), "--num-shards", str(num_shards)]
+        return cmd
+
+    t0 = time.perf_counter()
+    n_local = max(1, int(args.studio_shards_per_gpu))
+    if peer_host and _supports_flag(py, fast_studio, "--shard-idx"):
+        total_shards = n_local * 2
+        peer_export = Path(str(root) + "_peer_studio") / "export"
+        subprocess.check_call(["ssh", "-o", "BatchMode=yes", peer_host, f"mkdir -p {shlex.quote(str(peer_export))}"])
+        subprocess.check_call(["rsync", "-a", f"{export_dir}/tifxyz/", f"{peer_host}:{peer_export}/tifxyz/"])
+        subprocess.check_call(["rsync", "-a", f"{export_dir}/export_manifest.json", f"{peer_host}:{peer_export}/export_manifest.json"])
+
+        env_gpu = {**os.environ, **gpu_env, "PYTHONUNBUFFERED": "1"}
+        procs: List[Tuple[str, subprocess.Popen]] = []
+        log_fhs = []
+        for s_idx in range(n_local):
+            lf = open(root / f"studio_shard{s_idx}.log", "w", encoding="utf-8")
+            log_fhs.append(lf)
+            procs.append((f"local_{s_idx}", subprocess.Popen(_shard_cmd(export_dir, s_idx, total_shards), stdout=lf, stderr=subprocess.STDOUT, env=env_gpu)))
+        for s_idx in range(n_local, total_shards):
+            lf = open(root / f"studio_shard{s_idx}_peer.log", "w", encoding="utf-8")
+            log_fhs.append(lf)
+            rcmd = " ".join(shlex.quote(c) for c in _shard_cmd(peer_export, s_idx, total_shards))
+            procs.append((f"peer_{s_idx}", subprocess.Popen(["ssh", "-o", "BatchMode=yes", peer_host, rcmd], stdout=lf, stderr=subprocess.STDOUT)))
+        rcs = [(name, p.wait()) for name, p in procs]
+        for lf in log_fhs:
+            lf.close()
+        failed = [x for x in rcs if x[1] != 0]
+        if failed:
+            raise RuntimeError(f"Dual-GH200 Studio Ink shards failed: {failed}")
+        # Sync peer studio outputs & merge studio_index.json
+        subprocess.check_call(
+            ["rsync", "-a", "--exclude", "studio_index.json", f"{peer_host}:{peer_export}/studio/", f"{export_dir}/studio/"]
+        )
+        peer_si = export_dir / "studio" / "studio_index_peer.json"
+        subprocess.check_call(["rsync", "-a", f"{peer_host}:{peer_export}/studio/studio_index.json", str(peer_si)])
+        merge_studio_indices([export_dir / "studio" / "studio_index.json", peer_si], export_dir / "studio" / "studio_index.json")
+        peer_si.unlink(missing_ok=True)
+        dt = time.perf_counter() - t0
+        timings["studio_infer"] = {
+            "wall_sec": round(dt, 3),
+            "wall_min": round(dt / 60.0, 3),
+            "returncode": 0,
+            "mode": f"dual_gh200_{total_shards}shard",
+        }
+        timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+    else:
+        _run_cmd_logged(
+            root, timings_path, timings, "studio_infer",
+            _shard_cmd(export_dir, 0, 1), gpu_env, use_gpu=True,
+        )
+
+    # Ensure Text Clarity scores are populated in studio_index.json
+    clarity_script = code_root / "fast_refit" / "text_clarity.py"
+    if clarity_script.is_file():
+        si_p = export_dir / "studio" / "studio_index.json"
+        needs_clarity = True
+        if si_p.is_file():
+            si = json.loads(si_p.read_text(encoding="utf-8"))
+            fs = si.get("feuilles", {})
+            if fs and all("text_clarity_score" in v for v in fs.values()):
+                needs_clarity = False
+        if needs_clarity:
+            _run_cmd_logged(
+                root, timings_path, timings, "text_clarity_backfill",
+                [py, str(clarity_script), "--export-dir", str(export_dir), "--workers", str(args.export_jobs)],
+                {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+                use_gpu=False,
+            )
+
+    # Ensure subturbo_v2 WebP thumbnails are baked for :8911
+    prebake_script = code_root / "dashboard" / "prebake_gallery_thumbs.py"
+    if prebake_script.is_file():
+        _run_cmd_logged(
+            root, timings_path, timings, "prebake_gallery_thumbs",
+            [py, str(prebake_script), "--export-dir", str(export_dir), "--workers", str(args.export_jobs)],
+            {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+            use_gpu=False,
+        )
+
+
+def _register_in_dashboards(root: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure manifest metadata is complete and probe live `:8911` & `:8910` auto-discovery."""
+    export_dir = root / "export"
+    mf_p = export_dir / "export_manifest.json"
+    if mf_p.is_file():
+        mf = json.loads(mf_p.read_text(encoding="utf-8"))
+        changed = False
+        if not mf.get("scroll"):
+            mf["scroll"] = cfg["scroll"]
+            changed = True
+        if not mf.get("voxel_um"):
+            mf["voxel_um"] = cfg["voxel_um"]
+            changed = True
+        if changed:
+            tmp = mf_p.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(mf, indent=2), encoding="utf-8")
+            os.replace(tmp, mf_p)
+
+    status: Dict[str, Any] = {"run_dir": str(root), "scroll": cfg["scroll"]}
+    for svc, port in (("fast_gallery_8911", 8911), ("dashboard_8910", 8910)):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/tracks", timeout=3) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                tracks = data.get("tracks", data) if isinstance(data, dict) else data
+                ids = [t.get("id") for t in tracks if isinstance(t, dict)]
+                status[svc] = {"reachable": True, "registered": root.name in ids, "n_tracks": len(ids)}
+        except Exception:
+            status[svc] = {"reachable": False, "registered": False}
+    return status
+
+
+def build_summary(root: Path, cfg: Dict[str, Any], timings: Dict[str, Any], args: argparse.Namespace) -> Path:
+    import numpy as np
+
+    ext_m = json.loads((root / "extract" / "extract_manifest.json").read_text(encoding="utf-8"))
+    st_m = json.loads((root / "stitch" / "feuilles_manifest.json").read_text(encoding="utf-8"))
+    exp_m = json.loads((root / "export" / "export_manifest.json").read_text(encoding="utf-8"))
+    vf = json.loads((root / "export" / "verify_tifxyz.json").read_text(encoding="utf-8"))
+    si = json.loads((root / "export" / "studio" / "studio_index.json").read_text(encoding="utf-8"))
+
+    fs = exp_m.get("feuilles", [])
+    sf_dict = si.get("feuilles", {})
+    vf_res = vf.get("results", [])
+    vf_ok = sum(1 for r in vf_res if r.get("ok"))
+    ink05_tot = sum(float(v.get("ink_area_mm2_gt05") or 0.0) for v in sf_dict.values())
+    ink03_tot = sum(float(v.get("ink_area_mm2_gt03") or 0.0) for v in sf_dict.values())
+    mesh_cm2 = sum(float(f.get("mesh_area_mm2") or f.get("area_mm2") or 0.0) for f in fs) / 100.0
+    ratios = [
+        float(f.get("mesh_area_mm2") or f.get("area_mm2") or 0.0) / max(float(f.get("area_mm2") or 1e-6), 1e-6)
+        for f in fs
+    ]
+    clarity_scores = [
+        (name, float(v["text_clarity_score"]))
+        for name, v in sf_dict.items()
+        if isinstance(v.get("text_clarity_score"), (int, float))
+    ]
+    clarity_scores.sort(key=lambda kv: -kv[1])
+    total_wall_sec = sum(float(v.get("wall_sec", 0.0)) for v in timings.values() if isinstance(v, dict))
+
+    summary = {
+        "run_id": args.run_id,
+        "scroll": cfg["scroll"],
+        "volume_id": cfg["volume_id"],
+        "ct_url": cfg["ct_url"],
+        "vol_shape_zyx": cfg["vol_shape_zyx"],
+        "voxel_um": cfg["voxel_um"],
+        "bbox_zyx": cfg["geometry"]["inference_bbox_zyx"],
+        "umbilicus_xy": cfg["geometry"]["umbilicus_xy"],
+        "timings": timings,
+        "total_wall_sec": round(total_wall_sec, 2),
+        "total_wall_min": round(total_wall_sec / 60.0, 2),
+        "total_wall_hr": round(total_wall_sec / 3600.0, 3),
+        "quality_metrics": {
+            "n_cubes_total": ext_m["summary"]["n_cubes_total"],
+            "n_fragments_extracted": ext_m["summary"]["n_fragments_total"],
+            "n_feuilles_stitched": st_m["summary"]["n_feuilles"],
+            "n_feuilles_exported": len(fs),
+            "exported_mesh_cm2": round(mesh_cm2, 2),
+            "top100_purity_median": round(float(np.median(ratios[:100])), 4) if ratios else 0.0,
+            "verify_tifxyz_ok": vf_ok,
+            "verify_tifxyz_checked": len(vf_res),
+            "verify_tifxyz_pass_pct": round(100.0 * vf_ok / max(len(vf_res), 1), 2),
+            "studio_scored": len(sf_dict),
+            "studio_coverage_pct": round(100.0 * len(sf_dict) / max(len(fs), 1), 2),
+            "ink_area_cm2_gt05": round(ink05_tot / 100.0, 2),
+            "ink_area_cm2_gt03": round(ink03_tot / 100.0, 2),
+            "n_clarity_scored": len(clarity_scores),
+            "top10_by_text_clarity": [{"name": k, "text_clarity_score": round(v, 2)} for k, v in clarity_scores[:10]],
+        },
+    }
+    out_p = root / f"{args.run_id}_summary.json"
+    out_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"[e2e] Wrote summary -> {out_p} (wall={summary['total_wall_min']:.2f}m)", flush=True)
+    return out_p
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ct-url", required=True, help="CT Zarr URL (HTTP/S3) or local Zarr path")
+    ap.add_argument("--scroll", default=None, help="Optional scroll name (auto-detected from URL if omitted)")
+    ap.add_argument("--voxel-um", type=float, default=None, help="Optional voxel size override in microns")
+    ap.add_argument("--umbilicus", default=None, help="Optional umbilicus X,Y override in L0 voxels")
+    ap.add_argument("--bbox", type=int, nargs=6, default=None, help="Optional inference bbox override: z0 z1 y0 y1 x0 x1")
+    ap.add_argument("--seed-dir", action="append", default=[], help="Optional seed surface directory (repeatable)")
+    ap.add_argument("--datasets-root", default=str(_CODE_ROOT / "datasets"), help="Datasets root for ATLAS-15k & packed pools")
+    ap.add_argument("--run-dir", default=None, help="Output run directory (defaults to <runs-root>/<run-id>)")
+    ap.add_argument("--runs-root", default=str(_CODE_ROOT / "runs"), help="Base runs directory")
+    ap.add_argument("--run-id", default=None, help="Run ID (defaults to <scroll_lower>_v2)")
+    ap.add_argument("--python", default=sys.executable, help="Python executable path")
+
+    # Cluster topology
+    ap.add_argument("--hosts", default=None, help="Comma-separated private VPC hosts (e.g. hostA,hostB) for Dual-GH200")
+    ap.add_argument("--single-gpu", action="store_true", help="Force single-GPU execution even if --hosts is set")
+    ap.add_argument("--mode", choices=("fast", "full"), default="fast", help="Pipeline speed/quality preset")
+
+    # Stage 0 & Stage 1 finetune
+    ap.add_argument("--skip-finetune", action="store_true", help="Skip Stage 0 mining & Stage 1 warm-start finetune")
+    ap.add_argument("--base-checkpoint", default=str(_CODE_ROOT / "runs/atlas_large_v2/atlas_large_v2_ema.pt"))
+    ap.add_argument("--finetune-steps", type=int, default=800, help="Warm-start finetune steps (when finetuning)")
+
+    # Stage 1+1B inference & extraction
+    ap.add_argument("--slab-z", type=int, default=1280)
+    ap.add_argument("--block-yx", type=int, default=1280)
+    ap.add_argument("--infer-batch-size", type=int, default=24)
+    ap.add_argument("--infer-stride", type=int, default=96)
+    ap.add_argument("--compile-mode", default="max-autotune-no-cudagraphs")
+    ap.add_argument("--tta", default="none", choices=("none", "mirror_x"))
+    ap.add_argument("--tta-z-min", type=int, default=-1)
+    ap.add_argument("--face-cache-half-width", type=int, default=32)
+    ap.add_argument("--face-cache-band-thr", type=float, default=0.25)
+    ap.add_argument("--fetch-workers", type=int, default=32)
+    ap.add_argument("--stream-jobs", type=int, default=28)
+    ap.add_argument("--band-thr", type=float, default=0.50)
+    ap.add_argument("--band-thr-low", type=float, default=0.35)
+    ap.add_argument("--min-voxels", type=int, default=600)
+    ap.add_argument("--aff-min-cc", type=float, default=0.55)
+    ap.add_argument("--aff-min-sp", type=float, default=0.65)
+    ap.add_argument("--aff-boost", type=float, default=2.0)
+    ap.add_argument("--micro-crack-bridge", action="store_true", default=True)
+    ap.add_argument("--no-stage1-zarr", action="store_true", help="Skip 500GB stage1.zarr write when supported")
+    ap.add_argument("--fp8", action="store_true", help="Enable Hopper FP8 when supported")
+    ap.add_argument("--keep-embed-aff", action="store_true")
+
+    # Stage 2 stitch & export
+    ap.add_argument("--stitch-jobs", type=int, default=48)
+    ap.add_argument("--export-jobs", type=int, default=32)
+    ap.add_argument("--rescue-embed-dist", type=float, default=0.70)
+    ap.add_argument("--max-feuilles", type=int, default=2400)
+    ap.add_argument("--min-area-mm2", type=float, default=40.0)
+    ap.add_argument("--grid-step", type=float, default=10.0)
+    ap.add_argument("--skip-obj-meshes", action="store_true", default=True)
+
+    # Stage 3 Studio Ink
+    ap.add_argument("--studio-checkpoint", default=os.path.expanduser("~/studio-scratch-export-check-20261028/published/model.safetensors"))
+    ap.add_argument("--fli-repo", default=os.path.expanduser("~/first-letters-inference-optimized"))
+    ap.add_argument("--studio-batch-size", type=int, default=32)
+    ap.add_argument("--studio-fetch-workers", type=int, default=32)
+    ap.add_argument("--studio-shards-per-gpu", type=int, default=3)
+    ap.add_argument("--sign-mode", default="both", choices=("both", "auto", "pos", "neg"))
+    ap.add_argument("--inductor-cache", default=str(_CODE_ROOT / "runs/.inductor_cache"))
+
+    # Stage 5 Archive & control flags
+    ap.add_argument("--archive", action="store_true", help="Run Stage 5 lossless .tar.zst archival")
+    ap.add_argument("--rclone-remote", default=None, help="Optional rclone destination for Stage 5 upload")
+    ap.add_argument("--offload-intermediates", action="store_true", help="Offload heavy intermediates after verified archive")
+    ap.add_argument("--drop-stage1-zarr", action="store_true", help="Also drop stage1.zarr during --offload-intermediates")
+    ap.add_argument("--skip-completed", action="store_true", help="Skip stages already recorded rc=0 in stage_timings.json")
+    ap.add_argument("--only-stage1", action="store_true", help="Internal flag: run only Stage 1+1B (used for peer Z-shard)")
+    ap.add_argument("--dry-run", action="store_true", help="Run Stage 0 geometry auto-detection, write e2e_plan.json, and exit")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    py = args.python
+
+    # Stage 0A: Auto-detect scroll Zarr metadata, papyrus bbox, umbilicus, and seed surfaces
+    cfg = scroll_config.build_scroll_config(
+        args.ct_url,
+        scroll=args.scroll,
+        voxel_um=args.voxel_um,
+        umbilicus_xy=scroll_config.parse_umbilicus_arg(args.umbilicus),
+        bbox_zyx=args.bbox,
+        seed_dirs=args.seed_dir,
+        datasets_root=args.datasets_root,
+    )
+    if not args.run_id:
+        args.run_id = f"{cfg['scroll'].lower()}_v2"
+    root = Path(args.run_dir) if args.run_dir else (Path(args.runs_root) / args.run_id)
+    root.mkdir(parents=True, exist_ok=True)
+    Path(args.inductor_cache).mkdir(parents=True, exist_ok=True)
+
+    cfg_path = root / "scroll_config.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    hosts = [h.strip() for h in (args.hosts or "").split(",") if h.strip()]
+    peer_host = None if (args.single_gpu or len(hosts) < 2) else hosts[1]
+    bbox_zyx = cfg["geometry"]["inference_bbox_zyx"]
+    vol_shape_zyx = tuple(int(v) for v in cfg["vol_shape_zyx"])
+
+    plan = {
+        "run_id": args.run_id,
+        "run_dir": str(root),
+        "scroll": cfg["scroll"],
+        "ct_url": cfg["ct_url"],
+        "vol_shape_zyx": list(vol_shape_zyx),
+        "voxel_um": cfg["voxel_um"],
+        "bbox_zyx": bbox_zyx,
+        "umbilicus_xy": cfg["geometry"]["umbilicus_xy"],
+        "topology": "dual_gh200" if peer_host else "single_gh200",
+        "peer_host": peer_host,
+        "dual_z_split": list(split_z_bbox_for_dual_host(bbox_zyx)) if peer_host else None,
+        "skip_finetune": bool(args.skip_finetune or not cfg["seeds"]["has_any_gt_or_seeds"]),
+        "mode": args.mode,
+    }
+    (root / "e2e_plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    print(f"[e2e] Plan ({plan['topology']}): {json.dumps(plan)}", flush=True)
+    if args.dry_run:
+        return 0
+
+    timings_path = root / "stage_timings.json"
+    timings: Dict[str, Any] = json.loads(timings_path.read_text(encoding="utf-8")) if timings_path.is_file() else {}
+
+    gpu_env = {
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "TORCHINDUCTOR_CACHE_DIR": str(args.inductor_cache),
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    cpu_env = {
+        "CUDA_VISIBLE_DEVICES": "",
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+
+    def should_run(name: str) -> bool:
+        return not (args.skip_completed and name in timings and timings[name].get("returncode") == 0)
+
+    # Stage 0B + Stage 1: Optional scroll-specific mining + warm-start AtlasLarge finetune
+    active_ckpt = str(args.base_checkpoint)
+    if not args.only_stage1 and not args.skip_finetune and cfg["seeds"]["has_any_gt_or_seeds"]:
+        mine_script = _CODE_ROOT / "v2_data" / "mine_scroll_pool.py"
+        pool_dir = Path(args.datasets_root) / "v2_data" / f"{cfg['scroll'].lower()}_mined"
+        if mine_script.is_file() and should_run("stage0_mine_pool"):
+            mine_cmd = [
+                py, str(mine_script),
+                "--scroll", str(cfg["scroll"]),
+                "--ct-url", str(cfg["ct_url"]),
+                "--out-dir", str(pool_dir),
+                "--datasets-root", str(args.datasets_root),
+            ]
+            for sd in args.seed_dir:
+                mine_cmd += ["--seed-dir", sd]
+            _run_cmd_logged(root, timings_path, timings, "stage0_mine_pool", mine_cmd, cpu_env, use_gpu=False)
+
+        train_script = _CODE_ROOT / "atlas_large" / "train.py"
+        ft_dir = root / "finetune"
+        ft_ckpt = ft_dir / f"atlas_large_{cfg['scroll'].lower()}_ema.pt"
+        if train_script.is_file() and pool_dir.is_dir() and should_run("stage1_finetune"):
+            ft_cmd = [
+                py, str(train_script),
+                "--init-from", str(args.base_checkpoint),
+                "--out-dir", str(ft_dir),
+                "--max-steps", str(args.finetune_steps),
+                "--source-dir", f"{pool_dir}:0.45:1.0",
+            ]
+            _run_cmd_logged(root, timings_path, timings, "stage1_finetune", ft_cmd, gpu_env, use_gpu=True)
+        if ft_ckpt.is_file():
+            active_ckpt = str(ft_ckpt)
+        elif (ft_dir / "atlas_large_ema.pt").is_file():
+            active_ckpt = str(ft_dir / "atlas_large_ema.pt")
+
+    # Stage 1+1B: Fused Stage 1+1B Inference + Overlapped Stream Extract (1x or 2x GH200)
+    if should_run("stage1_plus_1b_fused") and should_run("stage1_plus_1b_dual_gh200"):
+        if peer_host:
+            _run_dual_host_stage1_and_extract(
+                py, _CODE_ROOT, root, timings_path, timings, cfg, bbox_zyx, active_ckpt, peer_host, args, gpu_env, cpu_env
+            )
+        else:
+            _run_local_stage1_and_extract(
+                py, _CODE_ROOT, root, timings_path, timings, cfg, bbox_zyx, active_ckpt, args, gpu_env, cpu_env
+            )
+    if args.only_stage1:
+        return 0
+
+    # Stage 2A: Stitch Pass 1
+    stitch_script = _CODE_ROOT / "stage2_stitch" / "stitch_raccords.py"
+    if should_run("stitch_raccords_pass1"):
+        st1 = [
+            py, str(stitch_script),
+            "--extract-dir", str(root / "extract"),
+            "--out", str(root / "stitch_pass1"),
+            "--tol-vx", "4.0",
+            "--strict-one-to-one",
+            "--corner-min-voxels", "0",
+            "--min-cannot-link-hits", "12",
+            "--dump-candidates", str(root / "seam_candidates.json"),
+            "--dump-min-feuille-area-mm2", "0.0",
+            "--jobs", str(args.stitch_jobs),
+            "--v33-stitch",
+        ]
+        _run_cmd_logged(root, timings_path, timings, "stitch_raccords_pass1", st1, cpu_env, use_gpu=False)
+
+    # Stage 2B: Seam Embed Oracle
+    seam_script = _CODE_ROOT / "stage1b_embed" / "score_seams_embed.py"
+    if should_run("score_seams_embed"):
+        sc_cmd = [
+            py, str(seam_script),
+            "--candidates", str(root / "seam_candidates.json"),
+            "--atlas-large-checkpoint", active_ckpt,
+            "--face-embed-cache", str(root / "face_embed_cache"),
+            "--output", str(root / "seam_embed_scores.json"),
+            "--scan-url", str(cfg["ct_url"]),
+            "--channels-last-3d",
+            "--batch-size", str(args.infer_batch_size),
+            "--workers", str(args.fetch_workers),
+            "--max-cache-gb", "32",
+            "--checkpoint-every", "5000",
+            "--compile",
+            "--resume",
+        ]
+        _run_cmd_logged(root, timings_path, timings, "score_seams_embed", sc_cmd, gpu_env, use_gpu=True)
+
+    # Stage 2C: Stitch Pass 2
+    if should_run("stitch_raccords"):
+        st2 = [
+            py, str(stitch_script),
+            "--extract-dir", str(root / "extract"),
+            "--out", str(root / "stitch"),
+            "--tol-vx", "4.0",
+            "--strict-one-to-one",
+            "--corner-min-voxels", "0",
+            "--min-cannot-link-hits", "12",
+            "--embed-seams", str(root / "seam_embed_scores.json"),
+            "--max-embed-dist", "1.8",
+            "--boost-embed-dist", "0.8",
+            "--rescue-embed-dist", str(args.rescue_embed_dist),
+            "--jobs", str(args.stitch_jobs),
+            "--v33-stitch",
+        ]
+        _run_cmd_logged(root, timings_path, timings, "stitch_raccords", st2, cpu_env, use_gpu=False)
+
+    # Stage 2D: Export & Render
+    export_script = _CODE_ROOT / "stage2_stitch" / "export_and_render.py"
+    if should_run("export_and_render"):
+        ex_cmd = [
+            py, str(export_script),
+            "--stitch-dir", str(root / "stitch"),
+            "--out", str(root / "export"),
+            "--max-hole-cells", "64",
+            "--grid-step", str(args.grid_step),
+            "--max-feuilles", str(args.max_feuilles),
+            "--min-area-mm2", str(args.min_area_mm2),
+            "--n-unwraps", "0",
+            "--jobs", str(args.export_jobs),
+            "--ct-url", str(cfg["ct_url"]),
+            "--v32-remesh",
+        ]
+        if (root / "stage1.zarr" / ".zgroup").is_file():
+            ex_cmd += ["--pred", str(root / "stage1.zarr")]
+        if args.skip_obj_meshes and _supports_flag(py, export_script, "--skip-obj"):
+            ex_cmd.append("--skip-obj")
+        _run_cmd_logged(root, timings_path, timings, "export_and_render", ex_cmd, cpu_env, use_gpu=False)
+
+    # Stage 2E: Exact-shape verify_tifxyz (zero hardcoded dims!)
+    if should_run("verify_tifxyz"):
+        verify_script = root / "run_verify_tifxyz.py"
+        verify_script.write_text(
+            "import json, sys\n"
+            "from concurrent.futures import ProcessPoolExecutor\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(_CODE_ROOT / 'stage2_stitch')!r})\n"
+            "from verify_tifxyz import verify_one_tifxyz\n"
+            f"VOL = {vol_shape_zyx!r}\n"
+            "def _v(d):\n"
+            "    return verify_one_tifxyz(d, vol_shape_zyx=VOL, check_bounds=True)\n"
+            "if __name__ == '__main__':\n"
+            f"    dirs = sorted(p for p in Path({str(root / 'export' / 'tifxyz')!r}).glob('*.tifxyz') if p.is_dir())\n"
+            f"    with ProcessPoolExecutor(max_workers={max(1, min(32, args.export_jobs))}) as ex:\n"
+            "        results = list(ex.map(_v, dirs, chunksize=4))\n"
+            "    n_ok = sum(1 for r in results if r['ok'])\n"
+            "    all_ok = (n_ok == len(results))\n"
+            f"    out = {{'scroll': {cfg['scroll']!r}, 'vol_shape_zyx': list(VOL), 'n_checked': len(results), 'n_ok': n_ok, 'all_ok': all_ok, 'results': results}}\n"
+            f"    Path({str(root / 'export' / 'verify_tifxyz.json')!r}).write_text(json.dumps(out, indent=2))\n"
+            "    print(f'VERIFY_TIFXYZ: {n_ok}/{len(results)} PASS (all_ok={all_ok})')\n",
+            encoding="utf-8",
+        )
+        _run_cmd_logged(root, timings_path, timings, "verify_tifxyz", [py, str(verify_script)], cpu_env, use_gpu=False)
+
+    # Stage 3: 100% Studio Ink + Text Clarity + WebP Thumbs
+    if should_run("studio_infer"):
+        _run_studio_ink_stage(py, _CODE_ROOT, root, timings_path, timings, cfg, peer_host, args, gpu_env)
+
+    # Stage 4: Live registration in :8911 & :8910 + final summary
+    reg_status = _register_in_dashboards(root, cfg)
+    print(f"[e2e] Dashboard registration: {json.dumps(reg_status)}", flush=True)
+    build_summary(root, cfg, timings, args)
+
+    # Stage 5: Archive & optional offload
+    if args.archive:
+        t_a0 = time.perf_counter()
+        arc_res = archive_scroll.archive_scroll_run(
+            root,
+            root.with_name(root.name + "_archive"),
+            run_id=args.run_id,
+            rclone_remote=args.rclone_remote,
+            offload_intermediates=args.offload_intermediates,
+            drop_stage1_zarr=args.drop_stage1_zarr,
+        )
+        timings["stage5_archive"] = {
+            "wall_sec": round(time.perf_counter() - t_a0, 3),
+            "returncode": 0,
+            "result": arc_res,
+        }
+        timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

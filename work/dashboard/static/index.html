@@ -426,10 +426,11 @@
       <div class="row">
         <input id="search-input" type="text" placeholder="Filter feuille (e.g. 003)..." style="flex:1" />
         <select id="sort-select" title="Sort sheets by">
-          <option value="area">Area (mm²)</option>
-          <option value="ink">Studio Ink</option>
-          <option value="ink_area">Ink Area</option>
-          <option value="cubes">Cubes</option>
+          <option value="text_clarity" selected>Text Clarity ↓</option>
+          <option value="ink_area">Ink Area ↓</option>
+          <option value="ink">Studio Ink (p99) ↓</option>
+          <option value="area">Surface Area ↓</option>
+          <option value="cubes">Cubes ↓</option>
         </select>
       </div>
       <div class="row">
@@ -552,6 +553,7 @@
       <span id="gal-title">First-Letters Ink Column Leaderboard</span>
       <div class="row">
         <select id="gal-sort" style="padding:2px 6px; font-size:11px;">
+          <option value="text_clarity" selected>Sort: Text Clarity ↓</option>
           <option value="ink_area">Sort: Ink Area (&gt;0.5 mm²)</option>
           <option value="p99">Sort: Peak Studio p99</option>
           <option value="area">Sort: Sheet Area (cm²)</option>
@@ -763,7 +765,7 @@ const state = {
   minInk: 0,
   inkOpacity: 0.82,
   inkThresh: 0.28,
-  sortBy: 'area',
+  sortBy: 'text_clarity',
   search: '',
   layer2d: 'ct',         // 'ct' | 'seams' | 'studio_only'
   bboxMin: new THREE.Vector3(0, 0, 0),
@@ -1339,7 +1341,16 @@ function getFilteredFeuilles() {
     if (q && !f.id.toLowerCase().includes(q)) return false;
     return true;
   });
-  if (state.sortBy === 'ink') {
+  if (state.sortBy === 'text_clarity') {
+    list.sort((a, b) =>
+      (Number(Boolean(b.has_text_clarity)) - Number(Boolean(a.has_text_clarity)))
+      || ((b.text_clarity_score ?? -1) - (a.text_clarity_score ?? -1))
+      || (Number(Boolean(b.has_studio)) - Number(Boolean(a.has_studio)))
+      || (num(b.studio_ink_mm2) - num(a.studio_ink_mm2))
+      || (num(b.studio_p99) - num(a.studio_p99))
+      || (num(b.area_mm2) - num(a.area_mm2))
+    );
+  } else if (state.sortBy === 'ink') {
     list.sort((a, b) =>
       (Number(Boolean(b.has_studio)) - Number(Boolean(a.has_studio)))
       || (num(b.studio_p99) - num(a.studio_p99))
@@ -1384,7 +1395,7 @@ function renderSidebar() {
   const container = document.getElementById('card-list');
   container.innerHTML = '';
   const frag = document.createDocumentFragment();
-  if ((state.sortBy === 'ink_area' || state.sortBy === 'ink') && state.manifest && state.manifest.n_studio_scored === 0) {
+  if ((state.sortBy === 'text_clarity' || state.sortBy === 'ink_area' || state.sortBy === 'ink') && state.manifest && state.manifest.n_studio_scored === 0) {
     const bestStudio = state.tracks.find(t => t.n_studio_scored > 0);
     const notice = document.createElement('div');
     notice.style.cssText = 'grid-column:1/-1; background:#431407; border:1px solid #9a3412; border-radius:6px; padding:7px 8px; color:#ffedd5; font-size:11px; display:flex; flex-direction:column; gap:5px;';
@@ -1406,9 +1417,21 @@ function renderSidebar() {
     div.className = 'card' + (f.id === state.selectedFid ? ' selected' : '');
     div.dataset.fid = f.id;
     const rgb = `rgb(${f.color_rgb[0]},${f.color_rgb[1]},${f.color_rgb[2]})`;
-    const inkBadge = f.has_studio
-      ? `<span class="badge ${f.studio_p99 >= 0.6 ? 'ink-hi' : 'ink'}">p99 ${f.studio_p99.toFixed(2)}</span>`
-      : `<span class="badge">${f.has_unwrap ? 'CT L0' : '3D'}</span>`;
+    let clarityTip = '';
+    if (f.has_text_clarity && f.text_clarity_score != null) {
+      const subs = [];
+      if (f.stroke_crispness != null) subs.push(`crisp=${Number(f.stroke_crispness).toFixed(2)}`);
+      if (f.valley_dryness != null) subs.push(`dry=${Number(f.valley_dryness).toFixed(2)}`);
+      if (f.letter_cc_score != null) subs.push(`cc=${Number(f.letter_cc_score).toFixed(2)}`);
+      if (f.row_regularity != null) subs.push(`row=${Number(f.row_regularity).toFixed(2)}`);
+      if (f.edge_contrast != null) subs.push(`edge=${Number(f.edge_contrast).toFixed(2)}`);
+      clarityTip = subs.length ? `Text Clarity ${Number(f.text_clarity_score).toFixed(1)} (${subs.join(' · ')})` : `Text Clarity ${Number(f.text_clarity_score).toFixed(1)}`;
+    }
+    const inkBadge = (f.has_text_clarity && f.text_clarity_score != null)
+      ? `<span class="badge ${f.text_clarity_score >= 60 ? 'ink-hi' : 'ink'}" title="${clarityTip}">✦ ${Number(f.text_clarity_score).toFixed(1)}</span>`
+      : (f.has_studio
+        ? `<span class="badge ${f.studio_p99 >= 0.6 ? 'ink-hi' : 'ink'}">p99 ${f.studio_p99.toFixed(2)}</span>`
+        : `<span class="badge">${f.has_unwrap ? 'CT L0' : '3D'}</span>`);
     const leftBadge = f.has_studio
       ? `<span class="badge ${f.studio_ink_mm2 >= 20 ? 'ink-hi' : 'ink'}">Ink ${f.studio_ink_mm2.toFixed(1)} mm²</span>`
       : `<span class="badge">${f.area_cm2.toFixed(2)} cm²</span>`;
@@ -2141,7 +2164,16 @@ function renderInkGallery() {
     `First-Letters Ink Gallery · ${state.manifest.label} (${state.manifest.n_studio_scored} Studio scored)`;
 
   const sheets = [...state.manifest.feuilles].filter(f => f.has_studio || f.has_unwrap);
-  if (mode === 'p99') sheets.sort((a, b) => (b.studio_p99 - a.studio_p99) || (b.studio_ink_mm2 - a.studio_ink_mm2));
+  if (mode === 'text_clarity') {
+    sheets.sort((a, b) =>
+      (Number(Boolean(b.has_text_clarity)) - Number(Boolean(a.has_text_clarity)))
+      || ((b.text_clarity_score ?? -1) - (a.text_clarity_score ?? -1))
+      || (b.studio_ink_mm2 - a.studio_ink_mm2)
+      || (b.studio_p99 - a.studio_p99)
+      || (b.area_mm2 - a.area_mm2)
+    );
+  }
+  else if (mode === 'p99') sheets.sort((a, b) => (b.studio_p99 - a.studio_p99) || (b.studio_ink_mm2 - a.studio_ink_mm2));
   else if (mode === 'area') sheets.sort((a, b) => b.area_mm2 - a.area_mm2);
   else sheets.sort((a, b) => (b.studio_ink_mm2 - a.studio_ink_mm2) || (b.studio_p99 - a.studio_p99) || (b.area_mm2 - a.area_mm2));
 
@@ -2159,7 +2191,7 @@ function renderInkGallery() {
     tile.className = 'gal-tile';
     const thumbUrl = `/api/track/${encodeURIComponent(state.trackId)}/feuille/${encodeURIComponent(f.id)}/thumb_overlay.png?size=360&thresh=${thr}&v=turbo2_${verQ}`;
     const inkTxt = f.has_studio
-      ? `<span style="color:#fb923c">${f.studio_ink_mm2.toFixed(1)} mm²</span>`
+      ? `<span style="color:#fb923c">${(f.has_text_clarity && f.text_clarity_score != null) ? '✦ ' + Number(f.text_clarity_score).toFixed(1) + ' · ' : ''}${f.studio_ink_mm2.toFixed(1)} mm²</span>`
       : `<span style="color:var(--muted)">pending</span>`;
     tile.innerHTML = `
       <img class="gal-thumb" loading="lazy" src="${thumbUrl}" alt="${f.id}" />

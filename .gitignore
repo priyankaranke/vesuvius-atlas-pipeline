@@ -37,6 +37,15 @@ __pycache__/
 *.zarr/
 *.npz
 *.npy
+*.tar.zst
+*.zst
+*.femb
+*.parquet
+*.ckpt
+*.gch
+*.a
+build/
+.inductor_cache/
 
 # Raw evidence dumps (keep only clean research & verification docs/scripts)
 evidence/scroll/

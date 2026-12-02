@@ -170,6 +170,14 @@
   }
   .ink-badge.mid { background: #431407; border: 1px solid #9a3412; color: #fdba74; }
   .ink-badge.hi { background: #7c2d12; border: 1px solid #f97316; color: #fff7ed; }
+  .badge-grp { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .clarity-badge {
+    font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
+    background: #172554; border: 1px solid #1d4ed8; color: #bfdbfe;
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .clarity-badge.mid { background: #0f3f3c; border: 1px solid #0d9488; color: #99f6e4; }
+  .clarity-badge.hi { background: #064e3b; border: 1px solid #10b981; color: #ecfdf5; }
   .sub-stats {
     display: flex; justify-content: space-between; gap: 6px;
     font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
@@ -265,6 +273,7 @@
     <div class="ctrl-group">
       <span class="ctrl-label">Sort</span>
       <select id="sort-select">
+        <option value="text_clarity" selected>Text Clarity ↓</option>
         <option value="ink_mm2">Ink &gt;0.5 mm² ↓</option>
         <option value="ink_pct">Ink % ↓</option>
         <option value="p99">p99 Prob ↓</option>
@@ -385,7 +394,7 @@ const state = {
   mode: 'overlay',     // overlay | ct | ink | sbs
   cardPx: loadSavedCardPx(),
   useFullCards: false,
-  sort: 'ink_mm2',
+  sort: 'text_clarity',
   minInk: 0,
   search: '',
   starredOnly: false,
@@ -639,6 +648,14 @@ function applyFiltersAndRender(resetScroll = false) {
   });
 
   switch (state.sort) {
+    case 'text_clarity':
+      arr.sort((a, b) =>
+        (Number(Boolean(b.has_text_clarity)) - Number(Boolean(a.has_text_clarity))) ||
+        ((b.text_clarity_score ?? -1) - (a.text_clarity_score ?? -1)) ||
+        (b.ink_mm2_gt05 - a.ink_mm2_gt05) ||
+        (b.p99 - a.p99)
+      );
+      break;
     case 'ink_mm2': arr.sort((a, b) => (b.ink_mm2_gt05 - a.ink_mm2_gt05) || (b.p99 - a.p99)); break;
     case 'ink_pct': arr.sort((a, b) => (b.ink_pct - a.ink_pct) || (b.ink_mm2_gt05 - a.ink_mm2_gt05)); break;
     case 'p99': arr.sort((a, b) => (b.p99 - a.p99) || (b.ink_mm2_gt05 - a.ink_mm2_gt05)); break;
@@ -721,12 +738,26 @@ function makeCardEl(s, idx) {
   const badgeCls = inkVal >= 50 ? 'ink-badge hi' : (inkVal >= 5 ? 'ink-badge mid' : 'ink-badge');
   const zStr = (s.z_min != null && s.z_max != null) ? `Z ${s.z_min}–${s.z_max}` : 'Z —';
 
+  let clarityHtml = '';
+  if (s.has_text_clarity && s.text_clarity_score != null) {
+    const cv = Number(s.text_clarity_score);
+    const cCls = cv >= 60 ? 'clarity-badge hi' : (cv >= 30 ? 'clarity-badge mid' : 'clarity-badge');
+    const subs = [];
+    if (s.stroke_crispness != null) subs.push(`crisp=${Number(s.stroke_crispness).toFixed(2)}`);
+    if (s.valley_dryness != null) subs.push(`dry=${Number(s.valley_dryness).toFixed(2)}`);
+    if (s.letter_cc_score != null) subs.push(`cc=${Number(s.letter_cc_score).toFixed(2)}`);
+    if (s.row_regularity != null) subs.push(`row=${Number(s.row_regularity).toFixed(2)}`);
+    if (s.edge_contrast != null) subs.push(`edge=${Number(s.edge_contrast).toFixed(2)}`);
+    const tip = subs.length ? `Text Clarity ${cv.toFixed(1)} (${subs.join(' · ')})` : `Text Clarity ${cv.toFixed(1)}`;
+    clarityHtml = `<span class="${cCls}" title="${tip}">✦ ${cv.toFixed(1)}</span>`;
+  }
+
   const meta = document.createElement('div');
   meta.className = 'card-meta';
   meta.innerHTML = `
     <div class="card-row">
       <span class="fid" title="${s.name}">${s.name}</span>
-      <span class="${badgeCls}">${inkVal.toFixed(1)} mm²</span>
+      <span class="badge-grp">${clarityHtml}<span class="${badgeCls}">${inkVal.toFixed(1)} mm²</span></span>
     </div>
     <div class="sub-stats">
       <span>Ink ${s.ink_pct.toFixed(1)}% · p99 ${s.p99.toFixed(2)}</span>
@@ -1074,8 +1105,11 @@ async function showLightboxSheet(idx) {
 
   document.getElementById('lb-title').textContent = `${s.name} (#${idx + 1}/${state.filtered.length})`;
   const zStr = (s.z_min != null && s.z_max != null) ? `Z=${s.z_min}..${s.z_max}` : '';
+  const clStr = (s.has_text_clarity && s.text_clarity_score != null)
+    ? `Clarity: ${Number(s.text_clarity_score).toFixed(1)} · `
+    : '';
   document.getElementById('lb-metrics').textContent =
-    `Ink >0.5: ${s.ink_mm2_gt05.toFixed(1)} mm² (${s.ink_pct.toFixed(1)}%) · p99=${s.p99.toFixed(3)} · Area=${s.area_cm2.toFixed(2)} cm² ${zStr}`;
+    `${clStr}Ink >0.5: ${s.ink_mm2_gt05.toFixed(1)} mm² (${s.ink_pct.toFixed(1)}%) · p99=${s.p99.toFixed(3)} · Area=${s.area_cm2.toFixed(2)} cm² ${zStr}`;
   document.getElementById('lb-star').classList.toggle('star-active', !!s.starred);
   updateTopLinks();
 

@@ -61,9 +61,6 @@ DEFAULT_TRACK_SPECS = [
     ("full_base_v3", "Full PHerc0257: Base Fit (No Embeddings, v3)", "pherc0257_full_stage2_base_v3/export"),
     ("demo_base_v3", "Track A v3: PHerc0257 Base Fit Only (Demo Slab)", "pherc0257_demo_slab_stage2_base_v3/export"),
     ("pherc0800_v3", "PHerc0800 Demo: Stage 2 v3.1", "pherc0800_demo_stage2_v3/export"),
-    ("pherc0800_vcgrow", "PHerc0800 Demo: C++ vc_grow", "pherc0800_demo_vcgrow/export"),
-    ("full_vcgrow", "Full PHerc0257: C++ vc_grow (Experimental)", "pherc0257_full_vcgrow/export"),
-    ("cal_vcgrow", "Calibration: C++ vc_grow", "pherc0257_cal_vcgrow/export"),
     ("cal_embed", "Calibration: Embed", "pherc0257_cal_stage2_embed/export"),
     ("cal_v2", "Calibration: Base v2", "pherc0257_cal_stage2_v2/export"),
 ]
@@ -369,7 +366,7 @@ class TrackState:
         local = self.export_dir / "tifxyz" / f"{rec['name']}.tifxyz"
         if local.is_dir():
             return local
-        return Path(rec["tifxyz_dir"])
+        return Path(rec.get("tifxyz_dir") or str(local))
 
     def get_studio_index(self) -> Dict[str, Any]:
         """Hot-reload `<export_dir>/studio/studio_index.json` whenever its mtime changes."""
@@ -411,6 +408,7 @@ class TrackState:
         items = []
         n_pure = 0
         n_matched_studio = 0
+        n_clarity_scored = 0
         total_cubes = 0
         total_area_mm2 = 0.0
         total_ink_mm2 = 0.0
@@ -444,6 +442,18 @@ class TrackState:
             total_ink_mm2 += i05
             total_ink_gt03_mm2 += i03
 
+            raw_cl = s_entry.get("text_clarity_score") if s_entry else None
+            has_cl = isinstance(raw_cl, (int, float))
+            cl_score = round(float(raw_cl), 2) if has_cl else None
+            if has_cl:
+                n_clarity_scored += 1
+
+            def _opt_sub(k: str) -> Optional[float]:
+                if not s_entry:
+                    return None
+                v = s_entry.get(k)
+                return round(float(v), 3) if isinstance(v, (int, float)) else None
+
             has_unwrap = (self.export_dir / "unwraps" / f"unwrap_{name}.png").is_file()
             has_seams = (self.export_dir / "unwraps" / f"unwrap_{name}_seams.png").is_file()
             item = {
@@ -464,6 +474,14 @@ class TrackState:
                 "has_unwrap": has_unwrap,
                 "has_seams": has_seams,
                 "has_studio": s_entry is not None,
+                "has_text_clarity": has_cl,
+                "text_clarity_score": cl_score,
+                "stroke_crispness": _opt_sub("stroke_crispness"),
+                "valley_dryness": _opt_sub("valley_dryness"),
+                "letter_cc_score": _opt_sub("letter_cc_score"),
+                "row_regularity": _opt_sub("row_regularity"),
+                "edge_contrast": _opt_sub("edge_contrast"),
+                "text_clarity_version": s_entry.get("text_clarity_version") if s_entry else None,
                 "studio_max": float(s_entry.get("max_prob", 0.0)) if s_entry else 0.0,
                 "studio_p99": float(s_entry.get("p99_prob", 0.0)) if s_entry else 0.0,
                 "studio_p95": float(s_entry.get("p95_prob", 0.0)) if s_entry else 0.0,
@@ -489,6 +507,7 @@ class TrackState:
             "n_pure": n_pure,
             "n_feuilles": len(items),
             "n_studio_scored": n_matched_studio,
+            "n_clarity_scored": n_clarity_scored,
         }
 
         return {
@@ -1023,9 +1042,12 @@ class TrackState:
                 i03 = float(se.get("ink_area_mm2_gt03", 0.0))
                 ink_gt05_total += i05
                 ink_gt03_total += i03
+                raw_cl = se.get("text_clarity_score")
+                cl_v = round(float(raw_cl), 2) if isinstance(raw_cl, (int, float)) else None
                 ink_sheets.append(
                     {
                         "id": name,
+                        "text_clarity_score": cl_v,
                         "ink_mm2": round(i05, 2),
                         "ink_mm2_gt03": round(i03, 2),
                         "p99": round(float(se.get("p99_prob", 0.0)), 3),
@@ -1043,7 +1065,13 @@ class TrackState:
             key=lambda r: float(r.get("mesh_area_mm2") or r.get("area_mm2") or 0.0),
             default=None,
         )
-        ink_sheets.sort(key=lambda x: (-x["ink_mm2"], -x["p99"]))
+        ink_sheets.sort(
+            key=lambda x: (
+                -(x["text_clarity_score"] if x["text_clarity_score"] is not None else -1.0),
+                -x["ink_mm2"],
+                -x["p99"],
+            )
+        )
 
         return {
             "id": self.track_id,

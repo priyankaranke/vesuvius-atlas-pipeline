@@ -242,6 +242,77 @@ class TestFastGallery(unittest.TestCase):
         self.assertIn("Submission Turbo (48%)", gal_html)
         self.assertIn('id="lb-opacity" type="range" min="0" max="100" value="48"', gal_html)
 
+    def test_text_clarity_default_sort_both_dashboards(self):
+        # 1. Verify BOTH frontends default to Text Clarity ↓
+        gal_html = (_THIS_DIR / "static" / "gallery.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="text_clarity" selected>Text Clarity ↓</option>', gal_html)
+        self.assertIn("sort: 'text_clarity'", gal_html)
+
+        idx_html = (_THIS_DIR / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<option value="text_clarity" selected>Text Clarity ↓</option>', idx_html)
+        self.assertIn('<option value="text_clarity" selected>Sort: Text Clarity ↓</option>', idx_html)
+        self.assertIn("sortBy: 'text_clarity'", idx_html)
+
+        # 2. Verify backend APIs expose text_clarity_score + sub-metrics AND handle missing clarity cleanly
+        with tempfile.TemporaryDirectory() as td:
+            runs = Path(td) / "runs"
+            exp = runs / "pherc9999_v2" / "export"
+            _make_fake_track(exp, n_sheets=3, scroll="PHerc9999")
+            st_p = exp / "studio" / "studio_index.json"
+            sidx = json.loads(st_p.read_text(encoding="utf-8"))
+            # Give feuille_001 highest clarity (82.4), feuille_003 mid (41.0), leave feuille_002 legacy/unscored
+            sidx["feuilles"]["feuille_001"].update(
+                {
+                    "text_clarity_score": 82.4,
+                    "stroke_crispness": 0.88,
+                    "valley_dryness": 0.91,
+                    "letter_cc_score": 0.77,
+                    "row_regularity": 0.65,
+                    "edge_contrast": 0.81,
+                    "text_clarity_version": "v1",
+                }
+            )
+            sidx["feuilles"]["feuille_003"].update(
+                {
+                    "text_clarity_score": 41.0,
+                    "stroke_crispness": 0.50,
+                    "valley_dryness": 0.60,
+                    "letter_cc_score": 0.42,
+                    "text_clarity_version": "v1",
+                }
+            )
+            st_p.write_text(json.dumps(sidx), encoding="utf-8")
+
+            # :8911 GalleryTrack check
+            tr8911 = fast_gallery_server.GalleryTrack("pherc9999_v2", "PHerc9999 v2", exp)
+            summ = tr8911.summary()
+            self.assertEqual(summ["n_clarity_scored"], 2)
+            self.assertAlmostEqual(summ["top_text_clarity"], 82.4)
+            by_name = {s["name"]: s for s in tr8911.get_sheets()}
+            self.assertTrue(by_name["feuille_001"]["has_text_clarity"])
+            self.assertAlmostEqual(by_name["feuille_001"]["text_clarity_score"], 82.4)
+            self.assertAlmostEqual(by_name["feuille_001"]["stroke_crispness"], 0.88)
+            self.assertAlmostEqual(by_name["feuille_001"]["valley_dryness"], 0.91)
+            self.assertAlmostEqual(by_name["feuille_001"]["letter_cc_score"], 0.77)
+            self.assertFalse(by_name["feuille_002"]["has_text_clarity"])
+            self.assertIsNone(by_name["feuille_002"]["text_clarity_score"])
+
+            # :8910 TrackState check
+            tr8910 = dashboard_server.TrackState("pherc9999_v2", "PHerc9999 v2", exp)
+            mf = tr8910.get_manifest_payload()
+            self.assertEqual(mf["scorecard"]["n_clarity_scored"], 2)
+            m_by_id = {f["id"]: f for f in mf["feuilles"]}
+            self.assertTrue(m_by_id["feuille_001"]["has_text_clarity"])
+            self.assertAlmostEqual(m_by_id["feuille_001"]["text_clarity_score"], 82.4)
+            self.assertAlmostEqual(m_by_id["feuille_001"]["valley_dryness"], 0.91)
+            self.assertFalse(m_by_id["feuille_002"]["has_text_clarity"])
+            self.assertIsNone(m_by_id["feuille_002"]["text_clarity_score"])
+
+            ab = tr8910.get_ablation_summary()
+            # Top ink sheet in ablation summary should now rank feuille_001 first by text_clarity_score!
+            self.assertEqual(ab["top10_ink_sheets"][0]["id"], "feuille_001")
+            self.assertAlmostEqual(ab["top10_ink_sheets"][0]["text_clarity_score"], 82.4)
+
 
 if __name__ == "__main__":
     unittest.main()

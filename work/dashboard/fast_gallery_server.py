@@ -81,9 +81,6 @@ DEFAULT_TRACK_SPECS: List[Tuple[str, str, str]] = [
     ("full_base_v3", "Full PHerc0257: Base Fit (No Embeddings, v3)", "pherc0257_full_stage2_base_v3/export"),
     ("demo_base_v3", "Track A v3: PHerc0257 Base Fit Only (Demo Slab)", "pherc0257_demo_slab_stage2_base_v3/export"),
     ("pherc0800_v3", "PHerc0800 Demo: Stage 2 v3.1", "pherc0800_demo_stage2_v3/export"),
-    ("pherc0800_vcgrow", "PHerc0800 Demo: C++ vc_grow", "pherc0800_demo_vcgrow/export"),
-    ("full_vcgrow", "Full PHerc0257: C++ vc_grow (Experimental)", "pherc0257_full_vcgrow/export"),
-    ("cal_vcgrow", "Calibration: C++ vc_grow", "pherc0257_cal_vcgrow/export"),
     ("cal_embed", "Calibration: Embed", "pherc0257_cal_stage2_embed/export"),
     ("cal_v2", "Calibration: Base v2", "pherc0257_cal_stage2_v2/export"),
 ]
@@ -331,6 +328,16 @@ class GalleryTrack:
             best_sign = int(srec.get("best_sign") or 0) if has_studio else 0
             png_hw = srec.get("png_shape_hw") if has_studio else None
 
+            raw_clarity = srec.get("text_clarity_score") if has_studio else None
+            has_clarity = isinstance(raw_clarity, (int, float))
+            clarity_score = round(float(raw_clarity), 2) if has_clarity else None
+
+            def _opt_sub(k: str) -> Optional[float]:
+                if not has_studio:
+                    return None
+                v = srec.get(k)
+                return round(float(v), 3) if isinstance(v, (int, float)) else None
+
             if area_mm2 > 0.0 and has_studio:
                 ink_pct = round(min(100.0, 100.0 * ink_05 / area_mm2), 2)
             elif has_studio and isinstance(srec.get("mean_prob"), (int, float)):
@@ -343,6 +350,14 @@ class GalleryTrack:
                     "name": name,
                     "has_studio": has_studio,
                     "has_thumb": name in thumbs_existing,
+                    "has_text_clarity": has_clarity,
+                    "text_clarity_score": clarity_score,
+                    "stroke_crispness": _opt_sub("stroke_crispness"),
+                    "valley_dryness": _opt_sub("valley_dryness"),
+                    "letter_cc_score": _opt_sub("letter_cc_score"),
+                    "row_regularity": _opt_sub("row_regularity"),
+                    "edge_contrast": _opt_sub("edge_contrast"),
+                    "text_clarity_version": srec.get("text_clarity_version") if has_studio else None,
                     "area_mm2": round(area_mm2, 2),
                     "area_cm2": area_cm2,
                     "n_cubes": int(mrec.get("n_cubes") or mrec.get("n_frags") or 0),
@@ -378,6 +393,7 @@ class GalleryTrack:
     def summary(self) -> Dict[str, Any]:
         sheets = self.get_sheets()
         scored = [s for s in sheets if s["has_studio"]]
+        clarity_vals = [float(s["text_clarity_score"]) for s in scored if s.get("has_text_clarity") and s.get("text_clarity_score") is not None]
         n_thumbs = sum(1 for s in scored if s["has_thumb"])
         total_ink_05 = round(sum(s["ink_mm2_gt05"] for s in scored), 2)
         total_area_cm2 = round(sum(s["area_cm2"] for s in sheets), 2)
@@ -393,6 +409,8 @@ class GalleryTrack:
             "export_dir": str(self.export_dir),
             "n_feuilles": len(sheets),
             "n_studio_scored": len(scored),
+            "n_clarity_scored": len(clarity_vals),
+            "top_text_clarity": round(max(clarity_vals), 2) if clarity_vals else None,
             "n_thumbs_ready": n_thumbs,
             "total_ink_mm2_gt05": total_ink_05,
             "total_area_cm2": total_area_cm2,
