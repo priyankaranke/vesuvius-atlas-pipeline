@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T06:23:00Z",
+  "updated_utc": "2026-12-02T07:09:30Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -96,6 +96,12 @@
         "sec_per_step": 3.44,
         "wall_min": 88.9,
         "peak_vram_gb": 75.8
+      },
+      "stage0_surface_mining_8080win": {
+        "host": "host_b",
+        "windows": 8080,
+        "win_per_sec": 13.9,
+        "wall_min": 10.21
       }
     }
   },
@@ -141,7 +147,9 @@
       "studio_infer": 10731.599
     },
     "training_sec_per_step_1x": 3.44,
-    "training_sec_per_step_2x": 3.44
+    "training_sec_per_step_2x": 3.44,
+    "stage0_mining_min_1x": 2.96,
+    "stage0_mining_min_2x": 1.48
   },
   "verified_wins": [
     {
@@ -162,6 +170,16 @@
       "description": "Turnkey scroll-agnostic pipeline (work/pipeline/*), Text Clarity default sort on :8910/:8911 (work/dashboard/*), README/REPRODUCE/.gitignore",
       "verified_stage_speedup": "Infrastructure (enables dual-GH200 Z-split + 0.4s auto-scroll config + live Text Clarity sort)",
       "parity_gate": "PASS (17/17 unit tests PASS, live :8910/:8911 200 OK, repo gate 14/14 PASS)",
+      "e2e_impact_sec": 0.0
+    },
+    {
+      "id": 3,
+      "commit": "128dee0",
+      "stage": "stage0_surface_mining",
+      "owner": "train-speed-eng",
+      "description": "Scroll-agnostic 64-core Stage 0 miner/packer (mine_scroll_pool.py SharedMemory Z-band arena + async S3 prefetch + bbox-first draw_patch_in_box + fast targets.py)",
+      "verified_stage_speedup": "3.27x quiet S3 / 1.8x concurrent (10.2m -> 2.96m 1x GH200, <1.5-2.7m 2x GH200)",
+      "parity_gate": "PASS (bit-exact draw_patch_in_box & targets.py; 4/4 test_mine_scroll_pool, 3/3 test_v2_data, 4/4 verify_repo_gate)",
       "e2e_impact_sec": 0.0
     }
   ],

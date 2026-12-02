@@ -23,9 +23,30 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 pip install numpy scipy scikit-image tifffile pillow zarr numcodecs pyarrow zstandard numba
 ```
 
+### Hardware Auto-Detection Profiles (`work/pipeline/hw_profile.py`)
+
+`run_scroll_e2e.py` automatically detects the host GPU compute capability (`SM`), VRAM capacity, CPU architecture (`aarch64` Grace vs `x86_64`), core count, host RAM, and `/dev/shm` size — activating **GH200-specific accelerations** when present while preserving **guaranteed portable fallbacks** on H100, Ampere/Ada, or CPU-only machines:
+
+| Profile | Auto-Detected Hardware | Key Optimizations / Fallback Behavior |
+|---|---|---|
+| **`gh200`** | NVIDIA GH200 (`SM >= 9.0`, `>=90 GiB` HBM3, ARM64 Grace, `>=200 GiB` RAM, 900 GB/s NVLink-C2C) | Hopper SM90 64-ch WGMMA & FP8 enabled; `/dev/shm` zero-disk streaming; `grad_ckpt=False` (`bs=12`); `infer_bs=24`, `studio_bs=80` (3 shards/GPU), `-march=native` (Neoverse V2 NEON/SVE2), `mine_workers=56` |
+| **`h100`** | NVIDIA H100 / H200 (`SM >= 9.0`, `70–89 GiB` HBM3, `x86_64`) | Hopper SM90/FP8 enabled; 80 GiB VRAM-safe `grad_ckpt=True` (`bs=6×2`); `infer_bs=16`, `studio_bs=64` (2 shards/GPU), `-march=native` (AVX2/AVX-512) |
+| **`generic`** | A100 40/80 GiB, L40S 48 GiB, RTX 4090 24 GiB (`SM < 9.0` or `<70 GiB` VRAM) | Portable BF16/FP16 path (`--fp8` auto-disabled); disk-backed Zarr; VRAM-tiered `infer_bs` (`4/8/16`) & `train_bs` (`2/4/6`); `grad_ckpt=True`; 1 Studio shard/GPU; portable `-O3` C++ |
+| **`cpu`** | No CUDA GPU detected | Safe CPU-only defaults for Stage 0 mining, Stage 2 stitch/export, dashboards (`:8910`/`:8911`), Stage 5 archive/rehydrate, and `--dry-run` |
+
+Inspect the active profile on any machine or force the portable fallback pathway explicitly:
+```bash
+# Inspect auto-detected hardware profile
+python work/pipeline/hw_profile.py
+
+# Force portable fallback (e.g. for CI or non-GH200 testing)
+python work/pipeline/run_scroll_e2e.py --ct-url <S3_OR_LOCAL_ZARR_URL> --hw-profile generic --dry-run
+```
+
 ### Verify Clean Clone & Unit Tests (CPU-only, ~3s)
 ```bash
 python work/tests/verify_repo_gate.py
+python work/pipeline/test_hw_profile.py -v
 python work/pipeline/test_scroll_config.py -v
 python work/pipeline/test_pipeline_e2e.py -v
 python work/dashboard/test_fast_gallery.py -v

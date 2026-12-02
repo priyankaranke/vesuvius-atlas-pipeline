@@ -3,7 +3,7 @@
 > **Single Source of Truth** maintained by `@trace-profiler`.  
 > Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
 
-Last updated: `2026-12-02 06:23 UTC`
+Last updated: `2026-12-02 07:09 UTC`
 
 ---
 
@@ -39,6 +39,7 @@ Last updated: `2026-12-02 06:23 UTC`
 
 | Workload | Baseline (1x GH200) | Verified 1x GH200 | Verified 2x GH200 DDP | Target |
 |---|---:|---:|---:|---:|
+| Stage 0 Surface Mining (8,080 win) | **10.2m** (`13.9 win/s`) | **2.96–5.4m** (`1.8–3.27x`, `128dee0`) | **<1.5–2.7m** (`3.8–6.8x`) | `<2m` |
 | `atlas_large_v2` (2500 steps) | **141.3m** (`3.34 s/st`, `75.8GB`) | 141.3m (1.00x) | 141.3m (1.00x) | `<15m` |
 | `atlas_large_v2_1545` (1500 steps) | **88.9m** (`3.44 s/st`, `75.8GB`) | 88.9m (1.00x) | 88.9m (1.00x) | `<10m` |
 
@@ -51,6 +52,7 @@ Last updated: `2026-12-02 06:23 UTC`
 | 0 | baseline | All | — | Locked Baseline v2 (`PHerc0211_v2` & `PHerc1545_v2`) | 1.00x | Reference | `13.29h / 9.01h` (1x) |
 | 1 | `972fac7` | Studio / Clarity | `@studio-kernel-eng` | `text_clarity.py` (`4.5s`/2400 sheets) + byte-identical inline `subturbo_v2` WebP thumbs | Inline (`0m` separate thumb pass) | PASS (visual Top-20 Greek clarity PASS on `0211` & `1545`, 100% byte-identical thumbs) | `13.29h / 9.01h` (1x) |
 | 2 | `513afb2` | Pipeline / UI | `@cluster-orchestrator` | Turnkey scroll-agnostic `work/pipeline/*`, `Text Clarity ↓` default sort on `:8910`/`:8911`, docs | Enabler (`0.4s` auto-config, dual-GH200 orchestration) | PASS (17/17 tests, `:8910`/`:8911` 200 OK, 14/14 repo gate) | `13.29h / 9.01h` (1x) |
+| 3 | `128dee0` | Stage 0 Mining | `@train-speed-eng` | 64-core scroll-agnostic `mine_scroll_pool.py` (SharedMemory Z-band arena + async S3 + fast `targets.py`) | **`1.8–3.27x`** (`10.2m -> 2.96m` 1x GH200, `<1.5–2.7m` 2x) | PASS (bit-exact `draw_patch_in_box`/`targets.py`; 4/4 + 3/3 tests, 4/4 repo gate) | `13.29h / 9.01h` (infer) |
 
 *(Updated promptly upon each `@verifier` sign-off + pushed `origin/main` SHA.)*
 

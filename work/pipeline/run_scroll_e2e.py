@@ -54,6 +54,7 @@ if str(_CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(_CODE_ROOT))
 
 import archive_scroll
+import hw_profile
 import scroll_config
 
 
@@ -764,28 +765,29 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--run-id", default=None, help="Run ID (defaults to <scroll_lower>_v2)")
     ap.add_argument("--python", default=sys.executable, help="Python executable path")
 
-    # Cluster topology
+    # Cluster topology & hardware auto-detection profile
     ap.add_argument("--hosts", default=None, help="Comma-separated private VPC hosts (e.g. hostA,hostB) for Dual-GH200")
     ap.add_argument("--single-gpu", action="store_true", help="Force single-GPU execution even if --hosts is set")
     ap.add_argument("--mode", choices=("fast", "full"), default="fast", help="Pipeline speed/quality preset")
+    ap.add_argument("--hw-profile", default="auto", choices=("auto", "gh200", "h100", "generic", "cpu"), help="Hardware capability profile (default: auto-detect)")
 
     # Stage 0 & Stage 1 finetune
     ap.add_argument("--skip-finetune", action="store_true", help="Skip Stage 0 mining & Stage 1 warm-start finetune")
     ap.add_argument("--base-checkpoint", default=str(_CODE_ROOT / "runs/atlas_large_v2/atlas_large_v2_ema.pt"))
     ap.add_argument("--finetune-steps", type=int, default=800, help="Warm-start finetune steps (when finetuning)")
 
-    # Stage 1+1B inference & extraction
+    # Stage 1+1B inference & extraction (None defaults auto-filled from hw_profile)
     ap.add_argument("--slab-z", type=int, default=1280)
     ap.add_argument("--block-yx", type=int, default=1280)
-    ap.add_argument("--infer-batch-size", type=int, default=24)
+    ap.add_argument("--infer-batch-size", type=int, default=None)
     ap.add_argument("--infer-stride", type=int, default=96)
-    ap.add_argument("--compile-mode", default="max-autotune-no-cudagraphs")
+    ap.add_argument("--compile-mode", default=None)
     ap.add_argument("--tta", default="none", choices=("none", "mirror_x"))
     ap.add_argument("--tta-z-min", type=int, default=-1)
     ap.add_argument("--face-cache-half-width", type=int, default=32)
     ap.add_argument("--face-cache-band-thr", type=float, default=0.25)
-    ap.add_argument("--fetch-workers", type=int, default=32)
-    ap.add_argument("--stream-jobs", type=int, default=28)
+    ap.add_argument("--fetch-workers", type=int, default=None)
+    ap.add_argument("--stream-jobs", type=int, default=None)
     ap.add_argument("--band-thr", type=float, default=0.50)
     ap.add_argument("--band-thr-low", type=float, default=0.35)
     ap.add_argument("--min-voxels", type=int, default=600)
@@ -794,12 +796,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--aff-boost", type=float, default=2.0)
     ap.add_argument("--micro-crack-bridge", action="store_true", default=True)
     ap.add_argument("--no-stage1-zarr", action="store_true", help="Skip 500GB stage1.zarr write when supported")
-    ap.add_argument("--fp8", action="store_true", help="Enable Hopper FP8 when supported")
+    ap.add_argument("--fp8", action="store_true", help="Enable Hopper FP8 when supported (auto-disabled if SM<9.0)")
     ap.add_argument("--keep-embed-aff", action="store_true")
 
     # Stage 2 stitch & export
-    ap.add_argument("--stitch-jobs", type=int, default=48)
-    ap.add_argument("--export-jobs", type=int, default=32)
+    ap.add_argument("--stitch-jobs", type=int, default=None)
+    ap.add_argument("--export-jobs", type=int, default=None)
     ap.add_argument("--rescue-embed-dist", type=float, default=0.70)
     ap.add_argument("--max-feuilles", type=int, default=2400)
     ap.add_argument("--min-area-mm2", type=float, default=40.0)
@@ -809,9 +811,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Stage 3 Studio Ink
     ap.add_argument("--studio-checkpoint", default=os.path.expanduser("~/studio-scratch-export-check-20261028/published/model.safetensors"))
     ap.add_argument("--fli-repo", default=os.path.expanduser("~/first-letters-inference-optimized"))
-    ap.add_argument("--studio-batch-size", type=int, default=32)
-    ap.add_argument("--studio-fetch-workers", type=int, default=32)
-    ap.add_argument("--studio-shards-per-gpu", type=int, default=3)
+    ap.add_argument("--studio-batch-size", type=int, default=None)
+    ap.add_argument("--studio-fetch-workers", type=int, default=None)
+    ap.add_argument("--studio-shards-per-gpu", type=int, default=None)
     ap.add_argument("--sign-mode", default="both", choices=("both", "auto", "pos", "neg"))
     ap.add_argument("--inductor-cache", default=str(_CODE_ROOT / "runs/.inductor_cache"))
 
@@ -829,6 +831,30 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     py = args.python
+
+    # Auto-detect hardware profile (GH200 vs H100 vs generic GPU vs CPU fallback)
+    prof = hw_profile.detect_machine_profile(override=args.hw_profile)
+    if args.infer_batch_size is None:
+        args.infer_batch_size = prof.infer_batch_size
+    if args.compile_mode is None:
+        args.compile_mode = prof.infer_compile_mode
+    if args.fetch_workers is None:
+        args.fetch_workers = prof.infer_fetch_workers
+    if args.stream_jobs is None:
+        args.stream_jobs = prof.stream_jobs
+    if args.stitch_jobs is None:
+        args.stitch_jobs = prof.stitch_jobs
+    if args.export_jobs is None:
+        args.export_jobs = prof.export_jobs
+    if args.studio_batch_size is None:
+        args.studio_batch_size = prof.studio_batch_size
+    if args.studio_fetch_workers is None:
+        args.studio_fetch_workers = prof.studio_fetch_workers
+    if args.studio_shards_per_gpu is None:
+        args.studio_shards_per_gpu = prof.studio_shards_per_gpu
+    # Enforce portable fallback: never request Hopper FP8 on non-SM90 profiles
+    if args.fp8 and not prof.use_fp8_capable:
+        args.fp8 = False
 
     # Stage 0A: Auto-detect scroll Zarr metadata, papyrus bbox, umbilicus, and seed surfaces
     cfg = scroll_config.build_scroll_config(
@@ -868,6 +894,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "dual_z_split": list(split_z_bbox_for_dual_host(bbox_zyx)) if peer_host else None,
         "skip_finetune": bool(args.skip_finetune or not cfg["seeds"]["has_any_gt_or_seeds"]),
         "mode": args.mode,
+        "hw_profile": prof.to_dict(),
+        "effective_params": {
+            "infer_batch_size": args.infer_batch_size,
+            "compile_mode": args.compile_mode,
+            "fp8": args.fp8,
+            "use_shm_streaming": prof.use_shm_streaming,
+            "stream_jobs": args.stream_jobs,
+            "stitch_jobs": args.stitch_jobs,
+            "export_jobs": args.export_jobs,
+            "studio_batch_size": args.studio_batch_size,
+            "studio_shards_per_gpu": args.studio_shards_per_gpu,
+        },
     }
     (root / "e2e_plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     print(f"[e2e] Plan ({plan['topology']}): {json.dumps(plan)}", flush=True)
@@ -900,17 +938,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     active_ckpt = str(args.base_checkpoint)
     if not args.only_stage1 and not args.skip_finetune and cfg["seeds"]["has_any_gt_or_seeds"]:
         mine_script = _CODE_ROOT / "v2_data" / "mine_scroll_pool.py"
-        pool_dir = Path(args.datasets_root) / "v2_data" / f"{cfg['scroll'].lower()}_mined"
-        if mine_script.is_file() and should_run("stage0_mine_pool"):
+        atlas_dir = Path(args.datasets_root) / "ATLAS-15k-meta"
+        v2_data_root = Path(args.datasets_root) / "v2_data"
+        train_subdir = f"{cfg['scroll'].lower()}_atlas_pool"
+        pool_dir = v2_data_root / train_subdir
+        if mine_script.is_file() and atlas_dir.is_dir() and cfg["seeds"].get("atlas_15k_patches", 0) > 0 and should_run("stage0_mine_pool"):
             mine_cmd = [
                 py, str(mine_script),
                 "--scroll", str(cfg["scroll"]),
                 "--ct-url", str(cfg["ct_url"]),
-                "--out-dir", str(pool_dir),
-                "--datasets-root", str(args.datasets_root),
+                "--atlas-dir", str(atlas_dir),
+                "--out-root", str(v2_data_root),
+                "--train-subdir", train_subdir,
+                "--no-val",
+                "--workers", str(prof.mine_workers),
+                "--fetch-workers", str(prof.mine_fetch_workers),
+                "--compress", "none",
             ]
-            for sd in args.seed_dir:
-                mine_cmd += ["--seed-dir", sd]
             _run_cmd_logged(root, timings_path, timings, "stage0_mine_pool", mine_cmd, cpu_env, use_gpu=False)
 
         train_script = _CODE_ROOT / "atlas_large" / "train.py"
@@ -922,8 +966,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "--init-from", str(args.base_checkpoint),
                 "--out-dir", str(ft_dir),
                 "--max-steps", str(args.finetune_steps),
+                "--batch-size", str(prof.train_batch_size),
+                "--grad-accum", str(prof.train_grad_accum),
+                "--num-workers", str(prof.train_num_workers),
                 "--source-dir", f"{pool_dir}:0.45:1.0",
             ]
+            if not prof.train_grad_ckpt and _supports_flag(py, train_script, "--no-grad-ckpt"):
+                ft_cmd.append("--no-grad-ckpt")
             _run_cmd_logged(root, timings_path, timings, "stage1_finetune", ft_cmd, gpu_env, use_gpu=True)
         if ft_ckpt.is_file():
             active_ckpt = str(ft_ckpt)

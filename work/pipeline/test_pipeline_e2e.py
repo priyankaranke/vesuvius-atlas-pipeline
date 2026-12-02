@@ -124,6 +124,30 @@ class TestPipelineE2E(unittest.TestCase):
             self.assertEqual(plan["peer_host"], "172.26.0.2")
             self.assertEqual(plan["vol_shape_zyx"], [256, 128, 128])
             self.assertAlmostEqual(plan["voxel_um"], 9.0)
+            self.assertIn("hw_profile", plan)
+
+            # Verify GH200 vs portable generic fallback profile gating
+            run_gh = Path(td) / "run_gh200"
+            self.assertEqual(
+                e2e.main(["--ct-url", str(zarr_grp), "--run-dir", str(run_gh), "--hw-profile", "gh200", "--fp8", "--dry-run"]),
+                0,
+            )
+            plan_gh = json.loads((run_gh / "e2e_plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan_gh["hw_profile"]["name"], "gh200")
+            self.assertTrue(plan_gh["effective_params"]["fp8"])
+            self.assertEqual(plan_gh["effective_params"]["infer_batch_size"], 24)
+
+            run_gen = Path(td) / "run_generic"
+            self.assertEqual(
+                e2e.main(["--ct-url", str(zarr_grp), "--run-dir", str(run_gen), "--hw-profile", "generic", "--fp8", "--dry-run"]),
+                0,
+            )
+            plan_gen = json.loads((run_gen / "e2e_plan.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan_gen["hw_profile"]["name"], "generic")
+            # Portable fallback must automatically disable Hopper FP8!
+            self.assertFalse(plan_gen["effective_params"]["fp8"])
+            self.assertEqual(plan_gen["effective_params"]["compile_mode"], "default")
+            self.assertEqual(plan_gen["effective_params"]["studio_shards_per_gpu"], 1)
 
 
 if __name__ == "__main__":

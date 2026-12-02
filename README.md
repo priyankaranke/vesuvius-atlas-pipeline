@@ -100,7 +100,7 @@ python work/dashboard/dashboard_server.py \
 
 | Directory | Purpose |
 |---|---|
-| `work/pipeline/` | Scroll-agnostic geometry auto-detection (`scroll_config.py`), unified 1×/2× GH200 E2E runner (`run_scroll_e2e.py`), Stage 5 archiver/rehydrator (`archive_scroll.py`) |
+| `work/pipeline/` | Hardware auto-detection & portable fallbacks (`hw_profile.py`), scroll-agnostic geometry auto-detection (`scroll_config.py`), unified 1×/2× GH200 E2E runner (`run_scroll_e2e.py`), Stage 5 archiver/rehydrator (`archive_scroll.py`) |
 | `work/atlas_large/` | `AtlasLarge` 3D architecture, targets, losses, dataset prep, and warm-start trainer |
 | `work/stage1_infer/` | Fused Stage 1+1B tiled inference (`infer_fused.py`, `fused_model.py`, `tiling.py`, `face_embed_cache.py`) |
 | `work/perf_r2/` | Streaming slab fragment extractor (`slab_streamer.py`, `aff_boost=2.0`, `--micro-crack-bridge`) |
