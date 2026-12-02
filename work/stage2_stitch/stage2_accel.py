@@ -151,7 +151,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i32p, c_u64p,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_int64,
-        c_f32p, c_f32p, c_i32p, c_i32p,
+        c_i16p, c_f32p, c_f32p, c_i32p, c_i32p,
         ctypes.c_int32, ctypes.c_int32,
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.c_int32, c_i32p,
@@ -162,7 +162,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i32p, c_u64p,
         ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_int64,
-        c_f32p, c_f32p, c_i32p, c_i32p,
+        c_i16p, c_f32p, c_f32p, c_i32p, c_i32p,
         ctypes.c_int32, ctypes.c_int32,
         ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ctypes.c_int32, c_u8p,
@@ -544,6 +544,7 @@ def detect_self_stacking_cpp(
     lat_max: float = 2.0,
     min_cos: float = 0.70,
     n_threads: int = 0,
+    zyx: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     lib = _compile_or_load_lib()
     assert lib is not None
@@ -552,10 +553,16 @@ def detect_self_stacking_cpp(
     N = pos_xyz.shape[0]
     n_comp = comp_counts.shape[0]
     out_hits = np.empty(n_comp, dtype=np.int32)
+    if zyx is not None:
+        zyx_c = np.ascontiguousarray(zyx, dtype=np.int16)
+        zyx_ptr = _ptr(zyx_c, ctypes.c_int16)
+    else:
+        zyx_ptr = ctypes.POINTER(ctypes.c_int16)()
     lib.detect_self_stacking(
         _ptr(ridge_idx, ctypes.c_int32),
         _ptr(occ_bits, ctypes.c_uint64),
         D, H, W, W_words, N,
+        zyx_ptr,
         _ptr(pos_xyz, ctypes.c_float),
         _ptr(nrm_xyz, ctypes.c_float),
         _ptr(comp_id, ctypes.c_int32),
@@ -583,6 +590,7 @@ def detect_self_stacking_flagged_cpp(
     lat_max: float = 2.0,
     min_cos: float = 0.70,
     n_threads: int = 0,
+    zyx: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     lib = _compile_or_load_lib()
     assert lib is not None
@@ -596,10 +604,16 @@ def detect_self_stacking_flagged_cpp(
         cm_ptr = _ptr(cm_c, ctypes.c_uint8)
     else:
         cm_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    if zyx is not None:
+        zyx_c = np.ascontiguousarray(zyx, dtype=np.int16)
+        zyx_ptr = _ptr(zyx_c, ctypes.c_int16)
+    else:
+        zyx_ptr = ctypes.POINTER(ctypes.c_int16)()
     lib.detect_self_stacking_flagged(
         _ptr(ridge_idx, ctypes.c_int32),
         _ptr(occ_bits, ctypes.c_uint64),
         D, H, W, W_words, N,
+        zyx_ptr,
         _ptr(pos_xyz, ctypes.c_float),
         _ptr(nrm_xyz, ctypes.c_float),
         _ptr(comp_id, ctypes.c_int32),

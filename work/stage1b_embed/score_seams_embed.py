@@ -480,7 +480,17 @@ def _write_flat_scores(
     if use_bin:
         write_scores_binary(output, fs)
     else:
-        if _seam_cpp_available() and write_scores_json_cpp(output, fs):
+        has_custom_ids = False
+        if fc.seam_ids is not None and fc.n > 0:
+            check_idxs = range(fc.n) if fc.n <= 5000 else list(range(16)) + list(range(fc.n - 16, fc.n))
+            for i in check_idxs:
+                ca = fc.cube_a[i]
+                cb = fc.cube_b[i]
+                canon = f"{int(ca[0])}_{int(ca[1])}_{int(ca[2])}:{int(fc.frag_a[i])}__{int(cb[0])}_{int(cb[1])}_{int(cb[2])}:{int(fc.frag_b[i])}"
+                if fc.seam_ids[i] != canon:
+                    has_custom_ids = True
+                    break
+        if _seam_cpp_available() and not has_custom_ids and write_scores_json_cpp(output, fs):
             pass
         else:
             # Pure-Python fallback

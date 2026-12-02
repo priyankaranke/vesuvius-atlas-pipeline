@@ -22,6 +22,18 @@
 
 namespace {
 
+// Single-instruction IEEE-754 round-to-nearest-even (100% bit-identical to std::llrint
+// in default FE_TONEAREST mode, eliminating billions of libm llrint@plt calls on ARM64!).
+static inline int64_t fast_llrint(double x) {
+#if defined(__aarch64__)
+    int64_t r;
+    __asm__("fcvtns %0, %d1" : "=r"(r) : "w"(x));
+    return r;
+#else
+    return static_cast<int64_t>(std::llrint(x));
+#endif
+}
+
 static constexpr int32_t OFFSETS_13[13][3] = {
     {0, 0, 1},
     {0, 1, -1},
@@ -230,6 +242,38 @@ static inline double trilinear_band(
     return (c00 * omy + c01 * fy) * omz + (c10 * omy + c11 * fy) * fz;
 }
 
+static inline double lookup_edge_affinity_from_p2(
+    const uint8_t* __restrict__ aff_u8,
+    int64_t aD, int64_t aH, int64_t aW,
+    const int8_t* __restrict__ lut_ch,
+    const int8_t* __restrict__ lut_src,
+    int64_t off_z, int64_t off_y, int64_t off_x,
+    int64_t sz0, int64_t sy0, int64_t sx0,
+    int64_t p2z, int64_t p2y, int64_t p2x,
+    int64_t zj, int64_t yj, int64_t xj
+) {
+    const int64_t q2z = ((off_z + zj) >> 1) - sz0;
+    const int64_t q2y = ((off_y + yj) >> 1) - sy0;
+    const int64_t q2x = ((off_x + xj) >> 1) - sx0;
+    const int64_t dz2 = q2z - p2z;
+    const int64_t dy2 = q2y - p2y;
+    const int64_t dx2 = q2x - p2x;
+    if ((dz2 | dy2 | dx2) == 0) return 1.0;
+    if (dz2 < -1 || dz2 > 1 || dy2 < -1 || dy2 > 1 || dx2 < -1 || dx2 > 1) return 0.0;
+    const int64_t lidx = (dz2 + 1) * 9 + (dy2 + 1) * 3 + (dx2 + 1);
+    const int64_t ch = static_cast<int64_t>(lut_ch[lidx]);
+    if (ch < 0) return 0.5;
+    int64_t rz, ry, rx;
+    if (lut_src[lidx] == 0) {
+        rz = p2z; ry = p2y; rx = p2x;
+    } else {
+        rz = q2z; ry = q2y; rx = q2x;
+    }
+    if (rz < 0 || rz >= aD || ry < 0 || ry >= aH || rx < 0 || rx >= aW) return 0.5;
+    const int64_t idx = ((ch * aD + rz) * aH + ry) * aW + rx;
+    return static_cast<double>(aff_u8[idx]) / 255.0;
+}
+
 static inline double lookup_edge_affinity(
     const uint8_t* __restrict__ aff_u8,
     int64_t aC, int64_t aD, int64_t aH, int64_t aW,
@@ -244,26 +288,11 @@ static inline double lookup_edge_affinity(
     const int64_t p2z = ((off_z + zi) >> 1) - sz0;
     const int64_t p2y = ((off_y + yi) >> 1) - sy0;
     const int64_t p2x = ((off_x + xi) >> 1) - sx0;
-    const int64_t q2z = ((off_z + zj) >> 1) - sz0;
-    const int64_t q2y = ((off_y + yj) >> 1) - sy0;
-    const int64_t q2x = ((off_x + xj) >> 1) - sx0;
-    const int64_t dz2 = q2z - p2z;
-    const int64_t dy2 = q2y - p2y;
-    const int64_t dx2 = q2x - p2x;
-    if (dz2 == 0 && dy2 == 0 && dx2 == 0) return 1.0;
-    if (dz2 < -1 || dz2 > 1 || dy2 < -1 || dy2 > 1 || dx2 < -1 || dx2 > 1) return 0.0;
-    const int64_t lidx = (dz2 + 1) * 9 + (dy2 + 1) * 3 + (dx2 + 1);
-    const int64_t ch = static_cast<int64_t>(lut_ch[lidx]);
-    if (ch < 0) return 0.5;
-    int64_t rz, ry, rx;
-    if (lut_src[lidx] == 0) {
-        rz = p2z; ry = p2y; rx = p2x;
-    } else {
-        rz = q2z; ry = q2y; rx = q2x;
-    }
-    if (rz < 0 || rz >= aD || ry < 0 || ry >= aH || rx < 0 || rx >= aW) return 0.5;
-    const int64_t idx = ((ch * aD + rz) * aH + ry) * aW + rx;
-    return static_cast<double>(aff_u8[idx]) / 255.0;
+    return lookup_edge_affinity_from_p2(
+        aff_u8, aD, aH, aW, lut_ch, lut_src,
+        off_z, off_y, off_x, sz0, sy0, sx0,
+        p2z, p2y, p2x, zj, yj, xj
+    );
 }
 
 static inline void uf_find_parity(
@@ -339,8 +368,398 @@ static inline bool occ_bit_test(
     return ((word >> (x & 63)) & 1ULL) != 0ULL;
 }
 
+// Exact 3x3x3 binary dilation of a small local (bd x bh x b_words) occupancy bitmask.
+// Bit (z, y, x) of out_dil is 1 iff ANY bit in [z-1..z+1] x [y-1..y+1] x [x-1..x+1] of src is 1.
+static inline void dilate3x3x3_local(
+    const uint64_t* __restrict__ src,
+    int64_t bd, int64_t bh, int64_t b_words,
+    std::vector<uint64_t>& tmp_xy,
+    std::vector<uint64_t>& out_dil
+) {
+    const int64_t plane_stride = bh * b_words;
+    const size_t total = static_cast<size_t>(bd * plane_stride);
+    if (tmp_xy.size() < total) tmp_xy.resize(total);
+    if (out_dil.size() < total) out_dil.resize(total);
+
+    for (int64_t z = 0; z < bd; ++z) {
+        const uint64_t* sz = src + z * plane_stride;
+        uint64_t* dz = out_dil.data() + z * plane_stride;
+        for (int64_t y = 0; y < bh; ++y) {
+            const uint64_t* srow = sz + y * b_words;
+            uint64_t* drow = dz + y * b_words;
+            for (int64_t w = 0; w < b_words; ++w) {
+                const uint64_t cur = srow[w];
+                const uint64_t prev_hi = (w > 0) ? (srow[w - 1] >> 63) : 0ULL;
+                const uint64_t next_lo = (w + 1 < b_words) ? (srow[w + 1] << 63) : 0ULL;
+                drow[w] = cur | (cur << 1) | (cur >> 1) | prev_hi | next_lo;
+            }
+        }
+        uint64_t* tz = tmp_xy.data() + z * plane_stride;
+        for (int64_t y = 0; y < bh; ++y) {
+            const uint64_t* r0 = (y > 0) ? (dz + (y - 1) * b_words) : nullptr;
+            const uint64_t* r1 = dz + y * b_words;
+            const uint64_t* r2 = (y + 1 < bh) ? (dz + (y + 1) * b_words) : nullptr;
+            uint64_t* tr = tz + y * b_words;
+            for (int64_t w = 0; w < b_words; ++w) {
+                uint64_t v = r1[w];
+                if (r0) v |= r0[w];
+                if (r2) v |= r2[w];
+                tr[w] = v;
+            }
+        }
+    }
+    for (int64_t z = 0; z < bd; ++z) {
+        const uint64_t* p0 = (z > 0) ? (tmp_xy.data() + (z - 1) * plane_stride) : nullptr;
+        const uint64_t* p1 = tmp_xy.data() + z * plane_stride;
+        const uint64_t* p2 = (z + 1 < bd) ? (tmp_xy.data() + (z + 1) * plane_stride) : nullptr;
+        uint64_t* dst = out_dil.data() + z * plane_stride;
+        for (int64_t k = 0; k < plane_stride; ++k) {
+            uint64_t v = p1[k];
+            if (p0) v |= p0[k];
+            if (p2) v |= p2[k];
+            dst[k] = v;
+        }
+    }
+}
+
+// Parallel exact 3x3x3 binary dilation for large/global (D x H x W_words) occupancy bitmasks.
+static void dilate3x3x3_parallel(
+    const uint64_t* __restrict__ src,
+    int64_t D, int64_t H, int64_t W_words,
+    int nt,
+    std::vector<uint64_t>& tmp_xy,
+    std::vector<uint64_t>& out_dil
+) {
+    const int64_t plane_stride = H * W_words;
+    const size_t total = static_cast<size_t>(D * plane_stride);
+    if (tmp_xy.size() < total) tmp_xy.resize(total);
+    if (out_dil.size() < total) out_dil.resize(total);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+    for (int64_t z = 0; z < D; ++z) {
+        const uint64_t* sz = src + z * plane_stride;
+        uint64_t* dz = out_dil.data() + z * plane_stride;
+        for (int64_t y = 0; y < H; ++y) {
+            const uint64_t* srow = sz + y * W_words;
+            uint64_t* drow = dz + y * W_words;
+            for (int64_t w = 0; w < W_words; ++w) {
+                const uint64_t cur = srow[w];
+                const uint64_t prev_hi = (w > 0) ? (srow[w - 1] >> 63) : 0ULL;
+                const uint64_t next_lo = (w + 1 < W_words) ? (srow[w + 1] << 63) : 0ULL;
+                drow[w] = cur | (cur << 1) | (cur >> 1) | prev_hi | next_lo;
+            }
+        }
+        uint64_t* tz = tmp_xy.data() + z * plane_stride;
+        for (int64_t y = 0; y < H; ++y) {
+            const uint64_t* r0 = (y > 0) ? (dz + (y - 1) * W_words) : nullptr;
+            const uint64_t* r1 = dz + y * W_words;
+            const uint64_t* r2 = (y + 1 < H) ? (dz + (y + 1) * W_words) : nullptr;
+            uint64_t* tr = tz + y * W_words;
+            for (int64_t w = 0; w < W_words; ++w) {
+                uint64_t v = r1[w];
+                if (r0) v |= r0[w];
+                if (r2) v |= r2[w];
+                tr[w] = v;
+            }
+        }
+    }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+    for (int64_t z = 0; z < D; ++z) {
+        const uint64_t* p0 = (z > 0) ? (tmp_xy.data() + (z - 1) * plane_stride) : nullptr;
+        const uint64_t* p1 = tmp_xy.data() + z * plane_stride;
+        const uint64_t* p2 = (z + 1 < D) ? (tmp_xy.data() + (z + 1) * plane_stride) : nullptr;
+        uint64_t* dst = out_dil.data() + z * plane_stride;
+        for (int64_t k = 0; k < plane_stride; ++k) {
+            uint64_t v = p1[k];
+            if (p0) v |= p0[k];
+            if (p2) v |= p2[k];
+            dst[k] = v;
+        }
+    }
+}
+
+// Single-pass parallel exact 6-connected (STENCIL7) binary dilation for compute_cannot_link_pairs!
+static void dilate7_parallel(
+    const uint64_t* __restrict__ src,
+    int64_t D, int64_t H, int64_t W_words,
+    int nt,
+    std::vector<uint64_t>& out_dil7
+) {
+    const int64_t plane_stride = H * W_words;
+    out_dil7.resize(static_cast<size_t>(D * plane_stride));
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+    for (int64_t z = 0; z < D; ++z) {
+        const uint64_t* sz = src + z * plane_stride;
+        const uint64_t* szm = (z > 0) ? (src + (z - 1) * plane_stride) : nullptr;
+        const uint64_t* szp = (z + 1 < D) ? (src + (z + 1) * plane_stride) : nullptr;
+        uint64_t* dst_z = out_dil7.data() + z * plane_stride;
+        for (int64_t y = 0; y < H; ++y) {
+            const uint64_t* srow = sz + y * W_words;
+            const uint64_t* rym = (y > 0) ? (sz + (y - 1) * W_words) : nullptr;
+            const uint64_t* ryp = (y + 1 < H) ? (sz + (y + 1) * W_words) : nullptr;
+            const uint64_t* rzm = szm ? (szm + y * W_words) : nullptr;
+            const uint64_t* rzp = szp ? (szp + y * W_words) : nullptr;
+            uint64_t* drow = dst_z + y * W_words;
+            for (int64_t w = 0; w < W_words; ++w) {
+                const uint64_t cur = srow[w];
+                const uint64_t prev_hi = (w > 0) ? (srow[w - 1] >> 63) : 0ULL;
+                const uint64_t next_lo = (w + 1 < W_words) ? (srow[w + 1] << 63) : 0ULL;
+                uint64_t v = cur | (cur << 1) | (cur >> 1) | prev_hi | next_lo;
+                if (rym) v |= rym[w];
+                if (ryp) v |= ryp[w];
+                if (rzm) v |= rzm[w];
+                if (rzp) v |= rzp[w];
+                drow[w] = v;
+            }
+        }
+    }
+}
+
+// Parallel O(N) stable group-by-slot scatter preserving exact ascending i order per slot!
+static void parallel_group_by_slot(
+    int64_t N,
+    const int32_t* comp_id,
+    int32_t n_comp,
+    const int32_t* cid_to_slot,
+    int32_t n_slots,
+    int nt,
+    std::vector<int32_t>& slot_cnt,
+    std::vector<int64_t>& slot_off,
+    std::vector<int32_t>& all_members
+) {
+    slot_cnt.assign(static_cast<size_t>(n_slots), 0);
+    slot_off.assign(static_cast<size_t>(n_slots + 1), 0);
+    if (n_slots == 0 || N == 0) {
+        all_members.clear();
+        return;
+    }
+    const int n_chunks = (nt > 1 && N >= 262144 && n_slots <= 65536) ? nt : 1;
+    if (n_chunks == 1) {
+        for (int64_t i = 0; i < N; ++i) {
+            const int32_t c = comp_id[i];
+            if (c >= 0 && c < n_comp) {
+                const int32_t s = cid_to_slot[c];
+                if (s >= 0) slot_cnt[static_cast<size_t>(s)]++;
+            }
+        }
+        for (int32_t s = 0; s < n_slots; ++s) {
+            slot_off[static_cast<size_t>(s + 1)] = slot_off[static_cast<size_t>(s)] + slot_cnt[static_cast<size_t>(s)];
+        }
+        all_members.resize(static_cast<size_t>(slot_off[static_cast<size_t>(n_slots)]));
+        std::vector<int64_t> cur(slot_off.begin(), slot_off.begin() + n_slots);
+        for (int64_t i = 0; i < N; ++i) {
+            const int32_t c = comp_id[i];
+            if (c >= 0 && c < n_comp) {
+                const int32_t s = cid_to_slot[c];
+                if (s >= 0) all_members[static_cast<size_t>(cur[static_cast<size_t>(s)]++)] = static_cast<int32_t>(i);
+            }
+        }
+        return;
+    }
+
+    std::vector<std::vector<int32_t>> tl_cnt(static_cast<size_t>(n_chunks), std::vector<int32_t>(static_cast<size_t>(n_slots), 0));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(n_chunks)
+#endif
+    for (int t = 0; t < n_chunks; ++t) {
+        const int64_t i0 = (N * t) / n_chunks;
+        const int64_t i1 = (N * (t + 1)) / n_chunks;
+        int32_t* lc = tl_cnt[static_cast<size_t>(t)].data();
+        for (int64_t i = i0; i < i1; ++i) {
+            const int32_t c = comp_id[i];
+            if (c >= 0 && c < n_comp) {
+                const int32_t s = cid_to_slot[c];
+                if (s >= 0) lc[s]++;
+            }
+        }
+    }
+
+    std::vector<std::vector<int64_t>> tl_off(static_cast<size_t>(n_chunks), std::vector<int64_t>(static_cast<size_t>(n_slots), 0));
+    int64_t running = 0;
+    for (int32_t s = 0; s < n_slots; ++s) {
+        slot_off[static_cast<size_t>(s)] = running;
+        int32_t sc = 0;
+        for (int t = 0; t < n_chunks; ++t) {
+            tl_off[static_cast<size_t>(t)][static_cast<size_t>(s)] = running;
+            const int32_t c = tl_cnt[static_cast<size_t>(t)][static_cast<size_t>(s)];
+            running += c;
+            sc += c;
+        }
+        slot_cnt[static_cast<size_t>(s)] = sc;
+    }
+    slot_off[static_cast<size_t>(n_slots)] = running;
+    all_members.resize(static_cast<size_t>(running));
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(n_chunks)
+#endif
+    for (int t = 0; t < n_chunks; ++t) {
+        const int64_t i0 = (N * t) / n_chunks;
+        const int64_t i1 = (N * (t + 1)) / n_chunks;
+        int64_t* lo = tl_off[static_cast<size_t>(t)].data();
+        for (int64_t i = i0; i < i1; ++i) {
+            const int32_t c = comp_id[i];
+            if (c >= 0 && c < n_comp) {
+                const int32_t s = cid_to_slot[c];
+                if (s >= 0) all_members[static_cast<size_t>(lo[s]++)] = static_cast<int32_t>(i);
+            }
+        }
+    }
+}
+
+// 1-voxel-dilated 4x4x4 coarse occupancy bitmask (~743 KB for 704^3, L2-resident!).
+// Bit (bz, by, bx) is 1 iff ANY voxel in [4*bz-1..4*bz+4] x [4*by-1..4*by+4] x [4*bx-1..4*bx+4]
+// is occupied. Thus if bit (cz>>2, cy>>2, cx>>2) is 0, the entire 3x3x3 box around (cz,cy,cx)
+// is 100% mathematically guaranteed empty -> skips all 9 cache-line misses into 44 MB occ_bits!
+struct Coarse4DilOcc {
+    int64_t cD = 0, cH = 0, cW = 0, cW_words = 0;
+    std::vector<uint64_t> bits;
+
+    void build(const uint64_t* occ_bits, int64_t D, int64_t H, int64_t W, int64_t W_words, int nt) {
+        cD = (D + 3) >> 2;
+        cH = (H + 3) >> 2;
+        cW = (W + 3) >> 2;
+        cW_words = (cW + 63) >> 6;
+        bits.assign(static_cast<size_t>(cD * cH * cW_words), 0ULL);
+        const int64_t HW_w = H * W_words;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (int64_t bz = 0; bz < cD; ++bz) {
+            const int64_t z0 = (bz * 4 > 0) ? (bz * 4 - 1) : 0;
+            const int64_t z1 = (bz * 4 + 4 < D) ? (bz * 4 + 4) : (D - 1);
+            std::vector<uint64_t> row_or(static_cast<size_t>(W_words), 0ULL);
+            for (int64_t by = 0; by < cH; ++by) {
+                const int64_t y0 = (by * 4 > 0) ? (by * 4 - 1) : 0;
+                const int64_t y1 = (by * 4 + 4 < H) ? (by * 4 + 4) : (H - 1);
+                std::memset(row_or.data(), 0, static_cast<size_t>(W_words) * sizeof(uint64_t));
+                for (int64_t z = z0; z <= z1; ++z) {
+                    const uint64_t* oz = occ_bits + z * HW_w;
+                    for (int64_t y = y0; y <= y1; ++y) {
+                        const uint64_t* orow = oz + y * W_words;
+                        for (int64_t w = 0; w < W_words; ++w) {
+                            row_or[static_cast<size_t>(w)] |= orow[w];
+                        }
+                    }
+                }
+                uint64_t* out_row = bits.data() + (bz * cH + by) * cW_words;
+                for (int64_t w = 0; w < W_words; ++w) {
+                    const uint64_t cur = row_or[static_cast<size_t>(w)];
+                    const uint64_t prev_hi = (w > 0) ? (row_or[static_cast<size_t>(w - 1)] >> 63) : 0ULL;
+                    const uint64_t next_lo = (w + 1 < W_words) ? (row_or[static_cast<size_t>(w + 1)] << 63) : 0ULL;
+                    const uint64_t dil = cur | (cur << 1) | (cur >> 1) | prev_hi | next_lo;
+                    if (!dil) continue;
+                    const int64_t bx_base = w << 4;  // 16 4-voxel blocks per 64-bit word
+                    const int64_t bx_end = (bx_base + 16 < cW) ? (bx_base + 16) : cW;
+                    uint64_t mask = 0ULL;
+                    for (int64_t k = 0; bx_base + k < bx_end; ++k) {
+                        if ((dil >> (k * 4)) & 0xFULL) {
+                            mask |= (1ULL << ((bx_base + k) & 63));
+                        }
+                    }
+                    out_row[bx_base >> 6] |= mask;
+                }
+            }
+        }
+    }
+
+    inline bool may_have_nbr(int64_t cz, int64_t cy, int64_t cx) const {
+        if (cz < -1 || cz > (cD << 2) || cy < -1 || cy > (cH << 2) || cx < -1 || cx > (cW << 2)) return false;
+        const int64_t bz = (cz < 0) ? 0 : ((cz >> 2) >= cD ? (cD - 1) : (cz >> 2));
+        const int64_t by = (cy < 0) ? 0 : ((cy >> 2) >= cH ? (cH - 1) : (cy >> 2));
+        const int64_t bx = (cx < 0) ? 0 : ((cx >> 2) >= cW ? (cW - 1) : (cx >> 2));
+        return ((bits[(bz * cH + by) * cW_words + (bx >> 6)] >> (bx & 63)) & 1ULL) != 0ULL;
+    }
+};
+
+// Compact open-addressing int64 key -> int64 count hash map for thread-local aggregation.
+struct FlatKeyCountMap {
+    static constexpr int64_t EMPTY = -1;
+    std::vector<int64_t> keys;
+    std::vector<int64_t> vals;
+    size_t count = 0;
+
+    static inline uint64_t hash64(uint64_t x) {
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        x ^= x >> 33;
+        x *= 0xc4ceb9fe1a85ec53ULL;
+        x ^= x >> 33;
+        return x;
+    }
+
+    void reserve_pow2(size_t cap) {
+        size_t p = 1024;
+        while (p < cap) p <<= 1;
+        keys.assign(p, EMPTY);
+        vals.assign(p, 0);
+        count = 0;
+    }
+
+    void grow() {
+        const size_t new_cap = keys.empty() ? 1024 : (keys.size() << 1);
+        std::vector<int64_t> nk(new_cap, EMPTY);
+        std::vector<int64_t> nv(new_cap, 0);
+        const size_t mask = new_cap - 1;
+        for (size_t i = 0; i < keys.size(); ++i) {
+            const int64_t k = keys[i];
+            if (k != EMPTY) {
+                size_t idx = static_cast<size_t>(hash64(static_cast<uint64_t>(k))) & mask;
+                while (nk[idx] != EMPTY) idx = (idx + 1) & mask;
+                nk[idx] = k;
+                nv[idx] = vals[i];
+            }
+        }
+        keys.swap(nk);
+        vals.swap(nv);
+    }
+
+    inline void add(int64_t k, int64_t delta = 1) {
+        if (keys.empty() || (count + 1) * 10 >= keys.size() * 7) {
+            grow();
+        }
+        const size_t mask = keys.size() - 1;
+        size_t idx = static_cast<size_t>(hash64(static_cast<uint64_t>(k))) & mask;
+        while (true) {
+            const int64_t cur = keys[idx];
+            if (cur == k) {
+                vals[idx] += delta;
+                return;
+            }
+            if (cur == EMPTY) {
+                keys[idx] = k;
+                vals[idx] = delta;
+                count++;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+};
+
+// Reusable per-thread scratch for conflict_aware_uf_with_scratch (zero malloc contention!).
+struct ConflictUFScratch {
+    std::vector<int32_t> order;
+    std::vector<uint32_t> rkeys;
+    std::vector<int32_t> tmp;
+    std::vector<int32_t> parent;
+    std::vector<int32_t> sz;
+    std::vector<uint8_t> par;
+    std::vector<int32_t> cset_id;
+    std::vector<int32_t> root_map;
+    std::vector<FlatIntSet> conflicts;
+};
+
 // Internal C++ conflict-aware Union-Find (exact parity with Python _conflict_aware_uf).
-static void conflict_aware_uf_impl(
+static void conflict_aware_uf_with_scratch(
     int32_t n_nodes,
     const int32_t* eu,
     const int32_t* ev,
@@ -352,7 +771,8 @@ static void conflict_aware_uf_impl(
     const float* edot,  // may be nullptr (meaning all +1.0)
     int32_t* out_labels,
     uint8_t* out_par,
-    int32_t* out_n_comps
+    int32_t* out_n_comps,
+    ConflictUFScratch& sc
 ) {
     if (n_nodes == 0) {
         *out_n_comps = 0;
@@ -367,10 +787,14 @@ static void conflict_aware_uf_impl(
         return;
     }
 
-    std::vector<int32_t> order(static_cast<size_t>(n_edges));
+    auto& order = sc.order;
+    order.resize(static_cast<size_t>(n_edges));
     if (n_edges >= 256) {
         // Stable 3-pass LSD radix sort on monotonic IEEE754 (-ew) keys -> O(E), 100% exact match to mergesort!
-        std::vector<uint32_t> rkeys(static_cast<size_t>(n_edges));
+        auto& rkeys = sc.rkeys;
+        auto& tmp = sc.tmp;
+        rkeys.resize(static_cast<size_t>(n_edges));
+        tmp.resize(static_cast<size_t>(n_edges));
         for (int64_t i = 0; i < n_edges; ++i) {
             float v = -ew[i];
             if (v == 0.0f) v = 0.0f;  // canonicalize -0.0f == +0.0f
@@ -379,7 +803,6 @@ static void conflict_aware_uf_impl(
             rkeys[static_cast<size_t>(i)] = (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
             order[static_cast<size_t>(i)] = static_cast<int32_t>(i);
         }
-        std::vector<int32_t> tmp(static_cast<size_t>(n_edges));
         uint32_t hist[2048];
         // Pass 0: bits 0..10 (11 bits)
         std::memset(hist, 0, sizeof(hist));
@@ -415,26 +838,34 @@ static void conflict_aware_uf_impl(
         });
     }
 
-    std::vector<int32_t> parent(static_cast<size_t>(n_nodes));
+    auto& parent = sc.parent;
+    auto& sz = sc.sz;
+    auto& par = sc.par;
+    parent.resize(static_cast<size_t>(n_nodes));
     std::iota(parent.begin(), parent.end(), 0);
-    std::vector<int32_t> sz(static_cast<size_t>(n_nodes), 1);
-    std::vector<uint8_t> par(static_cast<size_t>(n_nodes), 0);
+    sz.assign(static_cast<size_t>(n_nodes), 1);
+    par.assign(static_cast<size_t>(n_nodes), 0);
 
-    std::vector<FlatIntSet> conflicts;
-    if (n_conf > 0) {
-        conflicts.resize(static_cast<size_t>(n_nodes));
+    const bool has_conf = (n_conf > 0);
+    auto& cset_id = sc.cset_id;
+    auto& conflicts = sc.conflicts;
+    if (has_conf) {
+        cset_id.resize(static_cast<size_t>(n_nodes));
+        std::iota(cset_id.begin(), cset_id.end(), 0);
+        if (conflicts.size() < static_cast<size_t>(n_nodes)) {
+            conflicts.resize(static_cast<size_t>(n_nodes));
+        }
         for (int64_t i = 0; i < n_conf; ++i) {
-            int32_t u = cu[i];
-            int32_t v = cv[i];
+            const int32_t u = cu[i];
+            const int32_t v = cv[i];
             if (u == v) continue;
-            conflicts[u].insert(v);
-            conflicts[v].insert(u);
+            conflicts[static_cast<size_t>(u)].insert(v);
+            conflicts[static_cast<size_t>(v)].insert(u);
         }
     }
 
-    const bool has_conf = (n_conf > 0);
     for (int64_t idx = 0; idx < n_edges; ++idx) {
-        const int32_t e = order[idx];
+        const int32_t e = order[static_cast<size_t>(idx)];
         const int32_t u = eu[e];
         const int32_t v = ev[e];
         int32_t ru, rv;
@@ -442,52 +873,91 @@ static void conflict_aware_uf_impl(
         uf_find_parity(parent.data(), par.data(), u, ru, pu);
         uf_find_parity(parent.data(), par.data(), v, rv, pv);
         if (ru == rv) continue;
-        if (has_conf && conflicts[ru].contains(rv)) continue;
+        if (has_conf && conflicts[static_cast<size_t>(cset_id[static_cast<size_t>(ru)])].contains(cset_id[static_cast<size_t>(rv)])) {
+            continue;
+        }
 
         const uint8_t eflip = (edot != nullptr && edot[e] < 0.0f) ? 1 : 0;
         const uint8_t rel = pu ^ pv ^ eflip;
-        if (sz[ru] < sz[rv]) {
+        if (sz[static_cast<size_t>(ru)] < sz[static_cast<size_t>(rv)]) {
             std::swap(ru, rv);
         }
-        parent[rv] = ru;
-        par[rv] = rel;
-        sz[ru] += sz[rv];
+        parent[static_cast<size_t>(rv)] = ru;
+        par[static_cast<size_t>(rv)] = rel;
+        sz[static_cast<size_t>(ru)] += sz[static_cast<size_t>(rv)];
 
-        if (has_conf && !conflicts[rv].empty()) {
-            FlatIntSet& cv_set = conflicts[rv];
-            FlatIntSet& cu_set = conflicts[ru];
-            cv_set.for_each([&](int32_t w) {
-                int32_t rw;
-                uint8_t pw;
-                uf_find_parity(parent.data(), par.data(), w, rw, pw);
-                if (rw != ru) {
-                    cu_set.insert(rw);
-                    FlatIntSet& cw_set = conflicts[rw];
-                    if (!cw_set.empty()) {
-                        cw_set.erase(rv);
-                        cw_set.insert(ru);
-                    }
+        if (has_conf) {
+            int32_t cu_id = cset_id[static_cast<size_t>(ru)];
+            int32_t cv_id = cset_id[static_cast<size_t>(rv)];
+            if (!conflicts[static_cast<size_t>(cv_id)].empty()) {
+                // True small-to-large conflict-set merge (O(1) when one side is empty!)
+                // while keeping UF root `ru` and `par` 100% bit-identical!
+                if (conflicts[static_cast<size_t>(cv_id)].size() > conflicts[static_cast<size_t>(cu_id)].size()) {
+                    std::swap(cu_id, cv_id);
+                    cset_id[static_cast<size_t>(ru)] = cu_id;
                 }
-            });
-            cv_set.clear();
+                FlatIntSet& cv_set = conflicts[static_cast<size_t>(cv_id)];
+                FlatIntSet& cu_set = conflicts[static_cast<size_t>(cu_id)];
+                if (!cv_set.empty()) {
+                    cv_set.for_each([&](int32_t w_cid) {
+                        if (w_cid != cu_id) {
+                            cu_set.insert(w_cid);
+                            FlatIntSet& cw_set = conflicts[static_cast<size_t>(w_cid)];
+                            cw_set.erase(cv_id);
+                            cw_set.insert(cu_id);
+                        }
+                    });
+                    cv_set.clear();
+                }
+            }
         }
     }
 
-    std::vector<int32_t> root_map(static_cast<size_t>(n_nodes), -1);
+    if (has_conf) {
+        for (int32_t i = 0; i < n_nodes; ++i) {
+            if (!conflicts[static_cast<size_t>(i)].empty()) {
+                conflicts[static_cast<size_t>(i)].clear();
+            }
+        }
+    }
+
+    auto& root_map = sc.root_map;
+    root_map.assign(static_cast<size_t>(n_nodes), -1);
     int32_t next_id = 0;
     for (int32_t i = 0; i < n_nodes; ++i) {
         int32_t r;
         uint8_t p;
         uf_find_parity(parent.data(), par.data(), i, r, p);
-        int32_t lid = root_map[r];
+        int32_t lid = root_map[static_cast<size_t>(r)];
         if (lid < 0) {
             lid = next_id++;
-            root_map[r] = lid;
+            root_map[static_cast<size_t>(r)] = lid;
         }
         out_labels[i] = lid;
         out_par[i] = p;
     }
     *out_n_comps = next_id;
+}
+
+static void conflict_aware_uf_impl(
+    int32_t n_nodes,
+    const int32_t* eu,
+    const int32_t* ev,
+    const float* ew,
+    int64_t n_edges,
+    const int32_t* cu,
+    const int32_t* cv,
+    int64_t n_conf,
+    const float* edot,
+    int32_t* out_labels,
+    uint8_t* out_par,
+    int32_t* out_n_comps
+) {
+    ConflictUFScratch sc;
+    conflict_aware_uf_with_scratch(
+        n_nodes, eu, ev, ew, n_edges, cu, cv, n_conf, edot,
+        out_labels, out_par, out_n_comps, sc
+    );
 }
 
 }  // namespace
@@ -581,7 +1051,7 @@ void* nms_pass1_compact(
                     if (d < -0.5) d = -0.5;
                     else if (d > 0.5) d = 0.5;
                 }
-                const int8_t d_i8 = static_cast<int8_t>(std::llrint(d * 250.0));
+                const int8_t d_i8 = static_cast<int8_t>(fast_llrint(d * 250.0));
                 zlist.push_back(NmsCompactEntry{
                     static_cast<uint16_t>(y),
                     static_cast<uint16_t>(x),
@@ -971,6 +1441,7 @@ void detect_self_stacking(
     const uint64_t* occ_bits,
     int64_t D, int64_t H, int64_t W, int64_t W_words,
     int64_t N,
+    const int16_t* zyx,  // optional (may be nullptr -> falls back to global occ_bits)
     const float* pos_xyz,
     const float* nrm_xyz,
     const int32_t* comp_id,
@@ -990,6 +1461,381 @@ void detect_self_stacking(
     const int64_t HW = H * W;
     const double lat_max2 = lat_max * lat_max;
     const int nt = get_num_threads_clamped(n_threads);
+
+    if (zyx != nullptr) {
+        // Fast per-component tight-bbox local_occ path: eliminates ~99.9% of 1.3 GB ridge_idx reads!
+        std::vector<int32_t> cid_to_slot(static_cast<size_t>(n_comp), -1);
+        std::vector<int32_t> active_cids;
+        active_cids.reserve(static_cast<size_t>(n_comp));
+        for (int32_t c = 0; c < n_comp; ++c) {
+            if (comp_counts[c] >= min_voxels) {
+                cid_to_slot[static_cast<size_t>(c)] = static_cast<int32_t>(active_cids.size());
+                active_cids.push_back(c);
+            }
+        }
+        const int32_t n_active = static_cast<int32_t>(active_cids.size());
+        if (n_active == 0) return;
+
+        std::vector<int32_t> slot_cnt;
+        std::vector<int64_t> slot_off;
+        std::vector<int32_t> all_members;
+        parallel_group_by_slot(N, comp_id, n_comp, cid_to_slot.data(), n_active, nt, slot_cnt, slot_off, all_members);
+
+        std::vector<int32_t> small_slots;
+        std::vector<int32_t> large_slots;
+        small_slots.reserve(static_cast<size_t>(n_active));
+        for (int32_t s = 0; s < n_active; ++s) {
+            const int32_t M = slot_cnt[static_cast<size_t>(s)];
+            if (M <= 0) continue;
+            if (M >= 65536 && nt > 1) {
+                large_slots.push_back(s);
+            } else {
+                small_slots.push_back(s);
+            }
+        }
+        // LPT ordering on small_slots for optimal load balance
+        std::sort(small_slots.begin(), small_slots.end(), [&slot_cnt](int32_t a, int32_t b) {
+            return slot_cnt[static_cast<size_t>(a)] > slot_cnt[static_cast<size_t>(b)];
+        });
+
+        // 1. Small/medium components: parallelize across components with per-thread reusable local_occ + local_dil
+        if (!small_slots.empty()) {
+            const int32_t n_small = static_cast<int32_t>(small_slots.size());
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt)
+#endif
+            {
+                std::vector<uint64_t> local_occ, tmp_xy, local_dil;
+                std::vector<int32_t> local_grid;
+                std::vector<float> lpos, lnrm;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+                for (int32_t idx = 0; idx < n_small; ++idx) {
+                    const int32_t s = small_slots[static_cast<size_t>(idx)];
+                    const int32_t cid = active_cids[static_cast<size_t>(s)];
+                    const int64_t s0 = slot_off[static_cast<size_t>(s)];
+                    const int32_t M = slot_cnt[static_cast<size_t>(s)];
+                    const int32_t* members = all_members.data() + s0;
+
+                    int32_t zmin = 32767, ymin = 32767, xmin = 32767;
+                    int32_t zmax = 0, ymax = 0, xmax = 0;
+                    for (int32_t li = 0; li < M; ++li) {
+                        const int32_t gi = members[li];
+                        const int32_t z = zyx[gi * 3 + 0];
+                        const int32_t y = zyx[gi * 3 + 1];
+                        const int32_t x = zyx[gi * 3 + 2];
+                        if (z < zmin) zmin = z;
+                        if (y < ymin) ymin = y;
+                        if (x < xmin) xmin = x;
+                        if (z > zmax) zmax = z;
+                        if (y > ymax) ymax = y;
+                        if (x > xmax) xmax = x;
+                    }
+                    const int64_t bd = static_cast<int64_t>(zmax - zmin + 1);
+                    const int64_t bh = static_cast<int64_t>(ymax - ymin + 1);
+                    const int64_t bw = static_cast<int64_t>(xmax - xmin + 1);
+                    const int64_t bhw = bh * bw;
+                    const int64_t b_words = (bw + 63) >> 6;
+                    const size_t need_occ = static_cast<size_t>(bd * bh * b_words);
+                    if (local_occ.size() < need_occ) local_occ.resize(need_occ, 0ULL);
+
+                    const bool use_lgrid = (bd * bhw <= 524288);
+                    if (use_lgrid) {
+                        const size_t need_grid = static_cast<size_t>(bd * bhw);
+                        if (local_grid.size() < need_grid) local_grid.resize(need_grid, -1);
+                        lpos.resize(static_cast<size_t>(M) * 3);
+                        lnrm.resize(static_cast<size_t>(M) * 3);
+                        for (int32_t li = 0; li < M; ++li) {
+                            const int32_t gi = members[li];
+                            const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                            const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                            const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                            local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] |= (1ULL << (lx & 63));
+                            local_grid[static_cast<size_t>(lz * bhw + ly * bw + lx)] = li;
+                            lpos[static_cast<size_t>(li) * 3 + 0] = pos_xyz[gi * 3 + 0];
+                            lpos[static_cast<size_t>(li) * 3 + 1] = pos_xyz[gi * 3 + 1];
+                            lpos[static_cast<size_t>(li) * 3 + 2] = pos_xyz[gi * 3 + 2];
+                            lnrm[static_cast<size_t>(li) * 3 + 0] = nrm_xyz[gi * 3 + 0];
+                            lnrm[static_cast<size_t>(li) * 3 + 1] = nrm_xyz[gi * 3 + 1];
+                            lnrm[static_cast<size_t>(li) * 3 + 2] = nrm_xyz[gi * 3 + 2];
+                        }
+                    } else {
+                        for (int32_t li = 0; li < M; ++li) {
+                            const int32_t gi = members[li];
+                            const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                            const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                            const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                            local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] |= (1ULL << (lx & 63));
+                        }
+                    }
+                    dilate3x3x3_local(local_occ.data(), bd, bh, b_words, tmp_xy, local_dil);
+                    const uint64_t* dil_ptr = local_dil.data();
+
+                    int32_t hits = 0;
+                    for (int32_t li = 0; li < M; ++li) {
+                        const int32_t gi = members[li];
+                        const float px = use_lgrid ? lpos[static_cast<size_t>(li) * 3 + 0] : pos_xyz[gi * 3 + 0];
+                        const float py = use_lgrid ? lpos[static_cast<size_t>(li) * 3 + 1] : pos_xyz[gi * 3 + 1];
+                        const float pz = use_lgrid ? lpos[static_cast<size_t>(li) * 3 + 2] : pos_xyz[gi * 3 + 2];
+                        const float nx = use_lgrid ? lnrm[static_cast<size_t>(li) * 3 + 0] : nrm_xyz[gi * 3 + 0];
+                        const float ny = use_lgrid ? lnrm[static_cast<size_t>(li) * 3 + 1] : nrm_xyz[gi * 3 + 1];
+                        const float nz = use_lgrid ? lnrm[static_cast<size_t>(li) * 3 + 2] : nrm_xyz[gi * 3 + 2];
+                        const double px_d = static_cast<double>(px);
+                        const double py_d = static_cast<double>(py);
+                        const double pz_d = static_cast<double>(pz);
+
+                        int hit = 0;
+                        for (int s_idx = 0; s_idx < 2 && !hit; ++s_idx) {
+                            const double sign = (s_idx == 0) ? -1.0 : 1.0;
+                            const double sx = sign * static_cast<double>(nx);
+                            const double sy = sign * static_cast<double>(ny);
+                            const double sz = sign * static_cast<double>(nz);
+                            int64_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
+                            double t = t_min;
+                            while (t <= t_max + 0.01) {
+                                const int64_t cx = static_cast<int64_t>(fast_llrint(px_d + t * sx));
+                                const int64_t cy = static_cast<int64_t>(fast_llrint(py_d + t * sy));
+                                const int64_t cz = static_cast<int64_t>(fast_llrint(pz_d + t * sz));
+                                if (cx != prev_cx || cy != prev_cy || cz != prev_cz) {
+                                    prev_cx = cx; prev_cy = cy; prev_cz = cz;
+                                    const int64_t lzc = cz - zmin;
+                                    const int64_t lyc = cy - ymin;
+                                    const int64_t lxc = cx - xmin;
+                                    if (lzc >= -1 && lzc <= bd && lyc >= -1 && lyc <= bh && lxc >= -1 && lxc <= bw) {
+                                        bool may_hit = true;
+                                        if (lzc >= 0 && lzc < bd && lyc >= 0 && lyc < bh && lxc >= 0 && lxc < bw) {
+                                            may_hit = ((dil_ptr[(lzc * bh + lyc) * b_words + (lxc >> 6)] >> (lxc & 63)) & 1ULL) != 0ULL;
+                                        }
+                                        if (may_hit) {
+                                            const int64_t lz_lo = std::max<int64_t>(0, lzc - 1);
+                                            const int64_t lz_hi = std::min<int64_t>(bd - 1, lzc + 1);
+                                            const int64_t ly_lo = std::max<int64_t>(0, lyc - 1);
+                                            const int64_t ly_hi = std::min<int64_t>(bh - 1, lyc + 1);
+                                            const int64_t lx_lo = std::max<int64_t>(0, lxc - 1);
+                                            const int64_t lx_hi = std::min<int64_t>(bw - 1, lxc + 1);
+                                            for (int64_t lz = lz_lo; lz <= lz_hi && !hit; ++lz) {
+                                                const uint64_t* occ_z = local_occ.data() + static_cast<size_t>(lz * bh * b_words);
+                                                for (int64_t ly = ly_lo; ly <= ly_hi && !hit; ++ly) {
+                                                    uint32_t m3 = occ_row_mask_3(occ_z + static_cast<size_t>(ly * b_words), lx_lo, lx_hi);
+                                                    if (!m3) continue;
+                                                    if (use_lgrid) {
+                                                        const int32_t* grid_zy = local_grid.data() + static_cast<size_t>(lz * bhw + ly * bw);
+                                                        for (int64_t lx = lx_lo; m3; ++lx, m3 >>= 1) {
+                                                            if (!(m3 & 1u)) continue;
+                                                            const int32_t lj = grid_zy[lx];
+                                                            if (lj < 0 || lj == li) continue;
+                                                            const float dot = nx * lnrm[static_cast<size_t>(lj) * 3 + 0]
+                                                                            + ny * lnrm[static_cast<size_t>(lj) * 3 + 1]
+                                                                            + nz * lnrm[static_cast<size_t>(lj) * 3 + 2];
+                                                            if (static_cast<double>(std::fabs(dot)) < min_cos) continue;
+                                                            const float vx = lpos[static_cast<size_t>(lj) * 3 + 0] - px;
+                                                            const float vy = lpos[static_cast<size_t>(lj) * 3 + 1] - py;
+                                                            const float vz = lpos[static_cast<size_t>(lj) * 3 + 2] - pz;
+                                                            const float along = std::fabs(vx * nx + vy * ny + vz * nz);
+                                                            if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
+                                                            const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
+                                                            if (static_cast<double>(lat2) < lat_max2) {
+                                                                hit = 1;
+                                                                break;
+                                                            }
+                                                        }
+                                                    } else {
+                                                        const int32_t* rid_zy = ridge_idx + (lz + zmin) * HW + (ly + ymin) * W;
+                                                        for (int64_t lx = lx_lo; m3; ++lx, m3 >>= 1) {
+                                                            if (!(m3 & 1u)) continue;
+                                                            const int32_t j = rid_zy[lx + xmin];
+                                                            if (j < 0 || j == gi || comp_id[j] != cid) continue;
+                                                            const float dot = nx * nrm_xyz[j * 3 + 0]
+                                                                            + ny * nrm_xyz[j * 3 + 1]
+                                                                            + nz * nrm_xyz[j * 3 + 2];
+                                                            if (static_cast<double>(std::fabs(dot)) < min_cos) continue;
+                                                            const float vx = pos_xyz[j * 3 + 0] - px;
+                                                            const float vy = pos_xyz[j * 3 + 1] - py;
+                                                            const float vz = pos_xyz[j * 3 + 2] - pz;
+                                                            const float along = std::fabs(vx * nx + vy * ny + vz * nz);
+                                                            if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
+                                                            const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
+                                                            if (static_cast<double>(lat2) < lat_max2) {
+                                                                hit = 1;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (hit) break;
+                                t += 0.75;
+                            }
+                        }
+                        if (hit) hits++;
+                    }
+                    out_self_hits[cid] = hits;
+
+                    // Clear ONLY the M touched entries in O(M)
+                    if (use_lgrid) {
+                        for (int32_t li = 0; li < M; ++li) {
+                            const int32_t gi = members[li];
+                            const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                            const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                            const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                            local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] = 0ULL;
+                            local_grid[static_cast<size_t>(lz * bhw + ly * bw + lx)] = -1;
+                        }
+                    } else {
+                        for (int32_t li = 0; li < M; ++li) {
+                            const int32_t gi = members[li];
+                            const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                            const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                            const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                            local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] = 0ULL;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Large components (M >= 65536): shared tight-bbox local_occ + parallel local_dil!
+        if (!large_slots.empty()) {
+            std::vector<uint64_t> shared_occ, tmp_xy, shared_dil;
+            for (int32_t s : large_slots) {
+                const int32_t cid = active_cids[static_cast<size_t>(s)];
+                const int64_t s0 = slot_off[static_cast<size_t>(s)];
+                const int32_t M = slot_cnt[static_cast<size_t>(s)];
+                const int32_t* members = all_members.data() + s0;
+
+                int32_t zmin = 32767, ymin = 32767, xmin = 32767;
+                int32_t zmax = 0, ymax = 0, xmax = 0;
+                for (int32_t li = 0; li < M; ++li) {
+                    const int32_t gi = members[li];
+                    const int32_t z = zyx[gi * 3 + 0];
+                    const int32_t y = zyx[gi * 3 + 1];
+                    const int32_t x = zyx[gi * 3 + 2];
+                    if (z < zmin) zmin = z;
+                    if (y < ymin) ymin = y;
+                    if (x < xmin) xmin = x;
+                    if (z > zmax) zmax = z;
+                    if (y > ymax) ymax = y;
+                    if (x > xmax) xmax = x;
+                }
+                const int64_t bd = static_cast<int64_t>(zmax - zmin + 1);
+                const int64_t bh = static_cast<int64_t>(ymax - ymin + 1);
+                const int64_t bw = static_cast<int64_t>(xmax - xmin + 1);
+                const int64_t b_words = (bw + 63) >> 6;
+                const size_t need_occ = static_cast<size_t>(bd * bh * b_words);
+                if (shared_occ.size() < need_occ) shared_occ.resize(need_occ, 0ULL);
+
+                for (int32_t li = 0; li < M; ++li) {
+                    const int32_t gi = members[li];
+                    const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                    const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                    const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                    shared_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] |= (1ULL << (lx & 63));
+                }
+                dilate3x3x3_parallel(shared_occ.data(), bd, bh, b_words, nt, tmp_xy, shared_dil);
+                const uint64_t* dil_ptr = shared_dil.data();
+
+                int32_t total_hits = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 2048) reduction(+:total_hits) num_threads(nt)
+#endif
+                for (int32_t li = 0; li < M; ++li) {
+                    const int32_t gi = members[li];
+                    const float px = pos_xyz[gi * 3 + 0];
+                    const float py = pos_xyz[gi * 3 + 1];
+                    const float pz = pos_xyz[gi * 3 + 2];
+                    const float nx = nrm_xyz[gi * 3 + 0];
+                    const float ny = nrm_xyz[gi * 3 + 1];
+                    const float nz = nrm_xyz[gi * 3 + 2];
+                    const double px_d = static_cast<double>(px);
+                    const double py_d = static_cast<double>(py);
+                    const double pz_d = static_cast<double>(pz);
+
+                    int hit = 0;
+                    for (int s_idx = 0; s_idx < 2 && !hit; ++s_idx) {
+                        const double sign = (s_idx == 0) ? -1.0 : 1.0;
+                        const double sx = sign * static_cast<double>(nx);
+                        const double sy = sign * static_cast<double>(ny);
+                        const double sz = sign * static_cast<double>(nz);
+                        int64_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
+                        double t = t_min;
+                        while (t <= t_max + 0.01) {
+                            const int64_t cx = static_cast<int64_t>(fast_llrint(px_d + t * sx));
+                            const int64_t cy = static_cast<int64_t>(fast_llrint(py_d + t * sy));
+                            const int64_t cz = static_cast<int64_t>(fast_llrint(pz_d + t * sz));
+                            if (cx != prev_cx || cy != prev_cy || cz != prev_cz) {
+                                prev_cx = cx; prev_cy = cy; prev_cz = cz;
+                                const int64_t lzc = cz - zmin;
+                                const int64_t lyc = cy - ymin;
+                                const int64_t lxc = cx - xmin;
+                                if (lzc >= -1 && lzc <= bd && lyc >= -1 && lyc <= bh && lxc >= -1 && lxc <= bw) {
+                                    bool may_hit = true;
+                                    if (lzc >= 0 && lzc < bd && lyc >= 0 && lyc < bh && lxc >= 0 && lxc < bw) {
+                                        may_hit = ((dil_ptr[(lzc * bh + lyc) * b_words + (lxc >> 6)] >> (lxc & 63)) & 1ULL) != 0ULL;
+                                    }
+                                    if (may_hit) {
+                                        const int64_t lz_lo = std::max<int64_t>(0, lzc - 1);
+                                        const int64_t lz_hi = std::min<int64_t>(bd - 1, lzc + 1);
+                                        const int64_t ly_lo = std::max<int64_t>(0, lyc - 1);
+                                        const int64_t ly_hi = std::min<int64_t>(bh - 1, lyc + 1);
+                                        const int64_t lx_lo = std::max<int64_t>(0, lxc - 1);
+                                        const int64_t lx_hi = std::min<int64_t>(bw - 1, lxc + 1);
+                                        for (int64_t lz = lz_lo; lz <= lz_hi && !hit; ++lz) {
+                                            const uint64_t* occ_z = shared_occ.data() + static_cast<size_t>(lz * bh * b_words);
+                                            const int32_t* rid_z = ridge_idx + (lz + zmin) * HW;
+                                            for (int64_t ly = ly_lo; ly <= ly_hi && !hit; ++ly) {
+                                                uint32_t m3 = occ_row_mask_3(occ_z + static_cast<size_t>(ly * b_words), lx_lo, lx_hi);
+                                                if (!m3) continue;
+                                                const int32_t* rid_zy = rid_z + (ly + ymin) * W;
+                                                for (int64_t lx = lx_lo; m3; ++lx, m3 >>= 1) {
+                                                    if (!(m3 & 1u)) continue;
+                                                    const int32_t j = rid_zy[lx + xmin];
+                                                    if (j < 0 || j == gi || comp_id[j] != cid) continue;
+                                                    const float dot = nx * nrm_xyz[j * 3 + 0]
+                                                                    + ny * nrm_xyz[j * 3 + 1]
+                                                                    + nz * nrm_xyz[j * 3 + 2];
+                                                    if (static_cast<double>(std::fabs(dot)) < min_cos) continue;
+                                                    const float vx = pos_xyz[j * 3 + 0] - px;
+                                                    const float vy = pos_xyz[j * 3 + 1] - py;
+                                                    const float vz = pos_xyz[j * 3 + 2] - pz;
+                                                    const float along = std::fabs(vx * nx + vy * ny + vz * nz);
+                                                    if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
+                                                    const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
+                                                    if (static_cast<double>(lat2) < lat_max2) {
+                                                        hit = 1;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (hit) break;
+                            t += 0.75;
+                        }
+                    }
+                    if (hit) total_hits++;
+                }
+                out_self_hits[cid] = total_hits;
+
+                for (int32_t li = 0; li < M; ++li) {
+                    const int32_t gi = members[li];
+                    const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                    const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                    const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                    shared_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] = 0ULL;
+                }
+            }
+        }
+        return;
+    }
+
+    Coarse4DilOcc c4;
+    c4.build(occ_bits, D, H, W, W_words, nt);
 
     std::vector<std::vector<int32_t>> tl_hits(static_cast<size_t>(nt), std::vector<int32_t>(static_cast<size_t>(n_comp), 0));
 
@@ -1024,11 +1870,12 @@ void detect_self_stacking(
                 int64_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
                 double t = t_min;
                 while (t <= t_max + 0.01) {
-                    const int64_t cx = static_cast<int64_t>(std::llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx)));
-                    const int64_t cy = static_cast<int64_t>(std::llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny)));
-                    const int64_t cz = static_cast<int64_t>(std::llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz)));
+                    const int64_t cx = static_cast<int64_t>(fast_llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx)));
+                    const int64_t cy = static_cast<int64_t>(fast_llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny)));
+                    const int64_t cz = static_cast<int64_t>(fast_llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz)));
                     if (cx != prev_cx || cy != prev_cy || cz != prev_cz) {
                         prev_cx = cx; prev_cy = cy; prev_cz = cz;
+                        if (c4.may_have_nbr(cz, cy, cx)) {
                         const int64_t z_lo = std::max<int64_t>(0, cz - 1);
                         const int64_t z_hi = std::min<int64_t>(D - 1, cz + 1);
                         const int64_t y_lo = std::max<int64_t>(0, cy - 1);
@@ -1067,6 +1914,7 @@ void detect_self_stacking(
                                 }
                             }
                         }
+                        }
                     }
                     if (hit) break;
                     t += 0.75;
@@ -1091,6 +1939,7 @@ void detect_self_stacking_flagged(
     const uint64_t* occ_bits,
     int64_t D, int64_t H, int64_t W, int64_t W_words,
     int64_t N,
+    const int16_t* zyx,  // optional (may be nullptr -> falls back to global occ_bits)
     const float* pos_xyz,
     const float* nrm_xyz,
     const int32_t* comp_id,
@@ -1112,6 +1961,235 @@ void detect_self_stacking_flagged(
     const int64_t HW = H * W;
     const double lat_max2 = lat_max * lat_max;
     const int nt = get_num_threads_clamped(n_threads);
+
+    if (zyx != nullptr) {
+        // Fast per-micro-patch L1-resident local_occ + local_grid path!
+        // Micro-patches are bounded inside micro_size^3 (<= 64^3): zero 1.3 GB ridge_idx reads,
+        // zero neighboring-sheet false hits, zero atomic contention, and immediate early stop!
+        std::vector<int32_t> cid_to_slot(static_cast<size_t>(n_comp), -1);
+        std::vector<int32_t> active_cids;
+        active_cids.reserve(static_cast<size_t>(n_comp));
+        for (int32_t c = 0; c < n_comp; ++c) {
+            if (comp_counts[c] >= min_voxels && (check_mask == nullptr || check_mask[c] != 0)) {
+                cid_to_slot[static_cast<size_t>(c)] = static_cast<int32_t>(active_cids.size());
+                active_cids.push_back(c);
+            }
+        }
+        const int32_t n_active = static_cast<int32_t>(active_cids.size());
+        if (n_active == 0) return;
+
+        std::vector<int32_t> slot_cnt;
+        std::vector<int64_t> slot_off;
+        std::vector<int32_t> all_members;
+        parallel_group_by_slot(N, comp_id, n_comp, cid_to_slot.data(), n_active, nt, slot_cnt, slot_off, all_members);
+
+        std::vector<int32_t> slot_order(static_cast<size_t>(n_active));
+        std::iota(slot_order.begin(), slot_order.end(), 0);
+        std::sort(slot_order.begin(), slot_order.end(), [&slot_cnt](int32_t a, int32_t b) {
+            return slot_cnt[static_cast<size_t>(a)] > slot_cnt[static_cast<size_t>(b)];
+        });
+
+#ifdef _OPENMP
+#pragma omp parallel num_threads(nt)
+#endif
+        {
+            std::vector<uint64_t> local_occ, tmp_xy, local_dil;
+            std::vector<int32_t> local_grid;
+            std::vector<float> lpos, lnrm;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 4)
+#endif
+            for (int32_t k = 0; k < n_active; ++k) {
+                const int32_t s = slot_order[static_cast<size_t>(k)];
+                const int32_t cid = active_cids[static_cast<size_t>(s)];
+                const int64_t s0 = slot_off[static_cast<size_t>(s)];
+                const int32_t M = slot_cnt[static_cast<size_t>(s)];
+                if (M <= 0) continue;
+                const int32_t* members = all_members.data() + s0;
+
+                int32_t zmin = 32767, ymin = 32767, xmin = 32767;
+                int32_t zmax = 0, ymax = 0, xmax = 0;
+                for (int32_t li = 0; li < M; ++li) {
+                    const int32_t gi = members[li];
+                    const int32_t z = zyx[gi * 3 + 0];
+                    const int32_t y = zyx[gi * 3 + 1];
+                    const int32_t x = zyx[gi * 3 + 2];
+                    if (z < zmin) zmin = z;
+                    if (y < ymin) ymin = y;
+                    if (x < xmin) xmin = x;
+                    if (z > zmax) zmax = z;
+                    if (y > ymax) ymax = y;
+                    if (x > xmax) xmax = x;
+                }
+                const int64_t bd = static_cast<int64_t>(zmax - zmin + 1);
+                const int64_t bh = static_cast<int64_t>(ymax - ymin + 1);
+                const int64_t bw = static_cast<int64_t>(xmax - xmin + 1);
+                const int64_t bhw = bh * bw;
+                const int64_t b_words = (bw + 63) >> 6;
+                const size_t need_occ = static_cast<size_t>(bd * bh * b_words);
+                if (local_occ.size() < need_occ) local_occ.resize(need_occ, 0ULL);
+
+                const bool use_lgrid = (bd * bhw <= 524288);
+                if (use_lgrid) {
+                    const size_t need_grid = static_cast<size_t>(bd * bhw);
+                    if (local_grid.size() < need_grid) local_grid.resize(need_grid, -1);
+                    lpos.resize(static_cast<size_t>(M) * 3);
+                    lnrm.resize(static_cast<size_t>(M) * 3);
+                    for (int32_t li = 0; li < M; ++li) {
+                        const int32_t gi = members[li];
+                        const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                        const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                        const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                        local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] |= (1ULL << (lx & 63));
+                        local_grid[static_cast<size_t>(lz * bhw + ly * bw + lx)] = li;
+                        lpos[static_cast<size_t>(li) * 3 + 0] = pos_xyz[gi * 3 + 0];
+                        lpos[static_cast<size_t>(li) * 3 + 1] = pos_xyz[gi * 3 + 1];
+                        lpos[static_cast<size_t>(li) * 3 + 2] = pos_xyz[gi * 3 + 2];
+                        lnrm[static_cast<size_t>(li) * 3 + 0] = nrm_xyz[gi * 3 + 0];
+                        lnrm[static_cast<size_t>(li) * 3 + 1] = nrm_xyz[gi * 3 + 1];
+                        lnrm[static_cast<size_t>(li) * 3 + 2] = nrm_xyz[gi * 3 + 2];
+                    }
+                } else {
+                    for (int32_t li = 0; li < M; ++li) {
+                        const int32_t gi = members[li];
+                        const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                        const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                        const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                        local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] |= (1ULL << (lx & 63));
+                    }
+                }
+                dilate3x3x3_local(local_occ.data(), bd, bh, b_words, tmp_xy, local_dil);
+                const uint64_t* dil_ptr = local_dil.data();
+
+                int32_t hits = 0;
+                for (int32_t li = 0; li < M; ++li) {
+                    if (early_stop_hits > 0 && hits >= early_stop_hits) break;
+                    const int32_t gi = members[li];
+                    const float px = use_lgrid ? lpos[static_cast<size_t>(li) * 3 + 0] : pos_xyz[gi * 3 + 0];
+                    const float py = use_lgrid ? lpos[static_cast<size_t>(li) * 3 + 1] : pos_xyz[gi * 3 + 1];
+                    const float pz = use_lgrid ? lpos[static_cast<size_t>(li) * 3 + 2] : pos_xyz[gi * 3 + 2];
+                    const float nx = use_lgrid ? lnrm[static_cast<size_t>(li) * 3 + 0] : nrm_xyz[gi * 3 + 0];
+                    const float ny = use_lgrid ? lnrm[static_cast<size_t>(li) * 3 + 1] : nrm_xyz[gi * 3 + 1];
+                    const float nz = use_lgrid ? lnrm[static_cast<size_t>(li) * 3 + 2] : nrm_xyz[gi * 3 + 2];
+                    const double px_d = static_cast<double>(px);
+                    const double py_d = static_cast<double>(py);
+                    const double pz_d = static_cast<double>(pz);
+
+                    int hit = 0;
+                    for (int s_idx = 0; s_idx < 2 && !hit; ++s_idx) {
+                        const double sign = (s_idx == 0) ? -1.0 : 1.0;
+                        const double sx = sign * static_cast<double>(nx);
+                        const double sy = sign * static_cast<double>(ny);
+                        const double sz = sign * static_cast<double>(nz);
+                        int64_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
+                        double t = t_min;
+                        while (t <= t_max + 0.01) {
+                            const int64_t cx = static_cast<int64_t>(fast_llrint(px_d + t * sx));
+                            const int64_t cy = static_cast<int64_t>(fast_llrint(py_d + t * sy));
+                            const int64_t cz = static_cast<int64_t>(fast_llrint(pz_d + t * sz));
+                            if (cx != prev_cx || cy != prev_cy || cz != prev_cz) {
+                                prev_cx = cx; prev_cy = cy; prev_cz = cz;
+                                const int64_t lzc = cz - zmin;
+                                const int64_t lyc = cy - ymin;
+                                const int64_t lxc = cx - xmin;
+                                if (lzc >= -1 && lzc <= bd && lyc >= -1 && lyc <= bh && lxc >= -1 && lxc <= bw) {
+                                    bool may_hit = true;
+                                    if (lzc >= 0 && lzc < bd && lyc >= 0 && lyc < bh && lxc >= 0 && lxc < bw) {
+                                        may_hit = ((dil_ptr[(lzc * bh + lyc) * b_words + (lxc >> 6)] >> (lxc & 63)) & 1ULL) != 0ULL;
+                                    }
+                                    if (may_hit) {
+                                        const int64_t lz_lo = std::max<int64_t>(0, lzc - 1);
+                                        const int64_t lz_hi = std::min<int64_t>(bd - 1, lzc + 1);
+                                        const int64_t ly_lo = std::max<int64_t>(0, lyc - 1);
+                                        const int64_t ly_hi = std::min<int64_t>(bh - 1, lyc + 1);
+                                        const int64_t lx_lo = std::max<int64_t>(0, lxc - 1);
+                                        const int64_t lx_hi = std::min<int64_t>(bw - 1, lxc + 1);
+                                        for (int64_t lz = lz_lo; lz <= lz_hi && !hit; ++lz) {
+                                            const uint64_t* occ_z = local_occ.data() + static_cast<size_t>(lz * bh * b_words);
+                                            for (int64_t ly = ly_lo; ly <= ly_hi && !hit; ++ly) {
+                                                uint32_t m3 = occ_row_mask_3(occ_z + static_cast<size_t>(ly * b_words), lx_lo, lx_hi);
+                                                if (!m3) continue;
+                                                if (use_lgrid) {
+                                                    const int32_t* grid_zy = local_grid.data() + static_cast<size_t>(lz * bhw + ly * bw);
+                                                    for (int64_t lx = lx_lo; m3; ++lx, m3 >>= 1) {
+                                                        if (!(m3 & 1u)) continue;
+                                                        const int32_t lj = grid_zy[lx];
+                                                        if (lj < 0 || lj == li) continue;
+                                                        const float dot = nx * lnrm[static_cast<size_t>(lj) * 3 + 0]
+                                                                        + ny * lnrm[static_cast<size_t>(lj) * 3 + 1]
+                                                                        + nz * lnrm[static_cast<size_t>(lj) * 3 + 2];
+                                                        if (static_cast<double>(std::fabs(dot)) < min_cos) continue;
+                                                        const float vx = lpos[static_cast<size_t>(lj) * 3 + 0] - px;
+                                                        const float vy = lpos[static_cast<size_t>(lj) * 3 + 1] - py;
+                                                        const float vz = lpos[static_cast<size_t>(lj) * 3 + 2] - pz;
+                                                        const float along = std::fabs(vx * nx + vy * ny + vz * nz);
+                                                        if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
+                                                        const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
+                                                        if (static_cast<double>(lat2) < lat_max2) {
+                                                            hit = 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                } else {
+                                                    const int32_t* rid_zy = ridge_idx + (lz + zmin) * HW + (ly + ymin) * W;
+                                                    for (int64_t lx = lx_lo; m3; ++lx, m3 >>= 1) {
+                                                        if (!(m3 & 1u)) continue;
+                                                        const int32_t j = rid_zy[lx + xmin];
+                                                        if (j < 0 || j == gi || comp_id[j] != cid) continue;
+                                                        const float dot = nx * nrm_xyz[j * 3 + 0]
+                                                                        + ny * nrm_xyz[j * 3 + 1]
+                                                                        + nz * nrm_xyz[j * 3 + 2];
+                                                        if (static_cast<double>(std::fabs(dot)) < min_cos) continue;
+                                                        const float vx = pos_xyz[j * 3 + 0] - px;
+                                                        const float vy = pos_xyz[j * 3 + 1] - py;
+                                                        const float vz = pos_xyz[j * 3 + 2] - pz;
+                                                        const float along = std::fabs(vx * nx + vy * ny + vz * nz);
+                                                        if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
+                                                        const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
+                                                        if (static_cast<double>(lat2) < lat_max2) {
+                                                            hit = 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (hit) break;
+                            t += 0.75;
+                        }
+                    }
+                    if (hit) hits++;
+                }
+                out_self_hits[cid] = hits;
+
+                if (use_lgrid) {
+                    for (int32_t li = 0; li < M; ++li) {
+                        const int32_t gi = members[li];
+                        const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                        const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                        const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                        local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] = 0ULL;
+                        local_grid[static_cast<size_t>(lz * bhw + ly * bw + lx)] = -1;
+                    }
+                } else {
+                    for (int32_t li = 0; li < M; ++li) {
+                        const int32_t gi = members[li];
+                        const int64_t lz = zyx[gi * 3 + 0] - zmin;
+                        const int64_t ly = zyx[gi * 3 + 1] - ymin;
+                        const int64_t lx = zyx[gi * 3 + 2] - xmin;
+                        local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] = 0ULL;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    Coarse4DilOcc c4;
+    c4.build(occ_bits, D, H, W, W_words, nt);
 
     std::vector<std::atomic<int32_t>> shared_hits(static_cast<size_t>(n_comp));
     for (int32_t c = 0; c < n_comp; ++c) shared_hits[static_cast<size_t>(c)].store(0, std::memory_order_relaxed);
@@ -1140,11 +2218,12 @@ void detect_self_stacking_flagged(
             int64_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
             double t = t_min;
             while (t <= t_max + 0.01) {
-                const int64_t cx = static_cast<int64_t>(std::llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx)));
-                const int64_t cy = static_cast<int64_t>(std::llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny)));
-                const int64_t cz = static_cast<int64_t>(std::llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz)));
+                const int64_t cx = static_cast<int64_t>(fast_llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx)));
+                const int64_t cy = static_cast<int64_t>(fast_llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny)));
+                const int64_t cz = static_cast<int64_t>(fast_llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz)));
                 if (cx != prev_cx || cy != prev_cy || cz != prev_cz) {
                     prev_cx = cx; prev_cy = cy; prev_cz = cz;
+                    if (c4.may_have_nbr(cz, cy, cx)) {
                     const int64_t z_lo = std::max<int64_t>(0, cz - 1);
                     const int64_t z_hi = std::min<int64_t>(D - 1, cz + 1);
                     const int64_t y_lo = std::max<int64_t>(0, cy - 1);
@@ -1182,6 +2261,7 @@ void detect_self_stacking_flagged(
                                 }
                             }
                         }
+                    }
                     }
                 }
                 if (hit) break;
@@ -1259,44 +2339,47 @@ int32_t split_flagged_micro_components(
         pid_to_slot[static_cast<size_t>(flagged[s])] = s;
     }
 
-    // Single O(N) pass collecting ONLY flagged patch members in ascending i order
-    std::vector<int32_t> slot_cnt(static_cast<size_t>(n_flagged), 0);
-    for (int64_t i = 0; i < N; ++i) {
-        const int32_t p = patch_id[i];
-        if (p >= 0 && p < cur_n_patches) {
-            const int32_t s = pid_to_slot[static_cast<size_t>(p)];
-            if (s >= 0) slot_cnt[static_cast<size_t>(s)]++;
-        }
-    }
-    std::vector<int64_t> slot_off(static_cast<size_t>(n_flagged + 1), 0);
-    for (int32_t s = 0; s < n_flagged; ++s) {
-        slot_off[static_cast<size_t>(s + 1)] = slot_off[static_cast<size_t>(s)] + slot_cnt[static_cast<size_t>(s)];
-    }
-    std::vector<int32_t> all_members(static_cast<size_t>(slot_off[static_cast<size_t>(n_flagged)]));
-    {
-        std::vector<int64_t> cur(slot_off.begin(), slot_off.begin() + n_flagged);
-        for (int64_t i = 0; i < N; ++i) {
-            const int32_t p = patch_id[i];
-            if (p >= 0 && p < cur_n_patches) {
-                const int32_t s = pid_to_slot[static_cast<size_t>(p)];
-                if (s >= 0) {
-                    all_members[static_cast<size_t>(cur[static_cast<size_t>(s)]++)] = static_cast<int32_t>(i);
-                }
-            }
-        }
-    }
-
     const bool has_aff = (aC > 0);
     const double lat_max2 = lat_max * lat_max;
     const int nt = get_num_threads_clamped(n_threads);
 
+    // Parallel O(N) scatter collecting ONLY flagged patch members in exact ascending i order
+    std::vector<int32_t> slot_cnt;
+    std::vector<int64_t> slot_off;
+    std::vector<int32_t> all_members;
+    parallel_group_by_slot(N, patch_id, cur_n_patches, pid_to_slot.data(), n_flagged, nt, slot_cnt, slot_off, all_members);
+
     std::vector<std::vector<int32_t>> sub_labels_all(static_cast<size_t>(n_flagged));
     std::vector<int32_t> n_sub_all(static_cast<size_t>(n_flagged), 1);
 
+    // LPT descending-M order for optimal OpenMP load balancing (final ID assignment remains exact s=0..n_flagged-1)
+    std::vector<int32_t> slot_order(static_cast<size_t>(n_flagged));
+    std::iota(slot_order.begin(), slot_order.end(), 0);
+    std::sort(slot_order.begin(), slot_order.end(), [&slot_cnt](int32_t a, int32_t b) {
+        return slot_cnt[static_cast<size_t>(a)] > slot_cnt[static_cast<size_t>(b)];
+    });
+
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+#pragma omp parallel num_threads(nt)
 #endif
-    for (int32_t s = 0; s < n_flagged; ++s) {
+    {
+        // Per-thread reusable scratch buffers (zero malloc/page-fault contention across threads!)
+        std::vector<int32_t> local_grid;
+        std::vector<uint64_t> local_occ, tmp_xy, local_dil;
+        std::vector<float> lpos, lnrm;
+        std::vector<uint8_t> lbval;
+        std::vector<int16_t> lzyx;
+        std::vector<float> vox_smooth;
+        std::vector<int32_t> eu, ev, cu, cv;
+        std::vector<float> ew, edot;
+        std::vector<uint8_t> pars;
+        ConflictUFScratch uf_sc;
+
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+    for (int32_t k_ord = 0; k_ord < n_flagged; ++k_ord) {
+        const int32_t s = slot_order[static_cast<size_t>(k_ord)];
         const int64_t s0 = slot_off[static_cast<size_t>(s)];
         const int64_t s1 = slot_off[static_cast<size_t>(s + 1)];
         const int32_t M = static_cast<int32_t>(s1 - s0);
@@ -1325,37 +2408,68 @@ int32_t split_flagged_micro_components(
         const int32_t bw = xmax - xmin + 1;
         const int64_t bhw = static_cast<int64_t>(bh) * bw;
         const int64_t b_words = (static_cast<int64_t>(bw) + 63) >> 6;
-        std::vector<int32_t> local_grid(static_cast<size_t>(bd) * static_cast<size_t>(bhw), -1);
-        std::vector<uint64_t> local_occ(static_cast<size_t>(bd) * static_cast<size_t>(bh) * static_cast<size_t>(b_words), 0ULL);
+        const size_t need_grid = static_cast<size_t>(bd) * static_cast<size_t>(bhw);
+        const size_t need_occ = static_cast<size_t>(bd) * static_cast<size_t>(bh) * static_cast<size_t>(b_words);
+        if (local_grid.size() < need_grid) local_grid.resize(need_grid, -1);
+        if (local_occ.size() < need_occ) local_occ.resize(need_occ, 0ULL);
+
+        // Pack per-component attributes into L2-resident contiguous arrays
+        lpos.resize(static_cast<size_t>(M) * 3);
+        lnrm.resize(static_cast<size_t>(M) * 3);
+        lbval.resize(static_cast<size_t>(M));
+        lzyx.resize(static_cast<size_t>(M) * 3);
         for (int32_t li = 0; li < M; ++li) {
             const int32_t gi = members[li];
-            const int64_t lz = zyx[gi * 3 + 0] - zmin;
-            const int64_t ly = zyx[gi * 3 + 1] - ymin;
-            const int64_t lx = zyx[gi * 3 + 2] - xmin;
+            const int16_t gz = zyx[gi * 3 + 0];
+            const int16_t gy = zyx[gi * 3 + 1];
+            const int16_t gx = zyx[gi * 3 + 2];
+            const int64_t lz = gz - zmin;
+            const int64_t ly = gy - ymin;
+            const int64_t lx = gx - xmin;
             local_grid[static_cast<size_t>(lz * bhw + ly * bw + lx)] = li;
             local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] |= (1ULL << (lx & 63));
+            lzyx[static_cast<size_t>(li) * 3 + 0] = gz;
+            lzyx[static_cast<size_t>(li) * 3 + 1] = gy;
+            lzyx[static_cast<size_t>(li) * 3 + 2] = gx;
+            lpos[static_cast<size_t>(li) * 3 + 0] = pos_xyz[gi * 3 + 0];
+            lpos[static_cast<size_t>(li) * 3 + 1] = pos_xyz[gi * 3 + 1];
+            lpos[static_cast<size_t>(li) * 3 + 2] = pos_xyz[gi * 3 + 2];
+            lnrm[static_cast<size_t>(li) * 3 + 0] = nrm_xyz[gi * 3 + 0];
+            lnrm[static_cast<size_t>(li) * 3 + 1] = nrm_xyz[gi * 3 + 1];
+            lnrm[static_cast<size_t>(li) * 3 + 2] = nrm_xyz[gi * 3 + 2];
+            lbval[static_cast<size_t>(li)] = bval[gi];
         }
 
-        std::vector<float> vox_smooth(static_cast<size_t>(M), 0.0f);
-        std::vector<int32_t> eu;
-        std::vector<int32_t> ev;
-        std::vector<float> ew;
-        eu.reserve(static_cast<size_t>(M) * 6);
-        ev.reserve(static_cast<size_t>(M) * 6);
-        ew.reserve(static_cast<size_t>(M) * 6);
+        vox_smooth.assign(static_cast<size_t>(M), 0.0f);
+        eu.clear(); ev.clear(); ew.clear();
+        if (eu.capacity() < static_cast<size_t>(M) * 6) {
+            eu.reserve(static_cast<size_t>(M) * 6);
+            ev.reserve(static_cast<size_t>(M) * 6);
+            ew.reserve(static_cast<size_t>(M) * 6);
+        }
+
+        const float* lp = lpos.data();
+        const float* ln = lnrm.data();
+        const uint8_t* lb = lbval.data();
+        const int16_t* lz_ptr = lzyx.data();
 
         for (int32_t li = 0; li < M; ++li) {
-            const int32_t gi = members[li];
-            const int32_t zi = zyx[gi * 3 + 0] - zmin;
-            const int32_t yi = zyx[gi * 3 + 1] - ymin;
-            const int32_t xi = zyx[gi * 3 + 2] - xmin;
-            const float pxi = pos_xyz[gi * 3 + 0];
-            const float pyi = pos_xyz[gi * 3 + 1];
-            const float pzi = pos_xyz[gi * 3 + 2];
-            const float nxi = nrm_xyz[gi * 3 + 0];
-            const float nyi = nrm_xyz[gi * 3 + 1];
-            const float nzi = nrm_xyz[gi * 3 + 2];
-            const double bi = static_cast<double>(bval[gi]) / 255.0;
+            const int32_t gzi = lz_ptr[li * 3 + 0];
+            const int32_t gyi = lz_ptr[li * 3 + 1];
+            const int32_t gxi = lz_ptr[li * 3 + 2];
+            const int32_t zi = gzi - zmin;
+            const int32_t yi = gyi - ymin;
+            const int32_t xi = gxi - xmin;
+            const float pxi = lp[li * 3 + 0];
+            const float pyi = lp[li * 3 + 1];
+            const float pzi = lp[li * 3 + 2];
+            const float nxi = ln[li * 3 + 0];
+            const float nyi = ln[li * 3 + 1];
+            const float nzi = ln[li * 3 + 2];
+            const double bi = static_cast<double>(lb[li]) / 255.0;
+            const int64_t p2z = has_aff ? (((off_z + gzi) >> 1) - sz0) : 0;
+            const int64_t p2y = has_aff ? (((off_y + gyi) >> 1) - sy0) : 0;
+            const int64_t p2x = has_aff ? (((off_x + gxi) >> 1) - sx0) : 0;
 
             double s_acc = 0.0;
             int32_t s_cnt = 0;
@@ -1366,31 +2480,30 @@ int32_t split_flagged_micro_components(
                 if (zj < 0 || zj >= bd || yj < 0 || yj >= bh || xj < 0 || xj >= bw) continue;
                 const int32_t lj = local_grid[static_cast<size_t>(zj * bhw + yj * bw + xj)];
                 if (lj < 0) continue;
-                const int32_t gj = members[lj];
 
                 double a_emb = 1.0;
                 if (has_aff) {
-                    a_emb = lookup_edge_affinity(
-                        aff_u8, aC, aD, aH, aW, lut_ch, lut_src,
+                    a_emb = lookup_edge_affinity_from_p2(
+                        aff_u8, aD, aH, aW, lut_ch, lut_src,
                         off_z, off_y, off_x, sz0, sy0, sx0,
-                        zyx[gi * 3 + 0], zyx[gi * 3 + 1], zyx[gi * 3 + 2],
-                        zyx[gj * 3 + 0], zyx[gj * 3 + 1], zyx[gj * 3 + 2]
+                        p2z, p2y, p2x,
+                        lz_ptr[lj * 3 + 0], lz_ptr[lj * 3 + 1], lz_ptr[lj * 3 + 2]
                     );
                     if (a_emb < aff_min_cc) continue;
                 }
-                const float nxj = nrm_xyz[gj * 3 + 0];
-                const float nyj = nrm_xyz[gj * 3 + 1];
-                const float nzj = nrm_xyz[gj * 3 + 2];
+                const float nxj = ln[lj * 3 + 0];
+                const float nyj = ln[lj * 3 + 1];
+                const float nzj = ln[lj * 3 + 2];
                 const float dot_f = std::fabs(nxi * nxj + nyi * nyj + nzi * nzj);
                 if (static_cast<double>(dot_f) < cos_thr) continue;
-                const float dx = pos_xyz[gj * 3 + 0] - pxi;
-                const float dy = pos_xyz[gj * 3 + 1] - pyi;
-                const float dz = pos_xyz[gj * 3 + 2] - pzi;
+                const float dx = lp[lj * 3 + 0] - pxi;
+                const float dy = lp[lj * 3 + 1] - pyi;
+                const float dz = lp[lj * 3 + 2] - pzi;
                 const float pi_f = std::fabs(dx * nxi + dy * nyi + dz * nzi);
                 const float pj_f = std::fabs(dx * nxj + dy * nyj + dz * nzj);
                 if (static_cast<double>(pi_f) > coplanar_thr || static_cast<double>(pj_f) > coplanar_thr) continue;
 
-                const double bj = static_cast<double>(bval[gj]) / 255.0;
+                const double bj = static_cast<double>(lb[lj]) / 255.0;
                 const double bmin = (bi < bj) ? bi : bj;
                 const float pmax_f = (pi_f > pj_f) ? pi_f : pj_f;
                 const float dot3_f = (dot_f * dot_f) * dot_f;
@@ -1413,70 +2526,83 @@ int32_t split_flagged_micro_components(
         }
 
         // Collect conflict pairs along ±normal (exact match to _collect_component_edges_and_conflicts)
-        std::vector<int32_t> cu;
-        std::vector<int32_t> cv;
-        cu.reserve(static_cast<size_t>(M) * 2);
-        cv.reserve(static_cast<size_t>(M) * 2);
+        dilate3x3x3_local(local_occ.data(), bd, bh, b_words, tmp_xy, local_dil);
+        const uint64_t* dil_ptr = local_dil.data();
+        cu.clear(); cv.clear();
+        if (cu.capacity() < static_cast<size_t>(M) * 2) {
+            cu.reserve(static_cast<size_t>(M) * 2);
+            cv.reserve(static_cast<size_t>(M) * 2);
+        }
 
         for (int32_t li = 0; li < M; ++li) {
-            const int32_t gi = members[li];
-            const float px = pos_xyz[gi * 3 + 0];
-            const float py = pos_xyz[gi * 3 + 1];
-            const float pz = pos_xyz[gi * 3 + 2];
-            const float nx = nrm_xyz[gi * 3 + 0];
-            const float ny = nrm_xyz[gi * 3 + 1];
-            const float nz = nrm_xyz[gi * 3 + 2];
+            const float px = lp[li * 3 + 0];
+            const float py = lp[li * 3 + 1];
+            const float pz = lp[li * 3 + 2];
+            const float nx = ln[li * 3 + 0];
+            const float ny = ln[li * 3 + 1];
+            const float nz = ln[li * 3 + 2];
+            const double px_d = static_cast<double>(px);
+            const double py_d = static_cast<double>(py);
+            const double pz_d = static_cast<double>(pz);
 
             for (int s_idx = 0; s_idx < 2; ++s_idx) {
                 const double sign = (s_idx == 0) ? -1.0 : 1.0;
+                const double sx = sign * static_cast<double>(nx);
+                const double sy = sign * static_cast<double>(ny);
+                const double sz = sign * static_cast<double>(nz);
                 double t = t_min;
                 int32_t last_hit = -1;
                 int32_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
                 bool prev_empty = false;
                 while (t <= t_max + 0.01) {
-                    const int32_t cx = static_cast<int32_t>(std::llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx))) - xmin;
-                    const int32_t cy = static_cast<int32_t>(std::llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny))) - ymin;
-                    const int32_t cz = static_cast<int32_t>(std::llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz))) - zmin;
+                    const int32_t cx = static_cast<int32_t>(fast_llrint(px_d + t * sx)) - xmin;
+                    const int32_t cy = static_cast<int32_t>(fast_llrint(py_d + t * sy)) - ymin;
+                    const int32_t cz = static_cast<int32_t>(fast_llrint(pz_d + t * sz)) - zmin;
                     if (prev_empty && cx == prev_cx && cy == prev_cy && cz == prev_cz) {
                         t += 0.75;
                         continue;
                     }
                     prev_cx = cx; prev_cy = cy; prev_cz = cz;
                     int32_t hit_here = -1;
-                    const int32_t z_lo = (cz - 1 > 0) ? (cz - 1) : 0;
-                    const int32_t z_hi = (cz + 1 < bd) ? (cz + 1) : (bd - 1);
-                    const int32_t y_lo = (cy - 1 > 0) ? (cy - 1) : 0;
-                    const int32_t y_hi = (cy + 1 < bh) ? (cy + 1) : (bh - 1);
-                    const int32_t x_lo = (cx - 1 > 0) ? (cx - 1) : 0;
-                    const int32_t x_hi = (cx + 1 < bw) ? (cx + 1) : (bw - 1);
-                    if (z_lo <= z_hi && y_lo <= y_hi && x_lo <= x_hi) {
-                        for (int32_t zz = z_lo; zz <= z_hi && hit_here < 0; ++zz) {
-                            const uint64_t* occ_z = local_occ.data() + static_cast<size_t>(zz) * static_cast<size_t>(bh) * static_cast<size_t>(b_words);
-                            const int32_t* grid_z = local_grid.data() + static_cast<size_t>(zz) * static_cast<size_t>(bhw);
-                            for (int32_t yy = y_lo; yy <= y_hi && hit_here < 0; ++yy) {
-                                uint32_t m3 = occ_row_mask_3(occ_z + static_cast<size_t>(yy) * static_cast<size_t>(b_words), x_lo, x_hi);
-                                if (!m3) continue;
-                                const int32_t* row = grid_z + static_cast<size_t>(yy) * static_cast<size_t>(bw);
-                                for (int32_t xx = x_lo; m3; ++xx, m3 >>= 1) {
-                                    if (!(m3 & 1u)) continue;
-                                    const int32_t lj = row[xx];
-                                    if (lj < 0 || lj == li || lj == last_hit) continue;
-                                    const int32_t gj = members[lj];
-                                    const float dot = std::fabs(
-                                        nx * nrm_xyz[gj * 3 + 0]
-                                        + ny * nrm_xyz[gj * 3 + 1]
-                                        + nz * nrm_xyz[gj * 3 + 2]
-                                    );
-                                    if (static_cast<double>(dot) < 0.70) continue;
-                                    const float vx = pos_xyz[gj * 3 + 0] - px;
-                                    const float vy = pos_xyz[gj * 3 + 1] - py;
-                                    const float vz = pos_xyz[gj * 3 + 2] - pz;
-                                    const float along = std::fabs(vx * nx + vy * ny + vz * nz);
-                                    if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
-                                    const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
-                                    if (static_cast<double>(lat2) < lat_max2) {
-                                        hit_here = lj;
-                                        break;
+                    if (cz >= -1 && cz <= bd && cy >= -1 && cy <= bh && cx >= -1 && cx <= bw) {
+                        bool may_hit = true;
+                        if (cz >= 0 && cz < bd && cy >= 0 && cy < bh && cx >= 0 && cx < bw) {
+                            may_hit = ((dil_ptr[(static_cast<int64_t>(cz) * bh + cy) * b_words + (cx >> 6)] >> (cx & 63)) & 1ULL) != 0ULL;
+                        }
+                        if (may_hit) {
+                            const int32_t z_lo = (cz - 1 > 0) ? (cz - 1) : 0;
+                            const int32_t z_hi = (cz + 1 < bd) ? (cz + 1) : (bd - 1);
+                            const int32_t y_lo = (cy - 1 > 0) ? (cy - 1) : 0;
+                            const int32_t y_hi = (cy + 1 < bh) ? (cy + 1) : (bh - 1);
+                            const int32_t x_lo = (cx - 1 > 0) ? (cx - 1) : 0;
+                            const int32_t x_hi = (cx + 1 < bw) ? (cx + 1) : (bw - 1);
+                            for (int32_t zz = z_lo; zz <= z_hi && hit_here < 0; ++zz) {
+                                const uint64_t* occ_z = local_occ.data() + static_cast<size_t>(zz) * static_cast<size_t>(bh) * static_cast<size_t>(b_words);
+                                const int32_t* grid_z = local_grid.data() + static_cast<size_t>(zz) * static_cast<size_t>(bhw);
+                                for (int32_t yy = y_lo; yy <= y_hi && hit_here < 0; ++yy) {
+                                    uint32_t m3 = occ_row_mask_3(occ_z + static_cast<size_t>(yy) * static_cast<size_t>(b_words), x_lo, x_hi);
+                                    if (!m3) continue;
+                                    const int32_t* row = grid_z + static_cast<size_t>(yy) * static_cast<size_t>(bw);
+                                    for (int32_t xx = x_lo; m3; ++xx, m3 >>= 1) {
+                                        if (!(m3 & 1u)) continue;
+                                        const int32_t lj = row[xx];
+                                        if (lj < 0 || lj == li || lj == last_hit) continue;
+                                        const float dot = std::fabs(
+                                            nx * ln[lj * 3 + 0]
+                                            + ny * ln[lj * 3 + 1]
+                                            + nz * ln[lj * 3 + 2]
+                                        );
+                                        if (static_cast<double>(dot) < 0.70) continue;
+                                        const float vx = lp[lj * 3 + 0] - px;
+                                        const float vy = lp[lj * 3 + 1] - py;
+                                        const float vz = lp[lj * 3 + 2] - pz;
+                                        const float along = std::fabs(vx * nx + vy * ny + vz * nz);
+                                        if (static_cast<double>(along) < t_min || static_cast<double>(along) > t_max) continue;
+                                        const float lat2 = (vx * vx + vy * vy + vz * vz) - along * along;
+                                        if (static_cast<double>(lat2) < lat_max2) {
+                                            hit_here = lj;
+                                            break;
+                                        }
                                     }
                                 }
                             }
@@ -1495,28 +2621,37 @@ int32_t split_flagged_micro_components(
             }
         }
 
+        // Clear ONLY the M occupied entries of reusable local_grid/local_occ in O(M)!
+        for (int32_t li = 0; li < M; ++li) {
+            const int64_t lz = lz_ptr[li * 3 + 0] - zmin;
+            const int64_t ly = lz_ptr[li * 3 + 1] - ymin;
+            const int64_t lx = lz_ptr[li * 3 + 2] - xmin;
+            local_grid[static_cast<size_t>(lz * bhw + ly * bw + lx)] = -1;
+            local_occ[static_cast<size_t>((lz * bh + ly) * b_words + (lx >> 6))] = 0ULL;
+        }
+
         if (cu.empty() || eu.empty()) {
             n_sub_all[static_cast<size_t>(s)] = 1;
             continue;
         }
 
-        std::vector<float> edot(n_e);
+        edot.resize(n_e);
         for (size_t e = 0; e < n_e; ++e) {
-            const int32_t gu = members[eu[e]];
-            const int32_t gv = members[ev[e]];
-            edot[e] = nrm_xyz[gu * 3 + 0] * nrm_xyz[gv * 3 + 0]
-                    + nrm_xyz[gu * 3 + 1] * nrm_xyz[gv * 3 + 1]
-                    + nrm_xyz[gu * 3 + 2] * nrm_xyz[gv * 3 + 2];
+            const int32_t lu = eu[e];
+            const int32_t lv = ev[e];
+            edot[e] = ln[lu * 3 + 0] * ln[lv * 3 + 0]
+                    + ln[lu * 3 + 1] * ln[lv * 3 + 1]
+                    + ln[lu * 3 + 2] * ln[lv * 3 + 2];
         }
 
         auto& lbls = sub_labels_all[static_cast<size_t>(s)];
         lbls.resize(static_cast<size_t>(M));
-        std::vector<uint8_t> pars(static_cast<size_t>(M));
+        pars.resize(static_cast<size_t>(M));
         int32_t n_sub = 1;
-        conflict_aware_uf_impl(
+        conflict_aware_uf_with_scratch(
             M, eu.data(), ev.data(), ew.data(), static_cast<int64_t>(n_e),
             cu.data(), cv.data(), static_cast<int64_t>(cu.size()),
-            edot.data(), lbls.data(), pars.data(), &n_sub
+            edot.data(), lbls.data(), pars.data(), &n_sub, uf_sc
         );
         n_sub_all[static_cast<size_t>(s)] = n_sub;
 
@@ -1530,6 +2665,7 @@ int32_t split_flagged_micro_components(
             }
         }
     }
+    }  // end omp parallel
 
     // Sequentially assign new patch IDs in exact flagged order (100% deterministic!)
     int32_t next_pid = cur_n_patches;
@@ -1809,8 +2945,14 @@ void* extract_superpatch_conflicts_agg(
     const double lat_max2 = lat_max * lat_max;
     const int nt = get_num_threads_clamped(n_threads);
     const int64_t np64 = static_cast<int64_t>(n_patches);
+    std::vector<uint64_t> tmp_xy, dil_occ;
+    dilate3x3x3_parallel(occ_bits, D, H, W_words, nt, tmp_xy, dil_occ);
+    tmp_xy.clear();
+    tmp_xy.shrink_to_fit();
+    const uint64_t* dil_ptr = dil_occ.data();
 
-    std::vector<std::vector<int64_t>> tl_keys(static_cast<size_t>(nt));
+    std::vector<FlatKeyCountMap> tl_maps(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) tl_maps[static_cast<size_t>(t)].reserve_pow2(16384);
 
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nt)
@@ -1821,8 +2963,7 @@ void* extract_superpatch_conflicts_agg(
 #else
         const int tid = 0;
 #endif
-        auto& out_k = tl_keys[static_cast<size_t>(tid)];
-        out_k.reserve(static_cast<size_t>(n_samples / nt + 256));
+        auto& out_map = tl_maps[static_cast<size_t>(tid)];
 
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 4096)
@@ -1838,19 +2979,26 @@ void* extract_superpatch_conflicts_agg(
             const float nx = nrm_xyz[i * 3 + 0];
             const float ny = nrm_xyz[i * 3 + 1];
             const float nz = nrm_xyz[i * 3 + 2];
+            const double px_d = static_cast<double>(px);
+            const double py_d = static_cast<double>(py);
+            const double pz_d = static_cast<double>(pz);
 
             for (int s_idx = 0; s_idx < 2; ++s_idx) {
                 const double sign = (s_idx == 0) ? -1.0 : 1.0;
+                const double sx = sign * static_cast<double>(nx);
+                const double sy = sign * static_cast<double>(ny);
+                const double sz = sign * static_cast<double>(nz);
                 int64_t prev_cx = -999999, prev_cy = -999999, prev_cz = -999999;
                 double t = t_min;
                 int32_t hit_pb = -1;
                 while (t <= t_max + 0.01 && hit_pb < 0) {
-                    const int64_t cx = static_cast<int64_t>(std::llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx)));
-                    const int64_t cy = static_cast<int64_t>(std::llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny)));
-                    const int64_t cz = static_cast<int64_t>(std::llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz)));
+                    const int64_t cx = static_cast<int64_t>(fast_llrint(px_d + t * sx));
+                    const int64_t cy = static_cast<int64_t>(fast_llrint(py_d + t * sy));
+                    const int64_t cz = static_cast<int64_t>(fast_llrint(pz_d + t * sz));
                     if ((cx != prev_cx || cy != prev_cy || cz != prev_cz) &&
                         0 <= cz && cz < D && 0 <= cy && cy < H && 0 <= cx && cx < W) {
                         prev_cx = cx; prev_cy = cy; prev_cz = cz;
+                        if (occ_bit_test(dil_ptr, H, W_words, cz, cy, cx)) {
                         const int64_t z_lo = std::max<int64_t>(0, cz - 1);
                         const int64_t z_hi = std::min<int64_t>(D - 1, cz + 1);
                         const int64_t y_lo = std::max<int64_t>(0, cy - 1);
@@ -1862,11 +3010,11 @@ void* extract_superpatch_conflicts_agg(
                             const uint64_t* occ_z = occ_bits + zz * H * W_words;
                             const int32_t* rid_z = ridge_idx + zz * HW;
                             for (int64_t yy = y_lo; yy <= y_hi && hit_pb < 0; ++yy) {
-                                if (!occ_row_has_any_3(occ_z + yy * W_words, x_lo, x_hi)) {
-                                    continue;
-                                }
+                                uint32_t m3 = occ_row_mask_3(occ_z + yy * W_words, x_lo, x_hi);
+                                if (!m3) continue;
                                 const int32_t* rid_zy = rid_z + yy * W;
-                                for (int64_t xx = x_lo; xx <= x_hi; ++xx) {
+                                for (int64_t xx = x_lo; m3; ++xx, m3 >>= 1) {
+                                    if (!(m3 & 1u)) continue;
                                     const int32_t j = rid_zy[xx];
                                     if (j < 0) continue;
                                     const int32_t pb = patch_id[j];
@@ -1890,43 +3038,50 @@ void* extract_superpatch_conflicts_agg(
                                 }
                             }
                         }
+                        }
                     }
                     t += 0.85;
                 }
                 if (hit_pb >= 0) {
                     const int32_t a = (pa < hit_pb) ? pa : hit_pb;
                     const int32_t b = (pa < hit_pb) ? hit_pb : pa;
-                    out_k.push_back(static_cast<int64_t>(a) * np64 + static_cast<int64_t>(b));
+                    out_map.add(static_cast<int64_t>(a) * np64 + static_cast<int64_t>(b), 1);
                 }
             }
         }
     }
 
-    size_t total_k = 0;
-    for (const auto& v : tl_keys) total_k += v.size();
-    if (total_k == 0) {
+    auto& merged = tl_maps[0];
+    for (int t = 1; t < nt; ++t) {
+        const auto& m = tl_maps[static_cast<size_t>(t)];
+        for (size_t idx = 0; idx < m.keys.size(); ++idx) {
+            if (m.keys[idx] != FlatKeyCountMap::EMPTY) {
+                merged.add(m.keys[idx], m.vals[idx]);
+            }
+        }
+    }
+    if (merged.count == 0) {
         *out_n_uniq = 0;
         return handle;
     }
 
-    std::vector<int64_t> all_k;
-    all_k.reserve(total_k);
-    for (auto& v : tl_keys) {
-        all_k.insert(all_k.end(), v.begin(), v.end());
-        std::vector<int64_t>().swap(v);
+    std::vector<std::pair<int64_t, int64_t>> pairs;
+    pairs.reserve(merged.count);
+    for (size_t idx = 0; idx < merged.keys.size(); ++idx) {
+        if (merged.keys[idx] != FlatKeyCountMap::EMPTY) {
+            pairs.emplace_back(merged.keys[idx], merged.vals[idx]);
+        }
     }
-    std::sort(all_k.begin(), all_k.end());
+    std::sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 
-    size_t n_uniq = 0;
-    for (size_t i = 0; i < all_k.size(); ) {
-        size_t j = i + 1;
-        const int64_t k = all_k[i];
-        while (j < all_k.size() && all_k[j] == k) j++;
-        handle->cu.push_back(static_cast<int32_t>(k / np64));
-        handle->cv.push_back(static_cast<int32_t>(k % np64));
-        handle->counts.push_back(static_cast<int64_t>(j - i));
-        n_uniq++;
-        i = j;
+    const size_t n_uniq = pairs.size();
+    handle->cu.reserve(n_uniq);
+    handle->cv.reserve(n_uniq);
+    handle->counts.reserve(n_uniq);
+    for (const auto& kv : pairs) {
+        handle->cu.push_back(static_cast<int32_t>(kv.first / np64));
+        handle->cv.push_back(static_cast<int32_t>(kv.first % np64));
+        handle->counts.push_back(kv.second);
     }
     *out_n_uniq = static_cast<int64_t>(n_uniq);
     return handle;
@@ -2179,6 +3334,9 @@ void compute_cannot_link_pairs(
     const double lat_max2 = lat_max * lat_max;
     const int64_t n_samples = (N + stride - 1) / stride;
     const int nt = get_num_threads_clamped(n_threads);
+    std::vector<uint64_t> dil7_occ;
+    dilate7_parallel(occ_bits, D, H, W_words, nt, dil7_occ);
+    const uint64_t* dil7_ptr = dil7_occ.data();
 
     static constexpr int STENCIL7[7][3] = {
         {0, 0, 0},
@@ -2190,11 +3348,16 @@ void compute_cannot_link_pairs(
         {0, 0, -1},
     };
 
-    const bool use_sparse = (n_frags > 256);
+    // Direct dense thread-local matrix up to 128 MB total (avoids pushing 100M+ sparse pairs!)
+    const bool use_sparse = (
+        static_cast<uint64_t>(n_frags) * static_cast<uint64_t>(n_frags) * static_cast<uint64_t>(nt)
+        > 32ULL * 1024ULL * 1024ULL
+    );
     std::vector<std::vector<int32_t>> tl_hits;
-    std::vector<std::vector<uint64_t>> tl_pairs;
+    std::vector<FlatKeyCountMap> tl_maps;
     if (use_sparse) {
-        tl_pairs.resize(static_cast<size_t>(nt));
+        tl_maps.resize(static_cast<size_t>(nt));
+        for (int t = 0; t < nt; ++t) tl_maps[static_cast<size_t>(t)].reserve_pow2(16384);
     } else {
         tl_hits.resize(static_cast<size_t>(nt), std::vector<int32_t>(mat_sz, 0));
     }
@@ -2209,8 +3372,7 @@ void compute_cannot_link_pairs(
         const int tid = 0;
 #endif
         int32_t* lh = use_sparse ? nullptr : tl_hits[static_cast<size_t>(tid)].data();
-        auto* lp = use_sparse ? &tl_pairs[static_cast<size_t>(tid)] : nullptr;
-        if (lp) lp->reserve(32768);
+        FlatKeyCountMap* lm = use_sparse ? &tl_maps[static_cast<size_t>(tid)] : nullptr;
 
 #ifdef _OPENMP
 #pragma omp for schedule(dynamic, 2048)
@@ -2226,15 +3388,21 @@ void compute_cannot_link_pairs(
             const float nx = nrm_xyz[i * 3 + 0];
             const float ny = nrm_xyz[i * 3 + 1];
             const float nz = nrm_xyz[i * 3 + 2];
+            const double px_d = static_cast<double>(px);
+            const double py_d = static_cast<double>(py);
+            const double pz_d = static_cast<double>(pz);
 
             for (int s_idx = 0; s_idx < 2; ++s_idx) {
                 const double sign = (s_idx == 0) ? -1.0 : 1.0;
+                const double sx = sign * static_cast<double>(nx);
+                const double sy = sign * static_cast<double>(ny);
+                const double sz = sign * static_cast<double>(nz);
                 double t = t_min;
                 while (t <= t_max + 0.01) {
-                    const int64_t cx = static_cast<int64_t>(std::llrint(static_cast<double>(px) + sign * t * static_cast<double>(nx)));
-                    const int64_t cy = static_cast<int64_t>(std::llrint(static_cast<double>(py) + sign * t * static_cast<double>(ny)));
-                    const int64_t cz = static_cast<int64_t>(std::llrint(static_cast<double>(pz) + sign * t * static_cast<double>(nz)));
-                    if (0 <= cz && cz < D && 0 <= cy && cy < H && 0 <= cx && cx < W) {
+                    const int64_t cx = static_cast<int64_t>(fast_llrint(px_d + t * sx));
+                    const int64_t cy = static_cast<int64_t>(fast_llrint(py_d + t * sy));
+                    const int64_t cz = static_cast<int64_t>(fast_llrint(pz_d + t * sz));
+                    if (0 <= cz && cz < D && 0 <= cy && cy < H && 0 <= cx && cx < W && occ_bit_test(dil7_ptr, H, W_words, cz, cy, cx)) {
                         for (int k = 0; k < 7; ++k) {
                             const int64_t zz = cz + STENCIL7[k][0];
                             const int64_t yy = cy + STENCIL7[k][1];
@@ -2261,7 +3429,7 @@ void compute_cannot_link_pairs(
                                 if (use_sparse) {
                                     const uint32_t a = static_cast<uint32_t>(fi < fj ? fi : fj);
                                     const uint32_t b = static_cast<uint32_t>(fi < fj ? fj : fi);
-                                    lp->push_back((static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b));
+                                    lm->add(static_cast<int64_t>((static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b)), 1);
                                 } else {
                                     lh[static_cast<size_t>(fi) * n_frags + fj]++;
                                     lh[static_cast<size_t>(fj) * n_frags + fi]++;
@@ -2278,19 +3446,28 @@ void compute_cannot_link_pairs(
 
     if (use_sparse) {
         for (int t = 0; t < nt; ++t) {
-            for (uint64_t pk : tl_pairs[static_cast<size_t>(t)]) {
-                const size_t a = static_cast<size_t>(pk >> 32);
-                const size_t b = static_cast<size_t>(pk & 0xFFFFFFFFULL);
-                out_hits[a * n_frags + b]++;
-                out_hits[b * n_frags + a]++;
+            const auto& m = tl_maps[static_cast<size_t>(t)];
+            for (size_t idx = 0; idx < m.keys.size(); ++idx) {
+                if (m.keys[idx] != FlatKeyCountMap::EMPTY) {
+                    const uint64_t pk = static_cast<uint64_t>(m.keys[idx]);
+                    const size_t a = static_cast<size_t>(pk >> 32);
+                    const size_t b = static_cast<size_t>(pk & 0xFFFFFFFFULL);
+                    const int32_t cnt = static_cast<int32_t>(m.vals[idx]);
+                    out_hits[a * n_frags + b] += cnt;
+                    out_hits[b * n_frags + a] += cnt;
+                }
             }
         }
     } else {
-        for (int t = 0; t < nt; ++t) {
-            const auto& lh = tl_hits[static_cast<size_t>(t)];
-            for (size_t idx = 0; idx < mat_sz; ++idx) {
-                out_hits[idx] += lh[idx];
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nt)
+#endif
+        for (size_t idx = 0; idx < mat_sz; ++idx) {
+            int32_t s = 0;
+            for (int t = 0; t < nt; ++t) {
+                s += tl_hits[static_cast<size_t>(t)][idx];
             }
+            out_hits[idx] = s;
         }
     }
 }
@@ -2747,7 +3924,7 @@ void* voxel_bin_points_native(
         handle->out_nrm[static_cast<size_t>(out_i) * 3 + 2] = static_cast<float>(static_cast<double>(snz) / denom);
 
         const double bv_mean = static_cast<double>(sbv) / static_cast<double>(cnt);
-        long bv_r = std::llrint(bv_mean);
+        long bv_r = fast_llrint(bv_mean);
         if (bv_r < 0) bv_r = 0;
         else if (bv_r > 255) bv_r = 255;
         handle->out_bv[static_cast<size_t>(out_i)] = static_cast<uint8_t>(bv_r);
@@ -4612,7 +5789,7 @@ void parabolic_snap_batch_native(
     int32_t valley_guard,
     float* out_deltas
 ) {
-    const int32_t n_half = static_cast<int32_t>(std::llrint(max_shift_vx / step_vx));
+    const int32_t n_half = static_cast<int32_t>(fast_llrint(max_shift_vx / step_vx));
     const int32_t n_steps = 2 * n_half + 1;
     std::vector<double> prof(static_cast<size_t>(n_steps));
 

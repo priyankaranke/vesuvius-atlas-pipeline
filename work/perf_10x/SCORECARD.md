@@ -3,7 +3,7 @@
 > **Single Source of Truth** maintained by `@trace-profiler`.  
 > Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
 
-Last updated: `2026-12-02 09:14 UTC`
+Last updated: `2026-12-02 09:47 UTC`
 
 ---
 
@@ -25,15 +25,15 @@ Last updated: `2026-12-02 09:14 UTC`
 
 | Stage | `PHerc0211_v2` Baseline (47% Z TTA) | `PHerc1545_v2` Baseline (27% Z TTA) | Verified 1x GH200 (`0211` / `1545`) | Verified 2x GH200 (`0211` / `1545`) | 10x Target (2x GH200) | Primary Bottleneck |
 |---|---:|---:|---:|---:|---:|---|
-| `stage1_plus_1b_fused` | **522.82m** (`31,369s`) | **277.02m** (`16,621s`) | 522.8m / 277.0m | 522.8m / 277.0m | `<30-40m` | 51% = 6x `128^3` Conv3ds (esp. misaligned `in_ch=97->48` = `154ms`!), FP32w casts, TTA 2x, 494G Zarr |
-| `extract_stream_tail` | **9.87m** (`592s`) | **3.56m** (`214s`) | **8.27m / 2.98m** (`1.19x`, `6868111`) | **8.27m / 2.98m** | `<3-5m` | Bit-identical C++17 `+19%`; overlapped w/ Stage 1 |
+| `stage1_plus_1b_fused` | **522.82m** (`31,369s`) | **277.02m** (`16,621s`) | **268.1m / 142.1m** (`1.95x`, `7da68be`) | **134.1m / 71.0m** (`3.90x`, `7da68be`) | `<30-40m` | Milestone 1 lossless BF16 + `/dev/shm` + 2x Z-shard verified; M2 FP8/CUDNN-SDPA/TTA pending |
+| `extract_stream_tail` | **9.87m** (`592s`) | **3.56m** (`214s`) | **8.27m / 2.98m** (`1.19x`, `6868111`) | **8.27m / 2.98m** | `<3-5m` | Bit-identical C++17 `+19%` + `5.66x` H3 (`7da68be`); Slab A tail `356s` exposed as Stage 1 shrinks! |
 | `stitch_raccords_pass1` | **17.71m** (`1,062s`) | **18.00m** (`1,080s`) | **2.20m / 2.24m** (`8.0x`, `2a09a72`) | **2.20m / 2.24m** | `<2m` | **CRUSHED** (C++17 cell-grouped matcher + binary IPC + face cache) |
-| `score_seams_embed` | **35.10m** (`2,106s`) | **35.31m** (`2,119s`) | **1.09m / 1.10m** (`~32x`, `2a09a72`*) | **1.09m / 1.10m** | `<2-3m` | **CRUSHED** (C++17 `.femb` 5.9s + `hw=32` cache + `HopperFast` fallback) |
+| `score_seams_embed` | **35.10m** (`2,106s`) | **35.31m** (`2,119s`) | **1.09m / 1.10m** (`~32x`, `2a09a72`+`7da68be`) | **1.09m / 1.10m** | `<2-3m` | **CRUSHED** (`hw=32` verified `98.56%` hit in `2.4s` + C++17 `.femb` + `HopperFast` fallback) |
 | `stitch_raccords` (p2) | **13.67m** (`820s`) | **13.20m** (`792s`) | **0.68m / 0.66m** (`20.0x`, `2a09a72`) | **0.68m / 0.66m** | `<1-2m` | **CRUSHED** (`--load-face-cache` 0.66s + C++17 Global UF) |
 | `export_and_render` | **16.04m** (`962s`) | **14.01m** (`841s`) | **4.93m / 4.31m** (`3.25x`, `6868111`) | **4.93m / 4.31m** | `<2-3m` | Fork ZIP64 TOC + C++17 smooth/radix (`~3.4m` zero-disk `--pred` omitted) |
 | `verify_tifxyz` | **0.64m** (`38s`) | **0.59m** (`35s`) | **0.05m / 0.04m** (`13.3x`, `2a09a72`) | **0.05m / 0.04m** | `<0.2m` | **CRUSHED** (`--jobs 32`, `2.66s`) |
-| `studio_infer` (100% 2400) | **181.42m** (`10,885s`) | **178.86m** (`10,732s`) | 181.4m / 178.9m | 181.4m / 178.9m | `<18-25m` | `inf` = 95% (`69.4%` SM90 cuDNN conv + `26%` Triton), `sign=both` 2x, stride=64, 1x GH200 |
-| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **12.02h / 7.79h (`1.11x / 1.16x`)** | **12.02h / 7.79h** | **`<54-80m` (10x+)** | Stage 2 **`81.1m -> 8.36m` (`9.7x`)** verified! Stage 1 + Studio gates pending |
+| `studio_infer` (100% 2400) | **181.42m** (`10,885s`) | **178.86m** (`10,732s`) | 181.4m / 178.9m | 181.4m / 178.9m | `<18-25m` | `inf` = 95% (`69.4%` SM90 cuDNN conv + `26%` Triton), `sign=both` 2x, stride=64, 1x GH200 (gate pending) |
+| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **7.78h / 5.54h (`1.71x / 1.63x`)** | **5.55h / 4.35h (`2.40x / 2.07x`)** | **`<54-80m` (10x+)** | Stage 1 M1 (`3.9x` 2xGH200) + Stage 2 (`9.7x`) verified! Studio + Stage 1 M2 pending |
 
 *\*`score_seams_embed` `~1.1m` reflects Stage 1 writing `hw=32` `face_embed_cache` (`5.9s` C++17 `.femb` CPU scorer + tiny fallback).*
 
@@ -58,6 +58,7 @@ Last updated: `2026-12-02 09:14 UTC`
 | 4 | `77ea963` | HW Profile / E2E | `@cluster-orchestrator` | `hw_profile.py` (GH200/H100/generic/CPU auto-detect) + Stage 0 wiring in `run_scroll_e2e.py` + docs | Enabler (safe GH200 SM90/C2C/FP8 with portable fallback) | PASS (10/10 unit+E2E tests, 8/8 repo gate) | `13.29h / 9.01h` (1x) |
 | 5 | `2a09a72` | Stage 2 Full | `@stage2-cpp-eng` + `@cluster-orchestrator` | C++17+OpenMP stitch/seam/remesh/UF + binary IPC + Pass1->Pass2 face cache + opt-in OBJ/PLY + parallel verify | **`8.87x`** (`81.1m -> 9.15m` on `1545`: p1 `8.0x`, seam `~32x`, p2 `20.0x`, export `2.74x`, verify `13.3x`) | PASS `--mode strict` (`0.0%` diff, `seam_iou=100%`, `min_mask_iou=1.0`, `max_xyz=0.00024 vx`) | **`12.07h / 7.81h`** (1x, saves `1.2h`) |
 | 6 | `6868111` | Export + Extract | `@stage2-cpp-eng` | Fork ZIP64 TOC + `os.pread` NPZ (`10x`), C++17 `smooth_normals_from_knn` + radix sort, C++17 `extract_fragments` SBO/early-stop | **`3.25x`** export (`14.0m -> 4.31m`; Stage 2 **`9.7x`** `81.1m -> 8.36m`) + **`1.19x`** extract | PASS `--mode strict` (`0.0%` diff, `min_mask_iou=1.0`, `max_xyz=0.00024 vx`, `584/584` bit-identical extract) | **`12.02h / 7.79h`** (1x) |
+| 7 | `7da68be` | Stage 1+1B M1 | `@stage1-kernel-eng` + `@cluster-orchestrator` | `HopperFastAtlasLarge` BF16 NDHWC Triton decoder + 64-ch WGMMA pad (`97->128`, `48->64`), `12.2x` Triton aff13, `hw=32` `FaceEmbedCache` (`98.56%` hit), `/dev/shm` RAM-stream GC, `5.66x` bit-exact H3, Dual-GH200 Z-sharding | **`1.95–2.35x`** 1x GH200 (`44.7 avg / 51.1 dense blk/s`), **`~3.90x`** Dual-GH200 (`277m -> ~71m` on `1545`) | PASS Locked Slab A (`cov_band +0.032%`, `ink_top50 +1.415%`, `tifxyz 100%`, `top1 -0.095%`, 26/26 unit + 13/13 repo gate) | **`7.78h / 5.54h` (1x)** / **`5.55h / 4.35h` (2x)** |
 
 *(Updated promptly upon each `@verifier` sign-off + pushed `origin/main` SHA.)*
 

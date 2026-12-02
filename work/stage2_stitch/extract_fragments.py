@@ -1726,7 +1726,7 @@ def extract_cube_from_arrays(
             self_hits = _cpp_accel.detect_self_stacking_flagged_cpp(
                 ridge_idx, occ_bits, pos_xyz, nrm_xyz, patch_id, patch_counts,
                 micro_min_split, early_stop_hits=self_stack_min_hits,
-                check_mask=check_mask, n_threads=n_threads,
+                check_mask=check_mask, n_threads=n_threads, zyx=zyx,
             )
         else:
             self_hits = _detect_self_stacking(
@@ -2011,7 +2011,7 @@ def extract_cube_from_arrays(
         assert occ_bits is not None
         res_self = _cpp_accel.detect_self_stacking_cpp(
             ridge_idx, occ_bits, pos_xyz, nrm_xyz, frag_id, surv_counts,
-            min_voxels=1, n_threads=n_threads,
+            min_voxels=1, n_threads=n_threads, zyx=zyx,
         )
     else:
         res_self = _detect_self_stacking(
@@ -2071,7 +2071,7 @@ def extract_cube_from_arrays(
         "+X": (2, lcx1 - halo, lcx1 + halo),
     }
 
-    for fid in range(n_frags):
+    def _package_one_frag(fid: int) -> Tuple[int, Dict[str, Any], Dict[str, np.ndarray]]:
         gidx = keep_idx[f_starts[fid]:f_ends[fid]]
         f_zyx = zyx[gidx]
         f_pos_global = pos_xyz[gidx] + origin_xyz
@@ -2099,10 +2099,12 @@ def extract_cube_from_arrays(
         c_pos, c_nrm, c_bv, c_wt = _voxel_bin_points(
             core_pos, core_nrm, core_bv, core_bin_size
         )
-        arrays[f"f{fid}_core_pos"] = c_pos
-        arrays[f"f{fid}_core_nrm"] = np.clip(np.rint(c_nrm * 127.0), -127, 127).astype(np.int8)
-        arrays[f"f{fid}_core_bv"] = c_bv
-        arrays[f"f{fid}_core_wt"] = c_wt
+        f_arrs: Dict[str, np.ndarray] = {
+            f"f{fid}_core_pos": c_pos,
+            f"f{fid}_core_nrm": np.clip(np.rint(c_nrm * 127.0), -127, 127).astype(np.int8),
+            f"f{fid}_core_bv": c_bv,
+            f"f{fid}_core_wt": c_wt,
+        }
 
         face_voxel_counts: Dict[str, int] = {}
         for fname in FACE_NAMES:
@@ -2117,29 +2119,40 @@ def extract_cube_from_arrays(
                     f_bv[in_strip],
                     strip_bin_size,
                 )
-                arrays[f"f{fid}_strip_{fname}_pos"] = s_pos
-                arrays[f"f{fid}_strip_{fname}_nrm"] = np.clip(
+                f_arrs[f"f{fid}_strip_{fname}_pos"] = s_pos
+                f_arrs[f"f{fid}_strip_{fname}_nrm"] = np.clip(
                     np.rint(s_nrm * 127.0), -127, 127
                 ).astype(np.int8)
-                arrays[f"f{fid}_strip_{fname}_wt"] = s_wt
+                f_arrs[f"f{fid}_strip_{fname}_wt"] = s_wt
 
         bbox_min = core_pos.min(axis=0).tolist()
         bbox_max = core_pos.max(axis=0).tolist()
-        fragments_meta.append(
-            {
-                "frag_id": int(fid),
-                "n_core_voxels": int(len(core_zyx)),
-                "n_total_voxels": int(len(gidx)),
-                "n_core_binned": int(len(c_pos)),
-                "area_vx2": round(float(area_vx2), 2),
-                "area_mm2": round(float(area_mm2), 4),
-                "mean_band": round(float(core_bv.mean()) / 255.0, 4),
-                "residual_self_stack_hits": int(res_self[fid]),
-                "bbox_xyz_min": [round(v, 2) for v in bbox_min],
-                "bbox_xyz_max": [round(v, 2) for v in bbox_max],
-                "face_voxel_counts": face_voxel_counts,
-            }
-        )
+        f_meta = {
+            "frag_id": int(fid),
+            "n_core_voxels": int(len(core_zyx)),
+            "n_total_voxels": int(len(gidx)),
+            "n_core_binned": int(len(c_pos)),
+            "area_vx2": round(float(area_vx2), 2),
+            "area_mm2": round(float(area_mm2), 4),
+            "mean_band": round(float(core_bv.mean()) / 255.0, 4),
+            "residual_self_stack_hits": int(res_self[fid]),
+            "bbox_xyz_min": [round(v, 2) for v in bbox_min],
+            "bbox_xyz_max": [round(v, 2) for v in bbox_max],
+            "face_voxel_counts": face_voxel_counts,
+        }
+        return fid, f_meta, f_arrs
+
+    pkg_threads = int(n_threads) if int(n_threads) > 0 else min(8, os.cpu_count() or 1)
+    if pkg_threads > 1 and n_frags >= 8:
+        with ThreadPoolExecutor(max_workers=min(pkg_threads, n_frags)) as pkg_ex:
+            for _fid, f_meta, f_arrs in pkg_ex.map(_package_one_frag, range(n_frags)):
+                fragments_meta.append(f_meta)
+                arrays.update(f_arrs)
+    else:
+        for fid in range(n_frags):
+            _fid, f_meta, f_arrs = _package_one_frag(fid)
+            fragments_meta.append(f_meta)
+            arrays.update(f_arrs)
 
     meta = {
         "cube_id": list(cube_id),
@@ -2194,10 +2207,11 @@ def _save_cube_with_optional_h3(
     h3_max_embed_dist: float = 0.70,
     h3_min_step_aff: float = 0.85,
     h3_min_bridge_pairs: int = 6,
+    n_threads: int = 1,
 ) -> Dict[str, Any]:
     """Save extracted cube atomically, optionally applying H3 intra-cube micro-crack bridging."""
     if not micro_crack_bridge or aff_vol is None or int(cmeta.get("n_fragments", 0)) <= 1:
-        save_cube_fragments(cpath, cmeta, arrays)
+        save_cube_fragments(cpath, cmeta, arrays, compressed=True, n_threads=n_threads)
         return cmeta
 
     import os
@@ -2206,7 +2220,8 @@ def _save_cube_with_optional_h3(
     raw_tmp = cpath.with_name(cpath.stem + ".h3raw.npz")
     out_tmp = cpath.with_name(cpath.stem + ".h3out.npz")
     try:
-        save_cube_fragments(raw_tmp, cmeta, arrays)
+        # Uncompressed ZIP_STORED for ephemeral raw_tmp: skips redundant zlib compress + decompress (~5.7s/cube!)
+        save_cube_fragments(raw_tmp, cmeta, arrays, compressed=False)
         h3_stats = bridge_cube_npz(
             raw_tmp,
             out_tmp,
@@ -2355,6 +2370,7 @@ def _extract_one_cube_worker(job: Dict[str, Any]) -> Dict[str, Any]:
             h3_max_embed_dist=float(job.get("h3_max_embed_dist", 0.70)),
             h3_min_step_aff=float(job.get("h3_min_step_aff", 0.85)),
             h3_min_bridge_pairs=int(job.get("h3_min_bridge_pairs", 6)),
+            n_threads=cpp_threads,
         )
     return {
         "cube_id": [cz, cy, cx],
@@ -2630,6 +2646,7 @@ def extract_volume_cubes(
                     h3_max_embed_dist=h3_max_embed_dist,
                     h3_min_step_aff=h3_min_step_aff,
                     h3_min_bridge_pairs=h3_min_bridge_pairs,
+                    n_threads=min(8, os.cpu_count() or 1),
                 )
 
             if cmeta["n_fragments"] > 0:

@@ -462,15 +462,116 @@ def open_affinity_volume(path: str | Path) -> AffinityVolume:
     )
 
 
+def _write_npz_parallel_deflate(
+    tmp_p: Path,
+    payload: Dict[str, np.ndarray],
+    n_threads: int,
+) -> bool:
+    """Write a standard .npz (ZIP deflate level 1) with parallel zlib compression.
+
+    Returns True on success, or False if ZIP64 limits would be exceeded (caller falls
+    back to stdlib zipfile.ZipFile with allowZip64=True).
+    """
+    import io
+    import struct
+    import zlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    items = list(payload.items())
+    n_items = len(items)
+    if n_items >= 65535:
+        return False
+
+    workers = max(1, min(int(n_threads), 16, n_items))
+    # Partition items into balanced chunks to amortize executor overhead
+    n_chunks = min(n_items, workers * 4)
+    chunks = [items[i::n_chunks] for i in range(n_chunks)]
+
+    def _compress_chunk(chunk):
+        out = []
+        for key, val in chunk:
+            bio = io.BytesIO()
+            np.lib.format.write_array(bio, np.asanyarray(val), allow_pickle=False)
+            raw = bio.getvalue()
+            usize = len(raw)
+            if usize >= 0xFFFFFFFF:
+                return None
+            crc = zlib.crc32(raw) & 0xFFFFFFFF
+            co = zlib.compressobj(level=1, method=zlib.DEFLATED, wbits=-15)
+            cdata = co.compress(raw) + co.flush()
+            csize = len(cdata)
+            if csize >= 0xFFFFFFFF:
+                return None
+            out.append((f"{key}.npy".encode("utf-8"), crc, csize, usize, cdata))
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        chunk_results = list(ex.map(_compress_chunk, chunks))
+
+    if any(r is None for r in chunk_results):
+        return False
+
+    # Check total archive size fits in 32-bit ZIP offsets (< 4 GB)
+    est_size = 0
+    entries = []
+    for res in chunk_results:
+        for entry in res:
+            name_b, crc, csize, usize, cdata = entry
+            est_size += 30 + len(name_b) + csize + 46 + len(name_b)
+            entries.append(entry)
+    if est_size + 1024 >= 0xFFFFFFFF:
+        return False
+
+    cd_records = []
+    offset = 0
+    with open(tmp_p, "wb", buffering=1024 * 1024) as f:
+        for name_b, crc, csize, usize, cdata in entries:
+            nlen = len(name_b)
+            # Local file header (PK\x03\x04): version=20, flag=0, method=8 (DEFLATED)
+            lfh = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50, 20, 0, 8, 0, 0, crc, csize, usize, nlen, 0,
+            )
+            f.write(lfh)
+            f.write(name_b)
+            f.write(cdata)
+            cd_records.append(
+                struct.pack(
+                    "<IHHHHHHIIIHHHHHII",
+                    0x02014B50, 20, 20, 0, 8, 0, 0, crc, csize, usize,
+                    nlen, 0, 0, 0, 0, 0, offset,
+                )
+                + name_b
+            )
+            offset += 30 + nlen + csize
+
+        cd_offset = offset
+        cd_bytes = b"".join(cd_records)
+        f.write(cd_bytes)
+        cd_size = len(cd_bytes)
+        # End of central directory record (PK\x05\x06)
+        eocd = struct.pack(
+            "<IHHHHIIH",
+            0x06054B50, 0, 0, len(entries), len(entries), cd_size, cd_offset, 0,
+        )
+        f.write(eocd)
+    return True
+
+
 def save_cube_fragments(
     out_path: str | Path,
     cube_meta: Dict[str, Any],
     arrays: Dict[str, np.ndarray],
+    *,
+    compressed: bool = True,
+    n_threads: int = 1,
 ) -> None:
-    """Atomically save per-cube extracted fragments as a compressed .npz + JSON metadata.
+    """Atomically save per-cube extracted fragments as a .npz + JSON metadata.
 
-    Uses zlib compresslevel=1 (3-4x faster write & faster read than np.savez_compressed
-    default level 6 while keeping 100% standard .npz format and byte-identical arrays).
+    When `compressed=True`, uses zlib compresslevel=1 (and parallel raw-deflate when
+    `n_threads > 1`) while keeping 100% standard .npz format and byte-identical arrays.
+    When `compressed=False`, uses ZIP_STORED (ideal for ephemeral intermediate files
+    immediately consumed by H3 micro-crack bridging).
     """
     import zipfile
 
@@ -479,12 +580,24 @@ def save_cube_fragments(
     tmp_p = out_p.with_name(out_p.stem + ".tmp.npz")
     payload = dict(arrays)
     payload["meta_json"] = np.array(json.dumps(cube_meta))
-    with zipfile.ZipFile(
-        tmp_p, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
-    ) as zf:
-        for key, val in payload.items():
-            with zf.open(f"{key}.npy", "w", force_zip64=True) as fh:
-                np.lib.format.write_array(fh, np.asanyarray(val), allow_pickle=False)
+    if compressed and int(n_threads) > 1 and len(payload) >= 32:
+        if _write_npz_parallel_deflate(tmp_p, payload, int(n_threads)):
+            os.replace(tmp_p, out_p)
+            return
+    if compressed:
+        with zipfile.ZipFile(
+            tmp_p, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
+        ) as zf:
+            for key, val in payload.items():
+                with zf.open(f"{key}.npy", "w", force_zip64=True) as fh:
+                    np.lib.format.write_array(fh, np.asanyarray(val), allow_pickle=False)
+    else:
+        with zipfile.ZipFile(
+            tmp_p, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True
+        ) as zf:
+            for key, val in payload.items():
+                with zf.open(f"{key}.npy", "w", force_zip64=True) as fh:
+                    np.lib.format.write_array(fh, np.asanyarray(val), allow_pickle=False)
     os.replace(tmp_p, out_p)
 
 
