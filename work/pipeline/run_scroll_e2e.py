@@ -1113,8 +1113,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 train_args += ["--data-dir", str(Path(args.datasets_root) / "atlas_large_windows")]
             if (_CODE_ROOT / "v2_synth" / "deformations.py").is_file():
                 train_args += [
-                    "--synth-deform-module", "v2_synth.deformations:v2_synth_deform_hard",
-                    "--ct-appearance-module", "v2_synth.deformations:v2_ct_appearance",
+                    "--synth-deform-module", "v2_synth.deformations:apply_v2_synth_deform_hard",
+                    "--ct-appearance-module", "v2_synth.deformations:apply_v2_ct_appearance",
                 ]
             if _supports_flag(py, train_script, "--hw-profile"):
                 train_args += ["--hw-profile", train_hw]
