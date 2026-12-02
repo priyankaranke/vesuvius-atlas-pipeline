@@ -26,6 +26,18 @@ NEAR_NORMAL: float = 2.5
 MIN_SHEET_VOXELS_2VX: int = 24
 ADJ_DIST_2VX: float = 4.0
 
+_INDICES_CACHE: Dict[Tuple[int, int], np.ndarray] = {}
+
+
+def _get_padded_indices(side: int, margin: int) -> np.ndarray:
+    key = (int(side), int(margin))
+    arr = _INDICES_CACHE.get(key)
+    if arr is None:
+        arr = np.indices((side,) * 3, dtype=np.float32) + float(margin)
+        arr.flags.writeable = False
+        _INDICES_CACHE[key] = arr
+    return arr
+
 
 def merge_overlapping_sheets(
     patch_points_xyz: List[np.ndarray],
@@ -46,11 +58,15 @@ def merge_overlapping_sheets(
             i = root[i]
         return i
 
-    trees = [cKDTree(p) for p in patch_points_xyz]
+    trees = [cKDTree(p, balanced_tree=False, compact_nodes=False) for p in patch_points_xyz]
+    bmins = [p.min(axis=0) for p in patch_points_xyz]
+    bmaxs = [p.max(axis=0) for p in patch_points_xyz]
     for i in range(n):
         for j in range(i + 1, n):
             ri, rj = find(i), find(j)
             if ri == rj:
+                continue
+            if (bmaxs[i] + dist_thr < bmins[j]).any() or (bmaxs[j] + dist_thr < bmins[i]).any():
                 continue
             small, big = (i, j) if len(patch_points_xyz[i]) <= len(patch_points_xyz[j]) else (j, i)
             step = max(1, len(patch_points_xyz[small]) // 2000)
@@ -184,7 +200,7 @@ def rasterize_all_targets(
     nearest = seed[:, index[0], index[1], index[2]]  # (3, side, side, side) XYZ
     nid = owner[index[0], index[1], index[2]]
 
-    offset = np.indices((side,) * 3, dtype=np.float32) + float(margin) - index.astype(np.float32)
+    offset = _get_padded_indices(side, margin) - index.astype(np.float32)
     # offset is (dz, dy, dx), nearest is (nx, ny, nz)
     along = offset[2] * nearest[0] + offset[1] * nearest[1] + offset[0] * nearest[2]
     known = (nearest ** 2).sum(axis=0) > 0.25
@@ -193,14 +209,32 @@ def rasterize_all_targets(
     d2 = np.full((side,) * 3, np.inf, dtype=np.float32)
     region = d1 <= SHELL
     if len(voxels_by_sid) >= 2:
+        max_d2 = float(SHELL + HALF)
+        # Build one fast unbalanced cKDTree + AABB per sheet (avoids O(K^2) concatenated tree builds!)
+        trees_by_sid = {
+            sid: (
+                cKDTree(v, balanced_tree=False, compact_nodes=False),
+                v.min(axis=0),
+                v.max(axis=0),
+            )
+            for sid, v in voxels_by_sid.items()
+        }
         for sid in voxels_by_sid:
-            others = [v for t, v in voxels_by_sid.items() if t != sid]
             where = region & (nid == sid)
-            if others and where.any():
-                d2[where] = cKDTree(np.concatenate(others, axis=0)).query(
-                    np.argwhere(where).astype(np.float32) + float(margin),
-                    distance_upper_bound=SHELL + HALF,
-                )[0]
+            if not where.any():
+                continue
+            q_pts = np.argwhere(where).astype(np.float32) + float(margin)
+            q_min = q_pts.min(axis=0) - max_d2
+            q_max = q_pts.max(axis=0) + max_d2
+            best_d = np.full(len(q_pts), np.inf, dtype=np.float32)
+            for other_sid, (tree, omin, omax) in trees_by_sid.items():
+                if other_sid == sid:
+                    continue
+                if (omax < q_min).any() or (omin > q_max).any():
+                    continue
+                cand_d = tree.query(q_pts, distance_upper_bound=max_d2)[0].astype(np.float32, copy=False)
+                np.minimum(best_d, cand_d, out=best_d)
+            d2[where] = best_d
 
     target = np.clip(np.minimum(1.0 - d1 / HALF, (d2 - d1) / HALF), 0.0, 1.0)
     # Tight 1-vx ridge center target (also kept apart between sheets!)
@@ -284,9 +318,13 @@ def rasterize_all_targets(
 
     adj: List[Tuple[int, int]] = []
     if new_k >= 2:
-        trees = [cKDTree(v) for v in surviving_vox]
+        trees = [cKDTree(v, balanced_tree=False, compact_nodes=False) for v in surviving_vox]
+        vmins = [v.min(axis=0) for v in surviving_vox]
+        vmaxs = [v.max(axis=0) for v in surviving_vox]
         for i in range(new_k):
             for j in range(i + 1, new_k):
+                if (vmaxs[i] + ADJ_DIST_2VX < vmins[j]).any() or (vmaxs[j] + ADJ_DIST_2VX < vmins[i]).any():
+                    continue
                 small, big = (i, j) if len(surviving_vox[i]) <= len(surviving_vox[j]) else (j, i)
                 d = trees[big].query(surviving_vox[small][::2], distance_upper_bound=ADJ_DIST_2VX)[0]
                 if np.isfinite(d).any():

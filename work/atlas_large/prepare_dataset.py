@@ -270,15 +270,34 @@ def draw_patch_in_box(
     jump: float = JUMP,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Sample valid surface quads inside `[lower_xyz, upper_xyz)` -> `(pts_xyz, normals_xyz)`."""
-    valid = (grid_xyz >= 0).all(axis=-1)
-    a = grid_xyz[:-1, :-1]
-    b = grid_xyz[1:, :-1]
-    c = grid_xyz[:-1, 1:]
-    d = grid_xyz[1:, 1:]
-    ok = valid[:-1, :-1] & valid[1:, :-1] & valid[:-1, 1:] & valid[1:, 1:]
+    if grid_xyz.shape[0] < 2 or grid_xyz.shape[1] < 2:
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+    a_all = grid_xyz[:-1, :-1]
+    lo4 = lower_xyz - 4.0
+    hi4 = upper_xyz + 4.0
+    in_box = (
+        (a_all[..., 0] >= lo4[0]) & (a_all[..., 0] < hi4[0])
+        & (a_all[..., 1] >= lo4[1]) & (a_all[..., 1] < hi4[1])
+        & (a_all[..., 2] >= lo4[2]) & (a_all[..., 2] < hi4[2])
+    )
+    if not in_box.any():
+        return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
+
+    iy, ix = np.nonzero(in_box)
+    a = grid_xyz[iy, ix]
+    b = grid_xyz[iy + 1, ix]
+    c = grid_xyz[iy, ix + 1]
+    d = grid_xyz[iy + 1, ix + 1]
+    ok = (
+        (a >= 0).all(axis=1)
+        & (b >= 0).all(axis=1)
+        & (c >= 0).all(axis=1)
+        & (d >= 0).all(axis=1)
+    )
+    jump2 = float(jump) * float(jump)
     for p, q in ((a, b), (b, d), (d, c), (c, a)):
-        ok &= np.linalg.norm(p - q, axis=-1) < jump
-    ok &= ((a >= lower_xyz - 4.0) & (a < upper_xyz + 4.0)).all(axis=-1)
+        diff = p - q
+        ok &= (diff * diff).sum(axis=1) < jump2
     if not ok.any():
         return np.empty((0, 3), dtype=np.float32), np.empty((0, 3), dtype=np.float32)
 
