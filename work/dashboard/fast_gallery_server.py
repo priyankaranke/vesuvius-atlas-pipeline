@@ -208,27 +208,32 @@ class GalleryTrack:
         self.export_dir = export_dir.resolve()
         self.studio_dir = self.export_dir / "studio"
         self.thumbs_dir = self.studio_dir / "thumbs"
+        self.models_dir = self.studio_dir / "models"
 
         self._lock = threading.Lock()
         self._manifest_mtime: float = -1.0
         self._studio_mtime: float = -1.0
         self._thumbs_mtime: float = -1.0
+        self._models_mtime: float = -1.0
         self._thumbs_ver: str = ""
         self._thumbs_ver_mtime_ns: int = 0
         self._manifest: Dict[str, Any] = {}
         self._feuilles_by_name: Dict[str, Dict[str, Any]] = {}
         self._studio_index: Dict[str, Any] = {"n_scored": 0, "feuilles": {}}
+        self._models_index: Dict[str, Any] = {"models": [], "feuilles": {}}
         self._sheets_cache: Optional[List[Dict[str, Any]]] = None
-        self._sheets_cache_key: Tuple[float, float, float, str, int] = (-1.0, -1.0, -1.0, "", 0)
-        self._full_cache: OrderedDict[Tuple[str, str, str, int, int, float], Tuple[bytes, str]] = OrderedDict()
+        self._sheets_cache_key: Tuple[float, float, float, float, str, int] = (-1.0, -1.0, -1.0, -1.0, "", 0)
+        self._full_cache: OrderedDict[Tuple[str, str, str, str, int, int, float], Tuple[bytes, str]] = OrderedDict()
         self._bake_locks: Dict[str, threading.Lock] = {}
 
     def _reload_if_needed(self) -> None:
         mf_p = self.export_dir / "export_manifest.json"
         st_p = self.studio_dir / "studio_index.json"
+        md_p = self.models_dir / "models_index.json"
         mf_mt = mf_p.stat().st_mtime if mf_p.is_file() else -1.0
         st_mt = st_p.stat().st_mtime if st_p.is_file() else -1.0
         th_mt = self.thumbs_dir.stat().st_mtime if self.thumbs_dir.is_dir() else -1.0
+        md_mt = md_p.stat().st_mtime if md_p.is_file() else (self.models_dir.stat().st_mtime if self.models_dir.is_dir() else -1.0)
         th_ver, th_ver_ns = read_thumbs_version(self.thumbs_dir)
 
         with self._lock:
@@ -236,6 +241,17 @@ class GalleryTrack:
                 self._thumbs_mtime = th_mt
                 self._thumbs_ver = th_ver
                 self._thumbs_ver_mtime_ns = th_ver_ns
+                self._sheets_cache = None
+            if md_mt != self._models_mtime:
+                if md_p.is_file():
+                    try:
+                        data = json.loads(md_p.read_text(encoding="utf-8"))
+                        self._models_index = data if isinstance(data, dict) else {"models": [], "feuilles": {}}
+                    except Exception:
+                        self._models_index = {"models": [], "feuilles": {}}
+                else:
+                    self._models_index = {"models": [], "feuilles": {}}
+                self._models_mtime = md_mt
                 self._sheets_cache = None
             if mf_mt != self._manifest_mtime:
                 if mf_p.is_file():
@@ -297,6 +313,20 @@ class GalleryTrack:
             except OSError:
                 pass
 
+        models_feuilles = self._models_index.get("feuilles", {})
+        if not isinstance(models_feuilles, dict):
+            models_feuilles = {}
+        raw_models_meta = self._models_index.get("models", [])
+        model_label_map: Dict[str, str] = {}
+        model_order: List[str] = []
+        if isinstance(raw_models_meta, list):
+            for entry in raw_models_meta:
+                if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+                    mid = entry["id"].strip()
+                    if _is_safe_id(mid):
+                        model_order.append(mid)
+                        model_label_map[mid] = str(entry.get("label") or mid)
+
         rows: List[Dict[str, Any]] = []
         for name in all_names:
             mrec = self._feuilles_by_name.get(name, {})
@@ -345,6 +375,38 @@ class GalleryTrack:
             else:
                 ink_pct = 0.0
 
+            extra_models: List[Dict[str, Any]] = []
+            fm_rec = models_feuilles.get(name)
+            if isinstance(fm_rec, dict) and self.models_dir.is_dir():
+                ordered_mids = [m for m in model_order if m in fm_rec] + [
+                    m for m in fm_rec.keys() if m not in model_order and _is_safe_id(str(m))
+                ]
+                for mid in ordered_mids:
+                    info = fm_rec.get(mid)
+                    if not isinstance(info, dict):
+                        continue
+                    png_name = str(info.get("png") or f"{name}_{mid}.png")
+                    if not _is_safe_id(png_name) or not (self.models_dir / png_name).is_file():
+                        continue
+                    extra_models.append(
+                        {
+                            "id": mid,
+                            "label": str(info.get("label") or model_label_map.get(mid) or mid),
+                            "ink_mm2_gt05": round(float(info["ink_mm2_gt05"]), 2)
+                            if isinstance(info.get("ink_mm2_gt05"), (int, float))
+                            else None,
+                            "ink_mm2_gt03": round(float(info["ink_mm2_gt03"]), 2)
+                            if isinstance(info.get("ink_mm2_gt03"), (int, float))
+                            else None,
+                            "p99": round(float(info["p99"]), 3)
+                            if isinstance(info.get("p99"), (int, float))
+                            else None,
+                            "text_clarity_score": round(float(info["text_clarity_score"]), 2)
+                            if isinstance(info.get("text_clarity_score"), (int, float))
+                            else None,
+                        }
+                    )
+
             rows.append(
                 {
                     "name": name,
@@ -371,6 +433,7 @@ class GalleryTrack:
                     "max_prob": round(max_p, 4),
                     "best_sign": best_sign,
                     "png_hw": png_hw,
+                    "extra_models": extra_models,
                 }
             )
         return rows
@@ -382,6 +445,7 @@ class GalleryTrack:
                 self._manifest_mtime,
                 self._studio_mtime,
                 self._thumbs_mtime,
+                self._models_mtime,
                 self._thumbs_ver,
                 self._thumbs_ver_mtime_ns,
             )
@@ -433,6 +497,22 @@ class GalleryTrack:
         if not st_p.is_file():
             st_p = None
         return ct_p, st_p
+
+    def resolve_model_png(self, fid: str, model_id: str) -> Optional[Path]:
+        if not _is_safe_id(fid) or not _is_safe_id(model_id):
+            return None
+        self._reload_if_needed()
+        if not self.models_dir.is_dir():
+            return None
+        fm = self._models_index.get("feuilles", {}).get(fid, {})
+        info = fm.get(model_id) if isinstance(fm, dict) else None
+        png_name = str(info.get("png")) if isinstance(info, dict) and info.get("png") else f"{fid}_{model_id}.png"
+        if not _is_safe_id(png_name):
+            return None
+        cand = (self.models_dir / png_name).resolve()
+        if cand.parent != self.models_dir.resolve() or not cand.is_file():
+            return None
+        return cand
 
     def _get_bake_lock(self, fid: str) -> threading.Lock:
         with self._lock:
@@ -488,22 +568,33 @@ class GalleryTrack:
         return thumb_p.read_bytes(), THUMB_MIME, etag
 
     def get_full_bytes(
-        self, fid: str, mode: str, *, thresh: float = DEFAULT_THRESH, opacity: float = DEFAULT_OPACITY
+        self,
+        fid: str,
+        mode: str,
+        *,
+        thresh: float = DEFAULT_THRESH,
+        opacity: float = DEFAULT_OPACITY,
+        model: str = "studio",
     ) -> Optional[Tuple[bytes, str, str]]:
         if not _is_safe_id(fid) or mode not in ("ct", "studio", "ink", "overlay"):
             return None
+        model_id = (model or "studio").strip() or "studio"
         ct_p, st_p = self.resolve_source_pngs(fid)
+        if model_id != "studio":
+            st_p = self.resolve_model_png(fid, model_id)
+            if st_p is None and mode != "ct":
+                return None
         if ct_p is None and st_p is None:
             return None
 
-        # Direct zero-copy read for raw `ct` or `studio` PNGs
+        # Direct zero-copy read for raw `ct` or `studio` (or extra model) PNGs
         if mode == "ct" and ct_p and ct_p.is_file():
             st = ct_p.stat()
             etag = f'"full-{fid}-ct-{int(st.st_mtime)}-{st.st_size}"'
             return ct_p.read_bytes(), "image/png", etag
         if mode == "studio" and st_p and st_p.is_file():
             st = st_p.stat()
-            etag = f'"full-{fid}-studio-{int(st.st_mtime)}-{st.st_size}"'
+            etag = f'"full-{fid}-{model_id}-{int(st.st_mtime)}-{st.st_size}"'
             return st_p.read_bytes(), "image/png", etag
 
         mt = max(
@@ -512,7 +603,7 @@ class GalleryTrack:
         )
         thr_i = int(round(float(thresh) * 100))
         op_i = int(round(float(opacity) * 100))
-        ckey = (THUMB_VERSION, fid, mode, thr_i, op_i, round(mt, 1))
+        ckey = (THUMB_VERSION, fid, model_id, mode, thr_i, op_i, round(mt, 1))
         etag = f'"full-{THUMB_VERSION}-{hashlib.md5(repr(ckey).encode()).hexdigest()[:16]}"'
         with self._lock:
             hit = self._full_cache.get(ckey)
@@ -712,9 +803,10 @@ def make_handler(registry: GalleryRegistry, stars: StarStore, static_dir: Path):
                     fid, mode = parts[4], parts[5]
                     thr = float(qs.get("thresh", [str(DEFAULT_THRESH)])[0])
                     op = float(qs.get("opacity", [str(DEFAULT_OPACITY)])[0])
-                    res = tr.get_full_bytes(fid, mode, thresh=thr, opacity=op)
+                    model = qs.get("model", ["studio"])[0].strip() or "studio"
+                    res = tr.get_full_bytes(fid, mode, thresh=thr, opacity=op, model=model)
                     if res is None:
-                        self._send_json({"error": f"full image not found: {fid}/{mode}"}, status=404)
+                        self._send_json({"error": f"full image not found: {fid}/{mode} (model={model})"}, status=404)
                         return
                     data, mime, etag = res
                     self._send_bytes(data, mime, cache_control="public, max-age=3600", etag=etag)
