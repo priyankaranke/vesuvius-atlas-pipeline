@@ -91,6 +91,7 @@ class MachineProfile:
     infer_compile_mode: str
     infer_fetch_workers: int
     stream_jobs: int
+    stream_max_cpu_threads: int
     # Stage 2 stitch / export
     stitch_jobs: int
     export_jobs: int
@@ -233,7 +234,9 @@ def select_machine_profile(
             infer_batch_size=24,
             infer_compile_mode="max-autotune-no-cudagraphs",
             infer_fetch_workers=32,
-            stream_jobs=min(32, max(1, cores // 2)),
+            # Optimal 64-core Grace sweet spot (8 cube workers x 8 OpenMP threads = 64 threads; 7.1x faster!)
+            stream_jobs=8 if cores >= 32 else max(1, cores // 4),
+            stream_max_cpu_threads=min(64, cores),
             stitch_jobs=min(64, cores),
             export_jobs=min(48, cores),
             studio_batch_size=80,
@@ -260,7 +263,8 @@ def select_machine_profile(
             infer_batch_size=16,
             infer_compile_mode="max-autotune-no-cudagraphs",
             infer_fetch_workers=24,
-            stream_jobs=min(24, max(1, cores // 2)),
+            stream_jobs=max(2, min(8, cores // 4)),
+            stream_max_cpu_threads=min(32, cores),
             stitch_jobs=min(32, cores),
             export_jobs=min(24, cores),
             studio_batch_size=64,
@@ -292,7 +296,8 @@ def select_machine_profile(
             infer_batch_size=infer_bs,
             infer_compile_mode="default",
             infer_fetch_workers=16,
-            stream_jobs=min(16, max(1, cores // 2)),
+            stream_jobs=max(1, min(4, cores // 4)),
+            stream_max_cpu_threads=min(16, cores),
             stitch_jobs=min(24, cores),
             export_jobs=min(16, cores),
             studio_batch_size=studio_bs,
@@ -319,7 +324,8 @@ def select_machine_profile(
         infer_batch_size=2,
         infer_compile_mode="default",
         infer_fetch_workers=8,
-        stream_jobs=min(8, cores),
+        stream_jobs=max(1, min(4, cores // 2)),
+        stream_max_cpu_threads=min(16, cores),
         stitch_jobs=min(16, cores),
         export_jobs=min(16, cores),
         studio_batch_size=8,

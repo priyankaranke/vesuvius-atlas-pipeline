@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T09:47:30Z",
+  "updated_utc": "2026-12-02T10:28:30Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -110,7 +110,7 @@
   "current_verified": {
     "pherc0211_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 16086.7,
-      "extract_fragments_stream_tail": 496.3,
+      "extract_fragments_stream_tail": 84.6,
       "stitch_raccords_pass1": 132.0,
       "score_seams_embed": 65.6,
       "stitch_raccords": 41.0,
@@ -120,7 +120,7 @@
     },
     "pherc1545_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 8523.7,
-      "extract_fragments_stream_tail": 179.0,
+      "extract_fragments_stream_tail": 30.5,
       "stitch_raccords_pass1": 134.2,
       "score_seams_embed": 66.0,
       "stitch_raccords": 39.6,
@@ -130,7 +130,7 @@
     },
     "pherc0211_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 8043.4,
-      "extract_fragments_stream_tail": 496.3,
+      "extract_fragments_stream_tail": 84.6,
       "stitch_raccords_pass1": 132.0,
       "score_seams_embed": 65.6,
       "stitch_raccords": 41.0,
@@ -140,7 +140,7 @@
     },
     "pherc1545_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 4261.8,
-      "extract_fragments_stream_tail": 179.0,
+      "extract_fragments_stream_tail": 30.5,
       "stitch_raccords_pass1": 134.2,
       "score_seams_embed": 66.0,
       "stitch_raccords": 39.6,
@@ -149,20 +149,20 @@
       "studio_infer": 10731.599
     },
     "total_e2e_1x_hr": {
-      "pherc0211_v2": 7.779,
-      "pherc1545_v2": 5.538
+      "pherc0211_v2": 7.665,
+      "pherc1545_v2": 5.496
     },
     "total_e2e_2x_hr": {
-      "pherc0211_v2": 5.545,
-      "pherc1545_v2": 4.354
+      "pherc0211_v2": 5.431,
+      "pherc1545_v2": 4.312
     },
     "cumulative_speedup_1x": {
-      "pherc0211_v2": 1.708,
-      "pherc1545_v2": 1.627
+      "pherc0211_v2": 1.734,
+      "pherc1545_v2": 1.639
     },
     "cumulative_speedup_2x": {
-      "pherc0211_v2": 2.396,
-      "pherc1545_v2": 2.069
+      "pherc0211_v2": 2.447,
+      "pherc1545_v2": 2.089
     },
     "training_sec_per_step_1x": 3.44,
     "training_sec_per_step_2x": 3.44,
@@ -239,6 +239,16 @@
       "verified_stage_speedup": "1.95-2.35x 1x GH200 (44.68 avg / 51.1 dense blk/s vs 21.81 live 1545); ~3.90x Dual-GH200 Z-sharded (277m -> ~71m on 1545, 523m -> ~134m on 0211); VRAM 51.2G -> 43.96G",
       "parity_gate": "PASS Locked Slab A (cov_band 92.59% vs 92.56% [+0.032%], ink_top50 5033.6 vs 4963.4 mm2 [+1.415%], tifxyz 100%, top1 10.47 vs 10.48 cm2; 26/26 unit tests + 13/13 repo gate PASS)",
       "e2e_impact_sec": -12359.3
+    },
+    {
+      "id": 8,
+      "commit": "134c0e7",
+      "stage": "extract_fragments_cpp_7x",
+      "owner": "stage2-cpp-eng",
+      "description": "ARM64 fcvtns fast_llrint (with portable std::llrint fallback), 1-bit dilated occupancy masks, tight-bbox parallel_group_by_slot, FlatKeyCountMap, ConflictUFScratch, parallel raw-deflate NPZ + ZIP_STORED pre-H3 tmp + legacy JSON custom seam_id fix",
+      "verified_stage_speedup": "7.1x sum / 6.96x max-cube on 8 slowest Locked Slab A cubes w/ H3 (64c Grace 8x8: sum 2003.4s/max 280.5s -> 46.08s wall/max 40.3s); completely hides extract_stream_tail behind <30m Stage 1",
+      "parity_gate": "PASS 100% bit-identical (6/6 test_perf_r2, 5/5 test_perf_parity, 2/2 test_seam_fast, 4/4 test_v32, 5/5 test_v33, 100% test_synthetic, repo gate PASS)",
+      "e2e_impact_sec": -148.5
     }
   ],
   "profiler_traces": {

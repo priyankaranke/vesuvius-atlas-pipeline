@@ -37,6 +37,8 @@ class TestHardwareProfile(unittest.TestCase):
         self.assertEqual(prof.infer_batch_size, 24)
         self.assertEqual(prof.studio_batch_size, 80)
         self.assertEqual(prof.studio_shards_per_gpu, 3)
+        self.assertEqual(prof.stream_jobs, 8)
+        self.assertEqual(prof.stream_max_cpu_threads, 64)
         self.assertEqual(prof.mine_workers, 56)
 
     def test_h100_x86_80gb_fallback(self):
