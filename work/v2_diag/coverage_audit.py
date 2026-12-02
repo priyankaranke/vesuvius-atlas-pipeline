@@ -736,11 +736,13 @@ def audit_stitch_and_scrolls(
             "ge20_cm2": 0.0,
             "ge50_cm2": 0.0,
             "ge100_cm2": 0.0,
+            "exported_cm2": 0.0,
             "top1200_cm2": 0.0,
             "top2400_cm2": 0.0,
             "top4000_cm2": 0.0,
             "n_ge20_centered": 0,
             "n_ge50_centered": 0,
+            "n_exported_touching": 0,
             "n_top1200_touching": 0,
             "max_feuille_cm2": 0.0,
             "ge20_areas_centered": [],
@@ -755,7 +757,8 @@ def audit_stitch_and_scrolls(
     for idx, f in enumerate(feuilles):
         a_mm2 = float(f["area_mm2"])
         name = f["name"]
-        in_1200 = name in exported_names
+        in_exp = name in exported_names
+        in_1200 = idx < 1200
         in_2400 = idx < 2400
         in_4000 = idx < 4000
         ge20 = a_mm2 >= 20.0
@@ -780,6 +783,9 @@ def audit_stitch_and_scrolls(
                 ps["ge50_cm2"] += fa_cm2
             if ge100:
                 ps["ge100_cm2"] += fa_cm2
+            if in_exp:
+                ps["exported_cm2"] += fa_cm2
+                ps["n_exported_touching"] += 1
             if in_1200:
                 ps["top1200_cm2"] += fa_cm2
                 ps["n_top1200_touching"] += 1
@@ -791,7 +797,7 @@ def audit_stitch_and_scrolls(
                 ps["max_feuille_cm2"] = a_mm2 / 100.0
 
         # Centroid Z slab for sheet counts & Studio Ink attribution (weighted by slab area share!)
-        if ge20 or in_1200:
+        if ge20 or in_exp:
             z_mid = 0.5 * (float(f["bbox_xyz_min"][2]) + float(f["bbox_xyz_max"][2]))
             sc = min(max(int(z_mid // slab_z), 0), n_slabs - 1)
             if ge20:
@@ -799,7 +805,7 @@ def audit_stitch_and_scrolls(
                 per_slab[sc]["ge20_areas_centered"].append(a_mm2)
             if ge50:
                 per_slab[sc]["n_ge50_centered"] += 1
-            if in_1200:
+            if in_exp:
                 per_slab[sc]["exp_areas_centered"].append(a_mm2)
 
         if name in studio and a_mm2 > 0:
@@ -820,6 +826,7 @@ def audit_stitch_and_scrolls(
         ps["ge20_cm2"] = round(ps["ge20_cm2"], 2)
         ps["ge50_cm2"] = round(ps["ge50_cm2"], 2)
         ps["ge100_cm2"] = round(ps["ge100_cm2"], 2)
+        ps["exported_cm2"] = round(ps["exported_cm2"], 2)
         ps["top1200_cm2"] = round(ps["top1200_cm2"], 2)
         ps["top2400_cm2"] = round(ps["top2400_cm2"], 2)
         ps["top4000_cm2"] = round(ps["top4000_cm2"], 2)
@@ -910,7 +917,7 @@ def audit_stitch_and_scrolls(
         }
 
     ext_211 = json.loads((run_211 / "extract/extract_manifest.json").read_text())
-    cross_scroll = [_summarize_run("PHerc0211_full_v1", st, ext_211, ex)]
+    cross_scroll = [_summarize_run(run_211.name, st, ext_211, ex)]
     del st, ex
 
     for lbl, rp in compare_runs:
@@ -1214,6 +1221,8 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--z-chunk-step", type=int, default=2, help="Read every Nth 128-vx Z-chunk (2=50%% exact Z-slices, ~15s)")
     ap.add_argument("--n-probe-faces", type=int, default=60)
+    ap.add_argument("--skip-compare", action="store_true", help="Skip re-reading comparison demo runs")
+    ap.add_argument("--out-name", default="coverage_audit.json", help="Output JSON filename inside --out-dir")
     args = ap.parse_args()
 
     t_all = time.perf_counter()
@@ -1251,7 +1260,7 @@ def main() -> None:
 
     # 4. Stitch manifest, export cutoff curve, Studio Ink by Z, and cross-scroll comparison
     runs_root = args.run_211.parent
-    compare_runs = [
+    compare_runs = [] if args.skip_compare else [
         ("PHerc0211_cal_v32", runs_root / "pherc0211_cal_atlas_large_v32"),
         ("PHerc0800_demo_v3", runs_root / "pherc0800_demo_stage2_v3"),
         ("PHerc0257_demo_embed", runs_root / "pherc0257_demo_slab_stage2_embed"),
@@ -1259,7 +1268,11 @@ def main() -> None:
     st_audit = audit_stitch_and_scrolls(args.run_211, slab_z=slab_z, compare_runs=compare_runs)
 
     # 5. Cube-face stitch rejection funnel probe
-    face_probe = probe_face_stitch_funnel(args.run_211, workers=args.workers, n_faces=args.n_probe_faces)
+    face_probe = (
+        probe_face_stitch_funnel(args.run_211, workers=args.workers, n_faces=args.n_probe_faces)
+        if args.n_probe_faces > 0
+        else {"n_faces_probed": 0, "skipped": True}
+    )
 
     # Combine unified per-slab table
     merged_slabs = []
@@ -1284,12 +1297,14 @@ def main() -> None:
             "extract_cm2": round(float(ex_row.get("total_area_mm2", 0.0)) / 100.0, 2),
             "ge20_cm2": st_row["ge20_cm2"],
             "ge50_cm2": st_row["ge50_cm2"],
+            "exported_cm2": st_row["exported_cm2"],
             "top1200_cm2": st_row["top1200_cm2"],
             "top2400_cm2": st_row["top2400_cm2"],
             "top4000_cm2": st_row["top4000_cm2"],
             "max_feuille_cm2": st_row["max_feuille_cm2"],
             "ge20_med_mm2": st_row["ge20_med_mm2"],
             "n_ge20_centered": st_row["n_ge20_centered"],
+            "n_exported_touching": st_row["n_exported_touching"],
             "n_top1200_touching": st_row["n_top1200_touching"],
             "studio_scored_sheets": st_row["studio_scored_sheets"],
             "studio_ink_gt05_mm2": st_row["studio_ink_gt05_mm2"],
@@ -1310,7 +1325,7 @@ def main() -> None:
         "per_slab": merged_slabs,
     }
 
-    out_json = args.out_dir / "coverage_audit.json"
+    out_json = args.out_dir / args.out_name
     out_json.write_text(json.dumps(report, indent=2))
     print(f"[audit] DONE in {report['total_elapsed_s']:.1f}s -> {out_json}", flush=True)
 

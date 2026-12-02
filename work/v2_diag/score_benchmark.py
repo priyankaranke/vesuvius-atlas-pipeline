@@ -317,9 +317,23 @@ def score_run(
     label: Optional[str] = None,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    ext_m = json.loads((run_dir / "extract/extract_manifest.json").read_text())
-    oz, oy, ox = [int(v) for v in ext_m["origin_zyx"]]
-    dz, dy, dx = [int(v) for v in ext_m["shape_zyx"]]
+    ext_p = run_dir / "extract/extract_manifest.json"
+    zattrs_p = run_dir / "stage1.zarr/.zattrs"
+    st_m = None
+    if ext_p.exists():
+        ext_m = json.loads(ext_p.read_text())
+        oz, oy, ox = [int(v) for v in ext_m["origin_zyx"]]
+        dz, dy, dx = [int(v) for v in ext_m["shape_zyx"]]
+    elif zattrs_p.exists():
+        ext_m = {}
+        za = json.loads(zattrs_p.read_text())
+        oz, oy, ox = int(za.get("z0", 0)), int(za.get("y0", 0)), int(za.get("x0", 0))
+        dz, dy, dx = [int(v) for v in za["shape_zyx"]]
+    else:
+        ext_m = {}
+        st_m = json.loads((run_dir / "stitch/feuilles_manifest.json").read_text())
+        oz, oy, ox = [int(v) for v in st_m["origin_zyx"]]
+        dz, dy, dx = [int(v) for v in st_m["shape_zyx"]]
     run_bbox = (oz, oz + dz, oy, oy + dy, ox, ox + dx)
 
     if slab_key is None or slab_key.lower() == "auto":
@@ -351,7 +365,8 @@ def score_run(
     )
 
     # 2. Stitch metrics (if full scroll, slice fragments to [z0, z1) accurately!)
-    st_m = json.loads((run_dir / "stitch/feuilles_manifest.json").read_text())
+    if st_m is None:
+        st_m = json.loads((run_dir / "stitch/feuilles_manifest.json").read_text())
     ex_m = json.loads((run_dir / "export/export_manifest.json").read_text())
     exp_map = {f["name"]: f for f in ex_m["feuilles"]}
     studio = parse_studio_metrics(run_dir)
