@@ -3,7 +3,7 @@
 > **Single Source of Truth** maintained by `@trace-profiler`.  
 > Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
 
-Last updated: `2026-12-02 10:28 UTC`
+Last updated: `2026-12-02 10:58 UTC`
 
 ---
 
@@ -42,8 +42,9 @@ Last updated: `2026-12-02 10:28 UTC`
 | Workload | Baseline (1x GH200) | Verified 1x GH200 | Verified 2x GH200 DDP | Target |
 |---|---:|---:|---:|---:|
 | Stage 0 Surface Mining (8,080 win) | **10.2m** (`13.9 win/s`) | **2.96–5.4m** (`1.8–3.27x`, `128dee0`) | **<1.5–2.7m** (`3.8–6.8x`) | `<2m` |
-| `atlas_large_v2` (2500 steps) | **141.3m** (`3.34 s/st`, `75.8GB`) | 141.3m (1.00x) | 141.3m (1.00x) | `<15m` |
-| `atlas_large_v2_1545` (1500 steps) | **88.9m** (`3.44 s/st`, `75.8GB`) | 88.9m (1.00x) | 88.9m (1.00x) | `<10m` |
+| `AtlasLarge` Step Time (`bs=12`) | **3.34–3.44 s/st** (`75.8–81.1GB`) | **0.93 s/st** (`3.70x`, `53.4GB`, `770f1e5`) | **0.470 s/st** (`7.32x`, `98.7%` scaling, `770f1e5`) | `<0.5s/st` |
+| `atlas_large_v2_1545` (warm+polish) | **109.2m** (`88.9m` + `20.3m` polish) | **17.23m** (`6.34x`, `770f1e5`) | **13.06m** (`8.36x`, `770f1e5`, `-0.06..-0.34%` 4 scrolls) | **`<10-15m` (HIT!)** |
+| `atlas_large_v2` (warm+polish) | **165.0m** (`141.3m` + polish) | **17.23m** (`9.58x`, `770f1e5`) | **13.06m** (`12.63x`, `770f1e5`) | **`<15m` (HIT!)** |
 
 ---
 
@@ -60,6 +61,8 @@ Last updated: `2026-12-02 10:28 UTC`
 | 6 | `6868111` | Export + Extract | `@stage2-cpp-eng` | Fork ZIP64 TOC + `os.pread` NPZ (`10x`), C++17 `smooth_normals_from_knn` + radix sort, C++17 `extract_fragments` SBO/early-stop | **`3.25x`** export (`14.0m -> 4.31m`; Stage 2 **`9.7x`** `81.1m -> 8.36m`) + **`1.19x`** extract | PASS `--mode strict` (`0.0%` diff, `min_mask_iou=1.0`, `max_xyz=0.00024 vx`, `584/584` bit-identical extract) | **`12.02h / 7.79h`** (1x) |
 | 7 | `7da68be` | Stage 1+1B M1 | `@stage1-kernel-eng` + `@cluster-orchestrator` | `HopperFastAtlasLarge` BF16 NDHWC Triton decoder + 64-ch WGMMA pad (`97->128`, `48->64`), `12.2x` Triton aff13, `hw=32` `FaceEmbedCache` (`98.56%` hit), `/dev/shm` RAM-stream GC, `5.66x` bit-exact H3, Dual-GH200 Z-sharding | **`1.95–2.35x`** 1x GH200 (`44.7 avg / 51.1 dense blk/s`), **`~3.90x`** Dual-GH200 (`277m -> ~71m` on `1545`) | PASS Locked Slab A (`cov_band +0.032%`, `ink_top50 +1.415%`, `tifxyz 100%`, `top1 -0.095%`, 26/26 unit + 13/13 repo gate) | **`7.78h / 5.54h` (1x)** / **`5.55h / 4.35h` (2x)** |
 | 8 | `134c0e7` | Extract 7.1x | `@stage2-cpp-eng` | ARM64 `fcvtns` (`std::llrint` fallback), 1-bit dilated masks, tight-bbox parallel grouping, `FlatKeyCountMap`, `ConflictUFScratch`, parallel raw-deflate NPZ + legacy JSON fix | **`7.1x`** sum / **`6.96x`** max-cube (`sum 2003s/max 280s -> 46.1s` wall on 64c Grace `8x8` w/ H3) | PASS 100% bit-identical (6/6 `test_perf_r2`, 5/5 `test_perf_parity`, all 6 unit suites + repo gate PASS) | **`7.67h / 5.50h` (1x)** / **`5.43h / 4.31h` (2x)** |
+| 9 | `3789b83` | Pipeline Wiring | `@cluster-orchestrator` | Default GH200 Grace `8x8` extraction (`--extract-jobs 8 --extract-max-cpu-threads 64`) + zero-disk export `--pred` omission | Locks in `7.1x` extract + `~3.4m` zero-disk export | PASS (10/10 unit+E2E tests, 7/7 repo gate) | **`7.67h / 5.50h` (1x)** / **`5.43h / 4.31h` (2x)** |
+| 10 | `770f1e5` + `ff35f70` | Training + DDP | `@train-speed-eng` + `@cluster-orchestrator` | Hopper SM90 Triton NDHWC GN+SiLU+Pad64/128 autograd, `BF16MasterAdamW` + `_foreach` EMA, zero-sync loss, inline polish, turnkey 2x GH200 VPC DDP + pipeline wiring | **`7.32x`/step** (`0.470 s/st` 2x DDP, `98.7%` scaling; `0.93 s/st` 1x); **`8.36x`** (`109.2m -> 13.06m` `1545`) / **`12.63x`** vs `165m` `0211_v2` | PASS ALL 4 scrolls (`-0.06%..-0.34%`: `1545 0.8128`, `0211 0.8624`, `0257 0.8197`, `0358 0.8435`; 9/9 CPU + 5/5 parity + 8/8 repo gate) | **Training TARGET HIT (`13.06m`)** |
 
 *(Updated promptly upon each `@verifier` sign-off + pushed `origin/main` SHA.)*
 

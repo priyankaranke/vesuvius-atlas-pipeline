@@ -85,13 +85,17 @@ def _assets_exist(studio_dir: Path, fid: str) -> bool:
 def merge_studio_indices(
     *,
     export_dir: Path,
+    studio_dir_override: Optional[Path] = None,
     num_shards: int,
     batch_size: int = 32,
+    stride: int = 64,
+    quadtree_thr: float = 0.0,
     checkpoint: str = DEFAULT_CHECKPOINT,
     sign_mode: str = "both",
     combine_mode: str = "max",
     pixel_spacing_vx: float = 1.0,
     seed_feuilles: Optional[Dict[str, Any]] = None,
+    sheet_filter: Optional[set] = None,
     require_complete: bool = False,
     cleanup_shards: bool = False,
 ) -> Dict[str, Any]:
@@ -103,10 +107,12 @@ def merge_studio_indices(
     and optionally removes shard JSONs when `cleanup_shards=True`.
     """
     exp_p = Path(export_dir)
-    studio_dir = exp_p / "studio"
+    studio_dir = Path(studio_dir_override) if studio_dir_override else (exp_p / "studio")
     studio_dir.mkdir(parents=True, exist_ok=True)
     exp_manifest = json.loads((exp_p / "export_manifest.json").read_text(encoding="utf-8"))
     feuilles = list(exp_manifest["feuilles"])
+    if sheet_filter:
+        feuilles = [fd for fd in feuilles if fd["name"] in sheet_filter]
     voxel_um = float(exp_manifest.get("voxel_um", 9.362))
 
     merged_feuilles: Dict[str, Any] = {}
@@ -160,6 +166,8 @@ def merge_studio_indices(
         "runner": "fast_studio_gpu_resident_sharded",
         "num_shards": int(num_shards),
         "batch_size": int(batch_size),
+        "stride": int(stride),
+        "quadtree_wake_thr": float(quadtree_thr),
         "checkpoint": str(checkpoint),
         "pixel_spacing_vx": float(pixel_spacing_vx),
         "sign_mode": str(sign_mode),
@@ -186,6 +194,9 @@ def merge_studio_indices(
 def run_worker(args: argparse.Namespace) -> int:
     import numpy as np
     import torch
+    import inline_thumbs as it_mod
+    import text_clarity as tc_mod
+    import triton_ct17
     from fast_studio import (
         FastStudioPredictor,
         _import_studio_helpers,
@@ -205,12 +216,21 @@ def run_worker(args: argparse.Namespace) -> int:
 
     t_all = time.perf_counter()
     exp_p = Path(args.export_dir)
-    studio_dir = exp_p / "studio"
+    studio_dir = Path(args.studio_dir) if args.studio_dir else (exp_p / "studio")
     studio_dir.mkdir(parents=True, exist_ok=True)
+    thumbs_dir = studio_dir / "thumbs"
+    use_inline_thumbs = not bool(args.no_inline_thumbs)
+    use_inline_clarity = not bool(args.no_inline_clarity)
+    use_triton_ct17 = not bool(args.no_triton_ct17)
+    if use_inline_thumbs:
+        it_mod.ensure_thumb_version_marker(thumbs_dir)
 
     exp_manifest = json.loads((exp_p / "export_manifest.json").read_text(encoding="utf-8"))
     voxel_um = float(exp_manifest.get("voxel_um", 9.362))
     feuilles = list(exp_manifest["feuilles"])
+    if args.sheet_filter:
+        fset = {s.strip() for s in args.sheet_filter.split(",") if s.strip()}
+        feuilles = [fd for fd in feuilles if fd["name"] in fset]
     if args.max_feuilles is not None:
         feuilles = feuilles[: int(args.max_feuilles)]
 
@@ -241,6 +261,8 @@ def run_worker(args: argparse.Namespace) -> int:
             "model_name": "studio",
             "runner": "fast_studio_gpu_resident_sharded",
             "batch_size": int(args.batch_size),
+            "stride": int(args.stride),
+            "quadtree_wake_thr": float(args.quadtree_thr),
             "checkpoint": str(args.checkpoint),
             "pixel_spacing_vx": float(args.pixel_spacing),
             "sign_mode": args.sign_mode,
@@ -281,6 +303,9 @@ def run_worker(args: argparse.Namespace) -> int:
         args.checkpoint,
         fli_repo=args.fli_repo,
         batch_size=args.batch_size,
+        stride=args.stride,
+        quadtree_wake_thr=args.quadtree_thr,
+        use_cudagraph=args.use_cudagraph,
         inductor_cache_dir=args.inductor_cache_dir,
     )
     t_load_s = time.perf_counter() - t_load0
@@ -290,7 +315,8 @@ def run_worker(args: argparse.Namespace) -> int:
 
     print(
         f"[shard {args.shard_idx}/{args.num_shards}] {len(todo_items)} todo ({n_skipped} already done) | "
-        f"bs={args.batch_size} sign={args.sign_mode} gpu_cache_chunks={args.gpu_cache_chunks} "
+        f"bs={args.batch_size} stride={args.stride} qt={args.quadtree_thr} cg={args.use_cudagraph} "
+        f"triton_ct17={use_triton_ct17} sign={args.sign_mode} gpu_cache_chunks={args.gpu_cache_chunks} "
         f"fetch_workers={args.fetch_workers} load={t_load_s:.1f}s",
         flush=True,
     )
@@ -304,6 +330,14 @@ def run_worker(args: argparse.Namespace) -> int:
         xyz, valid_grid, meta = load_tifxyz_grid(seg_dir)
         scale_xy = tuple(float(v) for v in meta["scale"])
         nrm_grid = compute_grid_normals(xyz, valid_grid)
+        if use_triton_ct17:
+            vq = valid_grid[:-1, :-1] & valid_grid[1:, :-1] & valid_grid[:-1, 1:] & valid_grid[1:, 1:]
+            if np.any(vq):
+                ck, _, _ = triton_ct17.collect_touched_chunk_keys_coarse(
+                    xyz, vq, 0, vq.shape[0] - 1, ct_vol, nrm_grid=nrm_grid
+                )
+                ct_vol.prefetch_chunks(ck)
+            return rank_i, fd, xyz, nrm_grid, valid_grid, scale_xy, None, None, None, 0, 0
         pts_up, nrm_up, valid_up, up_h, up_w = upsample_grid_to_1vx(
             xyz, nrm_grid, valid_grid, scale_xy, pixel_spacing_vx=float(args.pixel_spacing)
         )
@@ -311,7 +345,7 @@ def run_worker(args: argparse.Namespace) -> int:
             rr, cc = np.nonzero(valid_up)
             chunk_keys, _, _ = _collect_touched_chunk_keys_fast(pts_up[rr, cc], nrm_up[rr, cc], ct_vol)
             ct_vol.prefetch_chunks(chunk_keys)
-        return rank_i, fd, valid_grid, pts_up, nrm_up, valid_up, up_h, up_w
+        return rank_i, fd, xyz, nrm_grid, valid_grid, scale_xy, pts_up, nrm_up, valid_up, up_h, up_w
 
     index_lock = threading.Lock()
     done_counter = [0]
@@ -361,13 +395,24 @@ def run_worker(args: argparse.Namespace) -> int:
         Image.fromarray(ct_png_arr, mode="L").save(studio_dir / ct_png_name)
         Image.fromarray(st_png_arr, mode="L").save(studio_dir / st_png_name)
 
+        if use_inline_thumbs:
+            it_mod.emit_subturbo_v2_thumbs_inline(ct_png_arr, st_png_arr, thumbs_dir, fid)
+
         vp = prob_up[valid_up]
         max_p = float(vp.max()) if vp.size else 0.0
-        p99_p = float(np.percentile(vp, 99)) if vp.size else 0.0
-        p95_p = float(np.percentile(vp, 95)) if vp.size else 0.0
+        if vp.size:
+            step_q = max(1, vp.size // 250_000)
+            p95_p, p99_p = [float(v) for v in np.percentile(vp[::step_q], [95, 99])]
+        else:
+            p95_p, p99_p = 0.0, 0.0
         mean_p = float(vp.mean()) if vp.size else 0.0
         ink_gt05 = float((vp >= 0.5).sum()) * px_area_mm2
         ink_gt03 = float((vp >= 0.3).sum()) * px_area_mm2
+
+        clarity_fields: Dict[str, Any] = {}
+        if use_inline_clarity:
+            mm_px = float(voxel_um * float(args.pixel_spacing)) * 1e-3 * 0.5 * (float(oH) / float(tH) + float(oW) / float(tW))
+            clarity_fields = tc_mod.compute_text_clarity(st_png_arr, valid=None, mm_per_px=mm_px, ct_u8=ct_png_arr)
 
         elapsed = time.perf_counter() - t0_f
         rec = {
@@ -393,13 +438,12 @@ def run_worker(args: argparse.Namespace) -> int:
             "infer_s": round(t_inf, 2),
             "elapsed_s": round(elapsed, 2),
         }
+        rec.update(clarity_fields)
         with index_lock:
             shard_data["feuilles"][fid] = rec
             done_counter[0] += 1
             dc = done_counter[0]
             now = time.perf_counter()
-            # Flush shard JSON frequently (every sheet early/slow, or every 5 sheets / >=20s)
-            # so orchestrator --live-merge-sec streams live updates to :8910 / :8911!
             if dc <= 15 or dc % 5 == 0 or dc == total_todo or (now - last_flush_t[0]) >= 20.0:
                 _save_shard_index_atomic(shard_idx_path, shard_data)
                 last_flush_t[0] = now
@@ -407,44 +451,69 @@ def run_worker(args: argparse.Namespace) -> int:
                 dt_run = now - t_all
                 rate = dc / max(dt_run, 1e-6)
                 eta_m = (total_todo - dc) / max(rate, 1e-6) / 60.0
+                cl_s = f" cl={rec['text_clarity_score']:.1f}" if "text_clarity_score" in rec else ""
                 print(
                     f"[shard {args.shard_idx}] [{dc}/{total_todo}] rank={rank_i} {fid}: up={oH}x{oW} "
-                    f"p99={p99_p:.3f} ink>0.5={ink_gt05:.2f}mm^2 (samp={t_samp:.2f}s inf={t_inf:.2f}s) | "
+                    f"p99={p99_p:.3f} ink>0.5={ink_gt05:.2f}mm^2{cl_s} (samp={t_samp:.2f}s inf={t_inf:.2f}s) | "
                     f"elapsed={dt_run/60:.1f}m eta={eta_m:.1f}m",
                     flush=True,
                 )
 
     try:
-        with ThreadPoolExecutor(max_workers=2) as prefetcher, ThreadPoolExecutor(max_workers=3) as post_pool:
-            next_fut = prefetcher.submit(_prepare_and_prefetch, todo_items[0])
+        from collections import deque
+
+        prefetch_depth = 3 if use_triton_ct17 else 2
+        post_workers = max(3, min(8, (os.cpu_count() or 8) // max(2 * args.num_shards, 2)))
+        with ThreadPoolExecutor(max_workers=prefetch_depth) as prefetcher, ThreadPoolExecutor(max_workers=post_workers) as post_pool:
+            pref_q = deque()
+            next_sub = 0
+            while next_sub < min(prefetch_depth, len(todo_items)):
+                pref_q.append(prefetcher.submit(_prepare_and_prefetch, todo_items[next_sub]))
+                next_sub += 1
             pending_posts = []
             for idx_t, _item in enumerate(todo_items):
                 t0 = time.perf_counter()
-                rank_i, fd, valid_grid, pts_up, nrm_up, valid_up, up_h, up_w = next_fut.result()
-                if idx_t + 1 < len(todo_items):
-                    next_fut = prefetcher.submit(_prepare_and_prefetch, todo_items[idx_t + 1])
+                rank_i, fd, xyz, nrm_grid, valid_grid, scale_xy, pts_up, nrm_up, valid_up, up_h, up_w = pref_q.popleft().result()
+                if next_sub < len(todo_items):
+                    pref_q.append(prefetcher.submit(_prepare_and_prefetch, todo_items[next_sub]))
+                    next_sub += 1
 
                 fid = fd["name"]
-                if not np.any(valid_up):
-                    continue
-
                 t_samp0 = time.perf_counter()
-                ct17_gpu = sample_ct17_gpu_resident(
-                    pts_up, nrm_up, valid_up, ct_vol, device="cuda", gpu_cache=gpu_cache
-                )
+                if use_triton_ct17:
+                    ct17_gpu, valid_up_gpu, up_h, up_w = triton_ct17.upsample_and_sample_ct17_triton(
+                        xyz,
+                        nrm_grid,
+                        valid_grid,
+                        scale_xy,
+                        ct_vol,
+                        pixel_spacing_vx=float(args.pixel_spacing),
+                        device="cuda",
+                        gpu_cache=gpu_cache,
+                    )
+                    valid_up = valid_up_gpu.cpu().numpy()
+                    if not np.any(valid_up):
+                        del ct17_gpu, valid_up_gpu
+                        continue
+                else:
+                    if not np.any(valid_up):
+                        continue
+                    ct17_gpu = sample_ct17_gpu_resident(
+                        pts_up, nrm_up, valid_up, ct_vol, device="cuda", gpu_cache=gpu_cache
+                    )
+                    valid_up_gpu = torch.from_numpy(np.ascontiguousarray(valid_up)).to("cuda", non_blocking=True)
                 torch.cuda.synchronize()
                 t_samp = time.perf_counter() - t_samp0
 
                 t_inf0 = time.perf_counter()
-                valid_up_gpu = torch.from_numpy(np.ascontiguousarray(valid_up)).to("cuda", non_blocking=True)
                 prob_up, best_sign, pos_p99, neg_p99 = predictor.predict_ct17_gpu(
                     ct17_gpu,
                     valid_up_gpu,
                     sign_mode=args.sign_mode,
                     combine_mode=args.combine_mode,
-                    pts_up=pts_up,
-                    nrm_up=nrm_up,
-                    valid_up_np=valid_up,
+                    pts_up=pts_up if pts_up is not None else xyz,
+                    nrm_up=nrm_up if nrm_up is not None else nrm_grid,
+                    valid_up_np=valid_up if pts_up is not None else valid_grid,
                 )
                 t_inf = time.perf_counter() - t_inf0
 
@@ -485,16 +554,22 @@ def merge_and_finalize(
 ) -> None:
     run_dir = Path(args.run_dir)
     exp_p = Path(args.export_dir)
+    studio_override = Path(args.studio_dir) if args.studio_dir else None
+    fset = {s.strip() for s in args.sheet_filter.split(",") if s.strip()} if args.sheet_filter else None
 
     res = merge_studio_indices(
         export_dir=exp_p,
+        studio_dir_override=studio_override,
         num_shards=args.num_shards,
         batch_size=args.batch_size,
+        stride=args.stride,
+        quadtree_thr=args.quadtree_thr,
         checkpoint=args.checkpoint,
         sign_mode=args.sign_mode,
         combine_mode=args.combine_mode,
         pixel_spacing_vx=args.pixel_spacing,
         seed_feuilles=seed_feuilles,
+        sheet_filter=fset,
         require_complete=True,
         cleanup_shards=True,
     )
@@ -505,17 +580,20 @@ def merge_and_finalize(
         flush=True,
     )
 
-    timings_path = run_dir / "stage_timings.json"
-    timings = json.loads(timings_path.read_text(encoding="utf-8")) if timings_path.exists() else {}
-    timings["studio_infer"] = {
-        "wall_sec": round(wall_s, 3),
-        "wall_min": round(wall_s / 60.0, 3),
-        "returncode": 0,
-        "peak_vram_mib": int(peak_vram_mib),
-        "num_shards": int(args.num_shards),
-        "log": str(run_dir / "studio_sharded_master.log"),
-    }
-    _save_json_atomic(timings_path, timings)
+    if studio_override is None and not fset:
+        timings_path = run_dir / "stage_timings.json"
+        timings = json.loads(timings_path.read_text(encoding="utf-8")) if timings_path.exists() else {}
+        timings["studio_infer"] = {
+            "wall_sec": round(wall_s, 3),
+            "wall_min": round(wall_s / 60.0, 3),
+            "returncode": 0,
+            "peak_vram_mib": int(peak_vram_mib),
+            "num_shards": int(args.num_shards),
+            "stride": int(args.stride),
+            "quadtree_wake_thr": float(args.quadtree_thr),
+            "log": str(run_dir / "studio_sharded_master.log"),
+        }
+        _save_json_atomic(timings_path, timings)
 
     if args.finalize_cmd:
         print(f"[studio-sharded] Running finalize command: {args.finalize_cmd}", flush=True)
@@ -524,11 +602,33 @@ def merge_and_finalize(
 
 def run_orchestrator(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
     exp_p = Path(args.export_dir)
-    studio_dir = exp_p / "studio"
+    studio_override = Path(args.studio_dir) if args.studio_dir else None
+    studio_dir = studio_override if studio_override else (exp_p / "studio")
     studio_dir.mkdir(parents=True, exist_ok=True)
+    fset = {s.strip() for s in args.sheet_filter.split(",") if s.strip()} if args.sheet_filter else None
     py = sys.executable
     script = str(Path(__file__).resolve())
+
+    if args.local_shards:
+        local_shard_ids = [int(x.strip()) for x in args.local_shards.split(",") if x.strip()]
+    else:
+        local_shard_ids = list(range(int(args.num_shards)))
+    is_partial_host = len(local_shard_ids) < int(args.num_shards)
+
+    if args.auto_hw:
+        import hw_profile
+
+        prof = hw_profile.detect_studio_hw_profile(num_local_shards=len(local_shard_ids))
+        print(f"[studio-sharded] Auto-HW profile ({len(local_shard_ids)} local shards): {prof.to_dict()}", flush=True)
+        args.batch_size = prof.batch_size
+        args.gpu_cache_chunks = prof.gpu_cache_chunks
+        args.max_cache_gb = prof.max_cache_gb
+        args.fetch_workers = prof.fetch_workers
+        args.use_cudagraph = prof.use_cudagraph
+        if not prof.use_triton_ct17:
+            args.no_triton_ct17 = True
 
     # Capture initial canonical studio_index.json entries so live-merge never drops pre-existing sheets
     seed_feuilles: Dict[str, Any] = {}
@@ -580,13 +680,17 @@ def run_orchestrator(args: argparse.Namespace) -> int:
             try:
                 res = merge_studio_indices(
                     export_dir=exp_p,
+                    studio_dir_override=studio_override,
                     num_shards=args.num_shards,
                     batch_size=args.batch_size,
+                    stride=args.stride,
+                    quadtree_thr=args.quadtree_thr,
                     checkpoint=args.checkpoint,
                     sign_mode=args.sign_mode,
                     combine_mode=args.combine_mode,
                     pixel_spacing_vx=args.pixel_spacing,
                     seed_feuilles=seed_feuilles,
+                    sheet_filter=fset,
                     require_complete=False,
                     cleanup_shards=False,
                 )
@@ -605,7 +709,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
     t_mon.start()
 
     t_merge: Optional[threading.Thread] = None
-    if float(args.live_merge_sec) > 0.0:
+    if float(args.live_merge_sec) > 0.0 and not args.no_final_merge and not is_partial_host:
         t_merge = threading.Thread(target=_live_merger, daemon=True)
         t_merge.start()
         print(f"[studio-sharded] Live atomic merger active every {args.live_merge_sec:.1f}s (shards preserved until final merge)", flush=True)
@@ -613,7 +717,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
     log_files = []
     try:
-        for k in range(args.num_shards):
+        for idx_l, k in enumerate(local_shard_ids):
             cmd = [
                 py, script,
                 "--mode", "worker",
@@ -625,6 +729,8 @@ def run_orchestrator(args: argparse.Namespace) -> int:
                 "--checkpoint", args.checkpoint,
                 "--fli-repo", args.fli_repo,
                 "--batch-size", str(args.batch_size),
+                "--stride", str(args.stride),
+                "--quadtree-thr", str(args.quadtree_thr),
                 "--sign-mode", args.sign_mode,
                 "--combine-mode", args.combine_mode,
                 "--pixel-spacing", str(args.pixel_spacing),
@@ -634,8 +740,20 @@ def run_orchestrator(args: argparse.Namespace) -> int:
                 "--gpu-cache-chunks", str(args.gpu_cache_chunks),
                 "--inductor-cache-dir", args.inductor_cache_dir,
             ]
+            if args.studio_dir:
+                cmd += ["--studio-dir", str(args.studio_dir)]
+            if args.sheet_filter:
+                cmd += ["--sheet-filter", str(args.sheet_filter)]
             if args.max_feuilles is not None:
                 cmd += ["--max-feuilles", str(args.max_feuilles)]
+            if args.use_cudagraph:
+                cmd.append("--use-cudagraph")
+            if args.no_triton_ct17:
+                cmd.append("--no-triton-ct17")
+            if args.no_inline_thumbs:
+                cmd.append("--no-inline-thumbs")
+            if args.no_inline_clarity:
+                cmd.append("--no-inline-clarity")
             lf = open(run_dir / f"studio_shard{k}.log", "w", encoding="utf-8")
             log_files.append(lf)
             env = os.environ.copy()
@@ -651,7 +769,7 @@ def run_orchestrator(args: argparse.Namespace) -> int:
             print(f"[studio-sharded] Launching shard {k}/{args.num_shards} -> studio_shard{k}.log", flush=True)
             p = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT, env=env)
             procs.append((k, p))
-            if k + 1 < args.num_shards:
+            if idx_l + 1 < len(local_shard_ids):
                 time.sleep(args.stagger_sec)
 
         rcs = []
@@ -670,45 +788,67 @@ def run_orchestrator(args: argparse.Namespace) -> int:
     wall_s = time.perf_counter() - t0
     bad = [(k, rc) for k, rc in rcs if rc != 0]
     if bad:
-        # Still do a non-destructive live merge so zero completed work is lost on error
-        try:
-            merge_studio_indices(
-                export_dir=exp_p,
-                num_shards=args.num_shards,
-                batch_size=args.batch_size,
-                checkpoint=args.checkpoint,
-                sign_mode=args.sign_mode,
-                combine_mode=args.combine_mode,
-                pixel_spacing_vx=args.pixel_spacing,
-                seed_feuilles=seed_feuilles,
-                require_complete=False,
-                cleanup_shards=False,
-            )
-        except Exception:
-            pass
+        if not is_partial_host:
+            try:
+                merge_studio_indices(
+                    export_dir=exp_p,
+                    studio_dir_override=studio_override,
+                    num_shards=args.num_shards,
+                    batch_size=args.batch_size,
+                    stride=args.stride,
+                    quadtree_thr=args.quadtree_thr,
+                    checkpoint=args.checkpoint,
+                    sign_mode=args.sign_mode,
+                    combine_mode=args.combine_mode,
+                    pixel_spacing_vx=args.pixel_spacing,
+                    seed_feuilles=seed_feuilles,
+                    sheet_filter=fset,
+                    require_complete=False,
+                    cleanup_shards=False,
+                )
+            except Exception:
+                pass
         print(f"[studio-sharded] ERROR: shards failed: {bad}", flush=True)
         return 1
 
     print(
-        f"[studio-sharded] All {args.num_shards} shards finished cleanly in {wall_s/60:.2f}m "
+        f"[studio-sharded] Local shards {local_shard_ids} (of {args.num_shards}) finished cleanly in {wall_s/60:.2f}m "
         f"(peak_vram={vram_peak[0]} MiB)",
         flush=True,
     )
-    merge_and_finalize(args, wall_s, vram_peak[0], seed_feuilles=seed_feuilles)
+    if not args.no_final_merge and not is_partial_host:
+        merge_and_finalize(args, wall_s, vram_peak[0], seed_feuilles=seed_feuilles)
+    else:
+        print(
+            f"[studio-sharded] Partial/no-final-merge mode: shard JSONs preserved in {studio_dir} "
+            f"(sync shards across hosts and run `--mode merge --num-shards {args.num_shards}`)",
+            flush=True,
+        )
     return 0
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mode", choices=("orchestrate", "worker", "merge"), default="orchestrate")
-    ap.add_argument("--num-shards", type=int, default=3)
+    ap.add_argument("--num-shards", type=int, default=3, help="Total global shards across 1x or 2x GH200 (e.g. 6 for dual-GH200)")
     ap.add_argument("--shard-idx", type=int, default=0)
+    ap.add_argument("--local-shards", default="", help="Comma-separated shard IDs to run on this host (e.g. '0,1,2' on Host A, '3,4,5' on Host B)")
+    ap.add_argument("--no-final-merge", action="store_true", help="Skip final merge (for multi-host Dual-GH200 before VPC rsync + --mode merge)")
     ap.add_argument("--run-dir", required=True, help="Run root directory (for shard logs & stage_timings.json)")
     ap.add_argument("--export-dir", default=None, help="Stage 2 export dir (default: <run-dir>/export)")
+    ap.add_argument("--studio-dir", default=None, help="Optional override for studio output dir (default: <export-dir>/studio)")
+    ap.add_argument("--sheet-filter", default="", help="Optional comma-separated feuille names to score (e.g. locked 30-sheet gate)")
     ap.add_argument("--ct-url", default="", help="L0 CT OME-Zarr URL or local NVMe cache path")
     ap.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
     ap.add_argument("--fli-repo", default=DEFAULT_FLI_REPO)
     ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--stride", type=int, default=64, help="Tile stride in px (64=lossless Hann96, 88/92=Tukey accelerated)")
+    ap.add_argument("--quadtree-thr", type=float, default=0.0, help="Hierarchical 2x2 quadtree directional-wake prob threshold (0=disabled)")
+    ap.add_argument("--use-cudagraph", action="store_true", help="Capture CUDA Graph for fixed-batch Studio forward")
+    ap.add_argument("--auto-hw", action="store_true", help="Auto-tune batch size, HBM3/RAM caches, workers, and CUDA Graph for GH200 / H100 / portable GPU")
+    ap.add_argument("--no-triton-ct17", action="store_true", help="Disable fused Triton upsample+sample_ct17")
+    ap.add_argument("--no-inline-thumbs", action="store_true", help="Skip inline subturbo_v2 WebP gallery thumbnail generation")
+    ap.add_argument("--no-inline-clarity", action="store_true", help="Skip inline text_clarity_score computation")
     ap.add_argument("--sign-mode", default="both", choices=("both", "auto", "pos", "neg"))
     ap.add_argument("--combine-mode", default="max", choices=("max", "best_sign"))
     ap.add_argument("--pixel-spacing", type=float, default=1.0)

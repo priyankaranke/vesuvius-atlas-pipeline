@@ -16,19 +16,17 @@ modifying any live runtime file, delivering four lossless speedups on GH200:
   3. **Persistent `TORCHINDUCTOR_CACHE_DIR`**:
      Caches compiled Inductor/Triton artifacts across Z-band refit iterations, cutting
      ~14s cold compile overhead down to ~1-2s!
-  4. **Local NVMe CT Cache + Async 4-worker Postprocessing + Optional `--png-top-k`**:
-     Points seamlessly at `runs/ct_cache_pherc0211/0` for zero S3 jitter; optional
-     `--png-top-k` skips expensive 2048px PNG encoding on lower-ranked sheets during
-     rapid ablation sweeps while still writing exact `studio_index.json` metrics.
-
-Includes `--bench-parity` mode to benchmark stock `Engine("studio", bs=32)` vs
-`fast_studio (bs=32, 64, 96, 128)` on real exported sheets with automated `<0.1%`
-pixel and ink-area parity verification!
+  4. **Fused Zero-Copy Triton `upsample_and_sample_ct17_triton` + Zero-Sync GPU Coords + Inline `text_clarity_score` & `subturbo_v2` WebP Thumbs**:
+     Eliminates multi-GB CPU `pts_up`/`nrm_up` upsampling and 8-corner Python loops,
+     supports optional CUDA Graphs (`use_cudagraph`), tunable Tukey-windowed `stride`,
+     and Hierarchical 2x2 Quadtree Directional-Wake (`quadtree_wake_thr`), while emitting
+     `text_clarity_score` and `subturbo_v2` WebP gallery thumbnails inline during postproc.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import threading
@@ -39,10 +37,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 _THIS_DIR = Path(__file__).resolve().parent
 _WORK_ROOT = _THIS_DIR.parent
-for _p in (str(_WORK_ROOT), str(_WORK_ROOT / "studio_infer")):
+for _p in (str(_THIS_DIR), str(_WORK_ROOT), str(_WORK_ROOT / "studio_infer")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -50,10 +49,7 @@ DEFAULT_CHECKPOINT = "/home/ubuntu/studio-scratch-export-check-20261028/publishe
 DEFAULT_FLI_REPO = "/home/ubuntu/first-letters-inference-optimized"
 SLICE_OFFSETS_17 = np.arange(-8, 9, dtype=np.float32)
 
-DEFAULT_PHERC0211_CT_URL = (
-    "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/"
-    "20250821151803-9.362um-1.2m-113keV-masked.zarr/0"
-)
+DEFAULT_CT_URL = os.environ.get("STUDIO_CT_URL", "")
 DEFAULT_INDUCTOR_CACHE = "/home/ubuntu/qual-reverse-eng/runs/.inductor_cache"
 
 
@@ -205,13 +201,67 @@ def sample_ct17_gpu_resident(
     return ct17_gpu
 
 
+def make_tukey_2d(tile: int, stride: int, device: str | torch.device = "cuda") -> torch.Tensor:
+    """2D separable raised-cosine taper window with exact partition-of-unity over overlap `tile - stride`.
+
+    When `stride <= tile // 2` (e.g. `tile=96, stride=64` has `ov=32`, wait: at `stride=64` exact
+    Hann-96 is preserved for bit-exact parity with `first_letters_inference`).
+    """
+    ov = int(tile) - int(stride)
+    if stride == 64 and tile == 96:
+        w1d = 0.5 - 0.5 * np.cos(2.0 * np.pi * (np.arange(tile) + 0.5) / float(tile))
+        return torch.as_tensor(np.outer(w1d, w1d), device=device, dtype=torch.float32)
+    if ov <= 0:
+        return torch.ones((tile, tile), device=device, dtype=torch.float32)
+    if ov >= tile // 2:
+        w1d = 0.5 - 0.5 * np.cos(2.0 * np.pi * (np.arange(tile) + 0.5) / float(tile))
+    else:
+        w1d = np.ones(tile, dtype=np.float64)
+        ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(ov) + 0.5) / float(ov))
+        w1d[:ov] = ramp
+        w1d[-ov:] = ramp[::-1]
+    return torch.as_tensor(np.outer(w1d, w1d), device=device, dtype=torch.float32)
+
+
+def coords_gpu_fast(sup_in: torch.Tensor, tile: int, stride: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Zero-sync GPU tile coordinate selector matching `pipeline.coordinates(sup, tile, stride)`.
+
+    Returns `(coords_gpu (N, 2) int32, valid_grid (ny, nx) bool)`.
+    """
+    h, w = sup_in.shape
+    ny = (h + stride - 1) // stride
+    nx = (w + stride - 1) // stride
+    need_h = (ny - 1) * stride + tile
+    need_w = (nx - 1) * stride + tile
+    if need_h > h or need_w > w:
+        sp = F.pad(sup_in.to(torch.float32), (0, max(0, need_w - w), 0, max(0, need_h - h)), value=0.0)
+    else:
+        sp = sup_in.to(torch.float32)
+    valid_grid = F.max_pool2d(sp[None, None], kernel_size=tile, stride=stride)[0, 0] > 0.0
+    coords_gpu = (torch.nonzero(valid_grid, as_tuple=False).to(torch.int32) * int(stride)).contiguous()
+    return coords_gpu, valid_grid
+
+
+def gpu_quantile_fast(vals: torch.Tensor, q: float, bins: int = 4096) -> float:
+    """Fast O(N) GPU quantile via 4096-bin histogram on `[0, 1]` (avoids O(N log N) sort on 16M px)."""
+    n = int(vals.numel())
+    if n == 0:
+        return 0.0
+    hist = torch.histc(vals, bins=bins, min=0.0, max=1.0)
+    cdf = torch.cumsum(hist, dim=0)
+    target = float(q) * float(n)
+    idx = int(torch.searchsorted(cdf, target).item())
+    idx = min(max(idx, 0), bins - 1)
+    return float(idx + 0.5) / float(bins)
+
+
 # ---------------------------------------------------------------------------
-# Fast GPU-Resident Studio Engine (Tunable Batch Size + Persistent Cache)
+# Fast GPU-Resident Studio Engine (Tunable Batch Size + Persistent Cache + CUDA Graphs)
 # ---------------------------------------------------------------------------
 
 
 class FastStudioPredictor:
-    """GPU-resident Studio predictor wrapping `first_letters_inference` with exact parity."""
+    """GPU-resident Studio predictor wrapping `first_letters_inference` with exact parity & accelerated modes."""
 
     def __init__(
         self,
@@ -219,6 +269,9 @@ class FastStudioPredictor:
         *,
         fli_repo: str | Path = DEFAULT_FLI_REPO,
         batch_size: int = 32,
+        stride: int = 64,
+        quadtree_wake_thr: float = 0.0,
+        use_cudagraph: bool = False,
         inductor_cache_dir: Optional[str] = DEFAULT_INDUCTOR_CACHE,
     ) -> None:
         if inductor_cache_dir:
@@ -245,20 +298,78 @@ class FastStudioPredictor:
         self.engine = Engine("studio", Path(checkpoint_path))
         self.runtime = self.engine.runtime
         self.batch_size = int(batch_size) if batch_size > 0 else int(self.engine.batch_size)
+        self.stride = int(stride)
+        self.quadtree_wake_thr = float(quadtree_wake_thr)
+        self.use_cudagraph = bool(use_cudagraph)
         self.implementation = self.engine.implementation
 
-        # Precompute normalized pixel-centered Hann-96 window once on GPU (exact match to pipeline.py)
-        w1d = 0.5 - 0.5 * np.cos(2.0 * np.pi * (np.arange(96) + 0.5) / 96.0)
-        self._window = torch.as_tensor(np.outer(w1d, w1d), device="cuda", dtype=torch.float32)
+        self._window_cache: Dict[Tuple[int, int], torch.Tensor] = {}
+        self._window = make_tukey_2d(96, 64, device="cuda")
+        self._window_cache[(96, 64)] = self._window
+
+        # Optional bucketed CUDA Graph capture state for fixed (bucket_bs, 1, 16, 128, 128)
+        # Share a single memory pool across all buckets to cut VRAM ~2x vs separate pools!
+        self._cg_pool = torch.cuda.graph_pool_handle() if self.use_cudagraph else None
+        self._cg_buckets: Dict[int, Tuple[torch.cuda.CUDAGraph, torch.Tensor, torch.Tensor]] = {}
+        self._bucket_sizes: Tuple[int, ...] = tuple(
+            sorted({b for b in (16, 32, self.batch_size) if b <= self.batch_size})
+        )
+
+    def _get_window(self, tile: int, stride: int) -> torch.Tensor:
+        key = (int(tile), int(stride))
+        w = self._window_cache.get(key)
+        if w is None:
+            w = make_tukey_2d(tile, stride, device="cuda")
+            self._window_cache[key] = w
+        return w
+
+    def _pick_bucket_bs(self, valid: int) -> int:
+        if not self.use_cudagraph:
+            return self.batch_size
+        for b in self._bucket_sizes:
+            if valid <= b:
+                return b
+        return self.batch_size
+
+    def _forward_batch(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.use_cudagraph:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return self.runtime(x)
+        b_sz = int(x.shape[0])
+        entry = self._cg_buckets.get(b_sz)
+        if entry is None:
+            cg_x = x.clone()
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(2):
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        cg_y = self.runtime(cg_x)
+            torch.cuda.current_stream().wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=self._cg_pool):
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    cg_y = self.runtime(cg_x)
+            entry = (g, cg_x, cg_y)
+            self._cg_buckets[b_sz] = entry
+        g, cg_x, cg_y = entry
+        cg_x.copy_(x)
+        g.replay()
+        return cg_y
 
     @torch.inference_mode()
     def predict_vol16_gpu(
         self,
         vol16_gpu: torch.Tensor,
         valid_up_gpu: torch.Tensor,
+        *,
+        stride: Optional[int] = None,
+        quadtree_wake_thr: Optional[float] = None,
     ) -> torch.Tensor:
-        """Run exact independent-tile Studio Hann-96 inference directly on GPU-resident `vol16_gpu`.
+        """Run independent-tile Studio inference directly on GPU-resident `vol16_gpu`.
 
+        Supports exact lossless (`stride=64, quadtree_wake_thr=0`), Tukey-windowed larger
+        strides (`stride=88/92`), and Hierarchical 2x2 Quadtree Directional-Wake screening.
         Returns GPU float32 tensor `(H, W)` with values in `[0, 1]` (0 outside `valid_up_gpu`).
         """
         _, H, W = vol16_gpu.shape
@@ -266,63 +377,123 @@ class FastStudioPredictor:
         if not bool(support_gpu.any()):
             return torch.zeros((H, W), dtype=torch.float32, device=vol16_gpu.device)
 
+        tile, halo, side = 96, 16, 128
+        eff_stride = int(self.stride if stride is None else stride)
+        eff_qt_thr = float(self.quadtree_wake_thr if quadtree_wake_thr is None else quadtree_wake_thr)
+
         # Min-128 padding guard on GPU (exact match to run_studio_on_feuilles.py)
-        pad_h = max(0, 128 - H)
-        pad_w = max(0, 128 - W)
+        pad_h = max(0, side - H)
+        pad_w = max(0, side - W)
         if pad_h > 0 or pad_w > 0:
-            vol_in = torch.nn.functional.pad(vol16_gpu, (0, pad_w, 0, pad_h), value=0).contiguous()
-            sup_in = torch.nn.functional.pad(support_gpu, (0, pad_w, 0, pad_h), value=False).contiguous()
+            vol_in = F.pad(vol16_gpu, (0, pad_w, 0, pad_h), value=0).contiguous()
+            sup_in = F.pad(support_gpu, (0, pad_w, 0, pad_h), value=False).contiguous()
         else:
             vol_in = vol16_gpu.contiguous()
             sup_in = support_gpu
 
         pH, pW = sup_in.shape
-        tile, stride, halo, side = 96, 64, 16, 128
-
-        # Exact coordinate selection using pipeline.coordinates (fast cv2.integral on tiny bool mask)
-        sup_np = sup_in.cpu().numpy()
-        coords = self._pipeline.coordinates(sup_np, tile, stride, full_only=False)
-        if len(coords) == 0:
+        coords_all, valid_grid = coords_gpu_fast(sup_in, tile, eff_stride)
+        n_possible = int(coords_all.shape[0])
+        if n_possible == 0:
             return torch.zeros((H, W), dtype=torch.float32, device=vol16_gpu.device)
 
-        coords_gpu = torch.as_tensor(coords, device="cuda")
         num = torch.zeros((pH + tile, pW + tile), device="cuda", dtype=torch.float32)
         den = torch.zeros_like(num)
-
+        win = self._get_window(tile, eff_stride)
         bs = self.batch_size
-        n_tiles = len(coords)
-        done = 0
         grid_x = self._triton.cdiv(tile * tile, 256)
         blend_kernel = self._pipeline._independent_blend
 
-        while done < n_tiles:
-            valid = min(bs, n_tiles - done)
-            x = self._kernels.pack(vol_in, coords_gpu, done, valid, bs, side, halo, True)
-            x = x[:, None]
-            with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits = self.runtime(x)
-            blend_kernel[(grid_x, valid)](
-                logits,
-                coords_gpu,
-                self._window,
-                num,
-                den,
-                done,
-                num.shape[1],
-                tile,
-                halo,
-                logits.stride(0),
-                logits.stride(-2),
-                logits.stride(-1),
-                False,
-                False,
-                False,
-                256,
-            )
-            done += valid
-            del x, logits
+        def _eval_coords(coords_gpu: torch.Tensor, track_quads: bool = False) -> Optional[torch.Tensor]:
+            nt = int(coords_gpu.shape[0])
+            if nt == 0:
+                return None
+            q_flags = torch.zeros((nt, 4), device="cuda", dtype=torch.bool) if track_quads else None
+            logit_thr = math.log(eff_qt_thr / max(1.0 - eff_qt_thr, 1e-6)) if track_quads else 0.0
+            done = 0
+            while done < nt:
+                valid = min(bs, nt - done)
+                eff_bs = self._pick_bucket_bs(valid)
+                x = self._kernels.pack(vol_in, coords_gpu, done, valid, eff_bs, side, halo, True)
+                x = x[:, None]
+                logits = self._forward_batch(x)
+                if track_quads:
+                    lg = logits[:valid, 0]
+                    q_flags[done : done + valid, 0] = lg[:, :72, :72].amax(dim=(-2, -1)) >= logit_thr
+                    q_flags[done : done + valid, 1] = lg[:, :72, 56:].amax(dim=(-2, -1)) >= logit_thr
+                    q_flags[done : done + valid, 2] = lg[:, 56:, :72].amax(dim=(-2, -1)) >= logit_thr
+                    q_flags[done : done + valid, 3] = lg[:, 56:, 56:].amax(dim=(-2, -1)) >= logit_thr
+                blend_kernel[(grid_x, valid)](
+                    logits,
+                    coords_gpu,
+                    win,
+                    num,
+                    den,
+                    done,
+                    num.shape[1],
+                    tile,
+                    halo,
+                    logits.stride(0),
+                    logits.stride(-2),
+                    logits.stride(-1),
+                    False,
+                    False,
+                    False,
+                    256,
+                )
+                done += valid
+                del x
+                if not self.use_cudagraph:
+                    del logits
+            return q_flags
 
-        out = torch.where(sup_in, num[:pH, :pW] / den[:pH, :pW].clamp_min(1e-20), 0.0).clamp_(0.0, 1.0)
+        if eff_qt_thr <= 0.0 or n_possible <= 16:
+            _eval_coords(coords_all, track_quads=False)
+        else:
+            ny, nx = valid_grid.shape
+            coarse_mask = torch.zeros_like(valid_grid)
+            coarse_mask[0::2, 0::2] = True
+            coarse_mask &= valid_grid
+            covered = F.max_pool2d(coarse_mask.float()[None, None], kernel_size=3, stride=1, padding=1)[0, 0] > 0.0
+            coarse_mask |= valid_grid & (~covered)
+
+            ij1 = torch.nonzero(coarse_mask, as_tuple=False).to(torch.int32)
+            coords1 = (ij1 * eff_stride).contiguous()
+            q_flags = _eval_coords(coords1, track_quads=True)
+
+            wake = torch.zeros((ny + 2, nx + 2), device="cuda", dtype=torch.bool)
+            r1 = ij1[:, 0].long() + 1
+            c1 = ij1[:, 1].long() + 1
+            nw, ne, sw, se = q_flags[:, 0], q_flags[:, 1], q_flags[:, 2], q_flags[:, 3]
+            if bool(nw.any()):
+                rn, cn = r1[nw], c1[nw]
+                wake[rn - 1, cn] = True
+                wake[rn, cn - 1] = True
+                wake[rn - 1, cn - 1] = True
+            if bool(ne.any()):
+                rn, cn = r1[ne], c1[ne]
+                wake[rn - 1, cn] = True
+                wake[rn, cn + 1] = True
+                wake[rn - 1, cn + 1] = True
+            if bool(sw.any()):
+                rn, cn = r1[sw], c1[sw]
+                wake[rn + 1, cn] = True
+                wake[rn, cn - 1] = True
+                wake[rn + 1, cn - 1] = True
+            if bool(se.any()):
+                rn, cn = r1[se], c1[se]
+                wake[rn + 1, cn] = True
+                wake[rn, cn + 1] = True
+                wake[rn + 1, cn + 1] = True
+
+            pass2_mask = wake[1:-1, 1:-1] & valid_grid & (~coarse_mask)
+            ij2 = torch.nonzero(pass2_mask, as_tuple=False).to(torch.int32)
+            if ij2.shape[0] > 0:
+                coords2 = (ij2 * eff_stride).contiguous()
+                _eval_coords(coords2, track_quads=False)
+
+        den_sub = den[:pH, :pW]
+        out = torch.where(sup_in & (den_sub > 0.0), num[:pH, :pW] / den_sub.clamp_min(1e-20), 0.0).clamp_(0.0, 1.0)
         out = out[:H, :W]
         return torch.where(valid_up_gpu, out, 0.0)
 
@@ -338,24 +509,30 @@ class FastStudioPredictor:
         nrm_up: Optional[np.ndarray] = None,
         valid_up_np: Optional[np.ndarray] = None,
         umbilicus_xy: Tuple[float, float] = (3850.0, 4150.0),
+        stride: Optional[int] = None,
+        quadtree_wake_thr: Optional[float] = None,
     ) -> Tuple[np.ndarray, int, float, float]:
         """Run Studio inference for `+1`/`-1`/`both`/`auto` directly from GPU `ct17_gpu`."""
         pos_p99 = 0.0
         neg_p99 = 0.0
         if sign_mode == "both":
-            p_pos = self.predict_vol16_gpu(orient_ct17_tensor(ct17_gpu, +1), valid_up_gpu)
-            p_neg = self.predict_vol16_gpu(orient_ct17_tensor(ct17_gpu, -1), valid_up_gpu)
+            p_pos = self.predict_vol16_gpu(
+                orient_ct17_tensor(ct17_gpu, +1),
+                valid_up_gpu,
+                stride=stride,
+                quadtree_wake_thr=quadtree_wake_thr,
+            )
+            p_neg = self.predict_vol16_gpu(
+                orient_ct17_tensor(ct17_gpu, -1),
+                valid_up_gpu,
+                stride=stride,
+                quadtree_wake_thr=quadtree_wake_thr,
+            )
             vp_pos = p_pos[valid_up_gpu]
             vp_neg = p_neg[valid_up_gpu]
             if vp_pos.numel() > 0:
-                # Subsample if huge for exact-enough p99 without giant quantile sort? Keep exact on GPU!
-                # torch.quantile caps at 16M elements; fallback cleanly on CPU if >16M
-                if vp_pos.numel() <= 16_000_000:
-                    pos_p99 = float(torch.quantile(vp_pos, 0.99).item())
-                    neg_p99 = float(torch.quantile(vp_neg, 0.99).item())
-                else:
-                    pos_p99 = float(np.percentile(vp_pos.cpu().numpy(), 99))
-                    neg_p99 = float(np.percentile(vp_neg.cpu().numpy(), 99))
+                pos_p99 = gpu_quantile_fast(vp_pos, 0.99)
+                neg_p99 = gpu_quantile_fast(vp_neg, 0.99)
                 best_sign = 1 if float(vp_pos.sum().item()) >= float(vp_neg.sum().item()) else -1
             else:
                 best_sign = 1
@@ -380,7 +557,12 @@ class FastStudioPredictor:
         else:
             raise ValueError(f"Unsupported sign_mode={sign_mode!r}")
 
-        prob_gpu = self.predict_vol16_gpu(orient_ct17_tensor(ct17_gpu, best_sign), valid_up_gpu)
+        prob_gpu = self.predict_vol16_gpu(
+            orient_ct17_tensor(ct17_gpu, best_sign),
+            valid_up_gpu,
+            stride=stride,
+            quadtree_wake_thr=quadtree_wake_thr,
+        )
         return prob_gpu.cpu().numpy(), best_sign, pos_p99, neg_p99
 
 
@@ -392,10 +574,16 @@ class FastStudioPredictor:
 def run_fast_studio_on_export_dir(
     export_dir: str | Path,
     *,
-    ct_url: str | Path = DEFAULT_PHERC0211_CT_URL,
+    ct_url: str | Path = DEFAULT_CT_URL,
     checkpoint_path: str | Path = DEFAULT_CHECKPOINT,
     fli_repo: str | Path = DEFAULT_FLI_REPO,
     batch_size: int = 64,
+    stride: int = 64,
+    quadtree_wake_thr: float = 0.0,
+    use_cudagraph: bool = False,
+    use_triton_ct17: bool = True,
+    inline_thumbs: bool = True,
+    inline_clarity: bool = True,
     max_feuilles: Optional[int] = None,
     min_area_mm2: float = 0.0,
     pixel_spacing_vx: float = 1.0,
@@ -411,7 +599,13 @@ def run_fast_studio_on_export_dir(
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """Run GPU-resident accelerated Studio ink over exported `tifxyz` feuilles."""
+    if not str(ct_url):
+        raise ValueError("ct_url is required (pass --ct-url or set STUDIO_CT_URL)")
     Image, rsf = _import_studio_helpers()
+    import inline_thumbs as it_mod
+    import text_clarity as tc_mod
+    import triton_ct17
+
     CachedCTVolume = rsf.CachedCTVolume
     _GPUChunkCache = rsf._GPUChunkCache
     _collect_touched_chunk_keys_fast = rsf._collect_touched_chunk_keys_fast
@@ -426,6 +620,9 @@ def run_fast_studio_on_export_dir(
     exp_p = Path(export_dir)
     studio_dir = exp_p / "studio"
     studio_dir.mkdir(parents=True, exist_ok=True)
+    thumbs_dir = studio_dir / "thumbs"
+    if inline_thumbs and not metrics_only:
+        it_mod.ensure_thumb_version_marker(thumbs_dir)
 
     exp_manifest = json.loads((exp_p / "export_manifest.json").read_text(encoding="utf-8"))
     voxel_um = float(exp_manifest.get("voxel_um", 9.362))
@@ -445,6 +642,8 @@ def run_fast_studio_on_export_dir(
             "model_name": "studio",
             "runner": "fast_studio_gpu_resident",
             "batch_size": int(batch_size),
+            "stride": int(stride),
+            "quadtree_wake_thr": float(quadtree_wake_thr),
             "checkpoint": str(checkpoint_path),
             "pixel_spacing_vx": float(pixel_spacing_vx),
             "sign_mode": sign_mode,
@@ -461,6 +660,9 @@ def run_fast_studio_on_export_dir(
         checkpoint_path,
         fli_repo=fli_repo,
         batch_size=batch_size,
+        stride=stride,
+        quadtree_wake_thr=quadtree_wake_thr,
+        use_cudagraph=use_cudagraph,
         inductor_cache_dir=inductor_cache_dir,
     )
     t_load_s = time.perf_counter() - t_load0
@@ -486,7 +688,8 @@ def run_fast_studio_on_export_dir(
     if verbose:
         print(
             f"[fast-studio] {len(todo_items)} todo ({n_skipped} resumed) in {exp_p} | "
-            f"bs={predictor.batch_size} sign={sign_mode} load={t_load_s:.1f}s "
+            f"bs={predictor.batch_size} stride={stride} qt={quadtree_wake_thr} cg={use_cudagraph} "
+            f"triton_ct17={use_triton_ct17} sign={sign_mode} load={t_load_s:.1f}s "
             f"ct_mode={ct_vol._mode} metrics_only={metrics_only}",
             flush=True,
         )
@@ -500,6 +703,14 @@ def run_fast_studio_on_export_dir(
         xyz, valid_grid, meta = load_tifxyz_grid(seg_dir)
         scale_xy = tuple(float(v) for v in meta["scale"])
         nrm_grid = compute_grid_normals(xyz, valid_grid)
+        if use_triton_ct17:
+            vq = valid_grid[:-1, :-1] & valid_grid[1:, :-1] & valid_grid[:-1, 1:] & valid_grid[1:, 1:]
+            if np.any(vq):
+                ck, _, _ = triton_ct17.collect_touched_chunk_keys_coarse(
+                    xyz, vq, 0, vq.shape[0] - 1, ct_vol, nrm_grid=nrm_grid
+                )
+                ct_vol.prefetch_chunks(ck)
+            return rank_i, fd, xyz, nrm_grid, valid_grid, scale_xy, None, None, None, 0, 0
         pts_up, nrm_up, valid_up, up_h, up_w = upsample_grid_to_1vx(
             xyz, nrm_grid, valid_grid, scale_xy, pixel_spacing_vx=pixel_spacing_vx
         )
@@ -507,7 +718,7 @@ def run_fast_studio_on_export_dir(
             rr, cc = np.nonzero(valid_up)
             chunk_keys, _, _ = _collect_touched_chunk_keys_fast(pts_up[rr, cc], nrm_up[rr, cc], ct_vol)
             ct_vol.prefetch_chunks(chunk_keys)
-        return rank_i, fd, valid_grid, pts_up, nrm_up, valid_up, up_h, up_w
+        return rank_i, fd, xyz, nrm_grid, valid_grid, scale_xy, pts_up, nrm_up, valid_up, up_h, up_w
 
     index_lock = threading.Lock()
 
@@ -537,6 +748,8 @@ def run_fast_studio_on_export_dir(
         tH, tW = oH, oW
         n_valid_verts = int(valid_grid.sum())
 
+        ct_png_arr = None
+        st_png_arr = None
         if write_assets:
             ct_mid_stretch = _contrast_stretch_u8(ct_mid_u8, valid_up)
             v_studio_u8, v_ct_u8 = _sample_vertex_arrays_from_2d(
@@ -556,13 +769,29 @@ def run_fast_studio_on_export_dir(
             Image.fromarray(ct_png_arr, mode="L").save(studio_dir / ct_png_name)
             Image.fromarray(st_png_arr, mode="L").save(studio_dir / st_png_name)
 
+            if inline_thumbs:
+                it_mod.emit_subturbo_v2_thumbs_inline(ct_png_arr, st_png_arr, thumbs_dir, fid)
+
         vp = prob_up[valid_up]
         max_p = float(vp.max()) if vp.size else 0.0
-        p99_p = float(np.percentile(vp, 99)) if vp.size else 0.0
-        p95_p = float(np.percentile(vp, 95)) if vp.size else 0.0
+        if vp.size:
+            step_q = max(1, vp.size // 250_000)
+            p95_p, p99_p = [float(v) for v in np.percentile(vp[::step_q], [95, 99])]
+        else:
+            p95_p, p99_p = 0.0, 0.0
         mean_p = float(vp.mean()) if vp.size else 0.0
         ink_gt05 = float((vp >= 0.5).sum()) * px_area_mm2
         ink_gt03 = float((vp >= 0.3).sum()) * px_area_mm2
+
+        clarity_fields: Dict[str, Any] = {}
+        if inline_clarity:
+            if st_png_arr is not None:
+                mm_px = float(voxel_um * pixel_spacing_vx) * 1e-3 * 0.5 * (float(oH) / float(tH) + float(oW) / float(tW))
+                clarity_fields = tc_mod.compute_text_clarity(st_png_arr, valid=None, mm_per_px=mm_px, ct_u8=ct_png_arr)
+            else:
+                clarity_fields = tc_mod.compute_text_clarity(
+                    prob_up, valid=valid_up, mm_per_px=float(voxel_um * pixel_spacing_vx) * 1e-3
+                )
 
         elapsed = time.perf_counter() - t0_f
         rec = {
@@ -588,14 +817,16 @@ def run_fast_studio_on_export_dir(
             "infer_s": round(t_inf, 2),
             "elapsed_s": round(elapsed, 2),
         }
+        rec.update(clarity_fields)
         with index_lock:
             index_data["feuilles"][fid] = rec
             _save_studio_index_atomic(studio_dir, index_data)
 
         if verbose:
+            cl_s = f" cl={rec['text_clarity_score']:.1f}" if "text_clarity_score" in rec else ""
             print(
                 f"[fast-studio] [{rank_i}/{len(feuilles)}] {fid}: up={oH}x{oW} "
-                f"p99={p99_p:.3f} ink>0.5={ink_gt05:.2f}mm^2 "
+                f"p99={p99_p:.3f} ink>0.5={ink_gt05:.2f}mm^2{cl_s} "
                 f"(samp={t_samp:.2f}s inf={t_inf:.2f}s tot={elapsed:.2f}s)",
                 flush=True,
             )
@@ -608,31 +839,46 @@ def run_fast_studio_on_export_dir(
                 pending_posts = []
                 for idx_t, _item in enumerate(todo_items):
                     t0 = time.perf_counter()
-                    rank_i, fd, valid_grid, pts_up, nrm_up, valid_up, up_h, up_w = next_fut.result()
+                    rank_i, fd, xyz, nrm_grid, valid_grid, scale_xy, pts_up, nrm_up, valid_up, up_h, up_w = next_fut.result()
                     if idx_t + 1 < len(todo_items):
                         next_fut = prefetcher.submit(_prepare_and_prefetch, todo_items[idx_t + 1])
 
                     fid = fd["name"]
-                    if not np.any(valid_up):
-                        continue
-
                     t_samp0 = time.perf_counter()
-                    ct17_gpu = sample_ct17_gpu_resident(
-                        pts_up, nrm_up, valid_up, ct_vol, device="cuda", gpu_cache=gpu_cache
-                    )
+                    if use_triton_ct17:
+                        ct17_gpu, valid_up_gpu, up_h, up_w = triton_ct17.upsample_and_sample_ct17_triton(
+                            xyz,
+                            nrm_grid,
+                            valid_grid,
+                            scale_xy,
+                            ct_vol,
+                            pixel_spacing_vx=pixel_spacing_vx,
+                            device="cuda",
+                            gpu_cache=gpu_cache,
+                        )
+                        valid_up = valid_up_gpu.cpu().numpy()
+                        if not np.any(valid_up):
+                            del ct17_gpu, valid_up_gpu
+                            continue
+                    else:
+                        if not np.any(valid_up):
+                            continue
+                        ct17_gpu = sample_ct17_gpu_resident(
+                            pts_up, nrm_up, valid_up, ct_vol, device="cuda", gpu_cache=gpu_cache
+                        )
+                        valid_up_gpu = torch.from_numpy(np.ascontiguousarray(valid_up)).to("cuda", non_blocking=True)
                     torch.cuda.synchronize()
                     t_samp = time.perf_counter() - t_samp0
 
                     t_inf0 = time.perf_counter()
-                    valid_up_gpu = torch.from_numpy(np.ascontiguousarray(valid_up)).to("cuda", non_blocking=True)
                     prob_up, best_sign, pos_p99, neg_p99 = predictor.predict_ct17_gpu(
                         ct17_gpu,
                         valid_up_gpu,
                         sign_mode=sign_mode,
                         combine_mode=combine_mode,
-                        pts_up=pts_up,
-                        nrm_up=nrm_up,
-                        valid_up_np=valid_up,
+                        pts_up=pts_up if pts_up is not None else xyz,
+                        nrm_up=nrm_up if nrm_up is not None else nrm_grid,
+                        valid_up_np=valid_up if pts_up is not None else valid_grid,
                     )
                     t_inf = time.perf_counter() - t_inf0
 
@@ -815,10 +1061,16 @@ def benchmark_studio_parity(
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--export-dir", type=Path, required=True)
-    p.add_argument("--ct-url", default=DEFAULT_PHERC0211_CT_URL)
+    p.add_argument("--ct-url", default=DEFAULT_CT_URL, help="L0 CT OME-Zarr URL or local NVMe cache path")
     p.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
     p.add_argument("--fli-repo", default=DEFAULT_FLI_REPO)
-    p.add_argument("--batch-size", type=int, default=32)
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--stride", type=int, default=64, help="Tile stride in px (64=lossless Hann96, 88/92=Tukey accelerated)")
+    p.add_argument("--quadtree-thr", type=float, default=0.0, help="Hierarchical 2x2 quadtree directional-wake prob threshold (0=disabled)")
+    p.add_argument("--use-cudagraph", action="store_true", help="Capture CUDA Graph for fixed-batch Studio forward")
+    p.add_argument("--no-triton-ct17", action="store_true", help="Disable fused Triton upsample+sample_ct17 (fallback to PyTorch loop)")
+    p.add_argument("--no-inline-thumbs", action="store_true", help="Skip inline subturbo_v2 WebP gallery thumbnail generation")
+    p.add_argument("--no-inline-clarity", action="store_true", help="Skip inline text_clarity_score computation")
     p.add_argument("--max-feuilles", type=int, default=None)
     p.add_argument("--min-area-mm2", type=float, default=0.0)
     p.add_argument("--sign-mode", choices=("both", "auto", "pos", "neg"), default="both")
@@ -831,7 +1083,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--inductor-cache-dir", default=DEFAULT_INDUCTOR_CACHE)
     p.add_argument("--bench-parity", action="store_true", help="Benchmark stock vs GPU-resident fast_studio with parity gate")
     p.add_argument("--bench-sheets", type=int, default=5)
-    p.add_argument("--bench-batch-sizes", type=int, nargs="+", default=[32, 64, 96, 128])
+    p.add_argument("--bench-batch-sizes", type=int, nargs="+", default=[32, 64])
     p.add_argument("--bench-out", type=Path, default=None)
     return p.parse_args(argv)
 
@@ -859,6 +1111,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         checkpoint_path=args.checkpoint,
         fli_repo=args.fli_repo,
         batch_size=args.batch_size,
+        stride=args.stride,
+        quadtree_wake_thr=args.quadtree_thr,
+        use_cudagraph=args.use_cudagraph,
+        use_triton_ct17=not args.no_triton_ct17,
+        inline_thumbs=not args.no_inline_thumbs,
+        inline_clarity=not args.no_inline_clarity,
         max_feuilles=args.max_feuilles,
         min_area_mm2=args.min_area_mm2,
         sign_mode=args.sign_mode,

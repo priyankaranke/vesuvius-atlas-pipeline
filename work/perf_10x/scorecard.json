@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T10:28:30Z",
+  "updated_utc": "2026-12-02T10:58:30Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -97,6 +97,7 @@
         "steps": 1500,
         "sec_per_step": 3.44,
         "wall_min": 88.9,
+        "wall_min_with_polish": 109.2,
         "peak_vram_gb": 75.8
       },
       "stage0_surface_mining_8080win": {
@@ -164,8 +165,10 @@
       "pherc0211_v2": 2.447,
       "pherc1545_v2": 2.089
     },
-    "training_sec_per_step_1x": 3.44,
-    "training_sec_per_step_2x": 3.44,
+    "training_sec_per_step_1x": 0.93,
+    "training_sec_per_step_2x": 0.47,
+    "training_1545_warmstart_min_1x": 17.23,
+    "training_1545_warmstart_min_2x": 13.06,
     "stage0_mining_min_1x": 2.96,
     "stage0_mining_min_2x": 1.48
   },
@@ -249,6 +252,26 @@
       "verified_stage_speedup": "7.1x sum / 6.96x max-cube on 8 slowest Locked Slab A cubes w/ H3 (64c Grace 8x8: sum 2003.4s/max 280.5s -> 46.08s wall/max 40.3s); completely hides extract_stream_tail behind <30m Stage 1",
       "parity_gate": "PASS 100% bit-identical (6/6 test_perf_r2, 5/5 test_perf_parity, 2/2 test_seam_fast, 4/4 test_v32, 5/5 test_v33, 100% test_synthetic, repo gate PASS)",
       "e2e_impact_sec": -148.5
+    },
+    {
+      "id": 9,
+      "commit": "3789b83",
+      "stage": "pipeline_grace8x8_zerodisk_export",
+      "owner": "cluster-orchestrator",
+      "description": "Default GH200 hw_profile & run_scroll_e2e.py to 64c Grace 8x8 extraction (--extract-jobs 8 --extract-max-cpu-threads 64) + enforce zero-disk export --pred omission (~3.4m export) + REPRODUCE.md",
+      "verified_stage_speedup": "Locks in 7.1x Grace 8x8 extraction + ~20% zero-disk export speedup (~4.31m -> ~3.4m) in turnkey E2E runner",
+      "parity_gate": "PASS (test_hw_profile 4/4, test_scroll_config 2/2, test_pipeline_e2e 4/4, verify_repo_gate 7/7)",
+      "e2e_impact_sec": 0.0
+    },
+    {
+      "id": 10,
+      "commit": "770f1e5+ff35f70",
+      "stage": "stage1_training_ddp",
+      "owner": "train-speed-eng + cluster-orchestrator",
+      "description": "Hopper SM90 Triton NDHWC GN+SiLU+Pad64/128 autograd kernels, BF16MasterAdamW + _foreach_lerp_ EMA, zero-sync vectorized loss, inline polish tail, turnkey 2x GH200 VPC DDP (launch_ddp.py) + pipeline wiring",
+      "verified_stage_speedup": "7.32x/step (3.44 -> 0.470 s/st 2x DDP, 98.7% scaling; 0.93 s/st 1x = 3.70x); full warm-start+polish 109.2m -> 13.06m (8.36x 2x DDP, 17.23m 1x = 6.34x; 12.63x vs 165m 0211_v2); VRAM 75.8->53.4 GB",
+      "parity_gate": "PASS ALL 4 held-out scrolls within -0.06% to -0.34% (val_1545 dice 0.8128 [-0.29%], auc=0.9994, val_0211 0.8624 [-0.06%], val_0257 0.8197 [-0.25%], val_0358 0.8435 [-0.34%]; 9/9 CPU tests + 5/5 perf_parity + 8/8 repo gate PASS)",
+      "e2e_impact_sec": 0.0
     }
   ],
   "profiler_traces": {
