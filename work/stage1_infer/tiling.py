@@ -312,6 +312,15 @@ class RollingSlabAccumulator:
         self.next_flush_z = self.z0
         self.last_tz = -1
         self._weight_cache: dict[Tuple[bool, bool, bool, bool, bool, bool], Tuple[torch.Tensor, int, int]] = {}
+        self._weight_1d_cache: dict[Tuple[bool, bool], Tuple[torch.Tensor, int, int]] = {}
+        self._use_triton_accum = False
+        if self.accum_device.type == "cuda":
+            try:
+                from gpu_tile_postproc import _HAS_TRITON, triton_accumulate_s1_tile  # noqa: F401
+
+                self._use_triton_accum = bool(_HAS_TRITON)
+            except Exception:
+                self._use_triton_accum = False
 
     def reset(self, core_bbox: Tuple[int, int, int, int, int, int]) -> None:
         """Reuse existing GPU/CPU ring-buffer tensors for a new macro-tile of identical `(sy, sx)`."""
@@ -358,6 +367,20 @@ class RollingSlabAccumulator:
             self._weight_cache[flags] = cached
         return cached
 
+    def _get_1d_weight(self, touch_low: bool, touch_high: bool) -> Tuple[torch.Tensor, int, int]:
+        key = (touch_low, touch_high)
+        cached = self._weight_1d_cache.get(key)
+        if cached is None:
+            w_np = make_1d_blend_weight(
+                self.tile_size, self.stride, self.border_crop, touch_low=touch_low, touch_high=touch_high
+            )
+            nz = np.flatnonzero(w_np > 0)
+            r0, r1 = int(nz[0]), int(nz[-1]) + 1
+            w_t = torch.from_numpy(w_np).to(device=self.accum_device, dtype=torch.float32).contiguous()
+            cached = (w_t, r0, r1)
+            self._weight_1d_cache[key] = cached
+        return cached
+
     @torch.inference_mode()
     def add_tile(
         self,
@@ -371,6 +394,51 @@ class RollingSlabAccumulator:
         if tz < self.last_tz:
             raise ValueError(f"Tiles must arrive in non-decreasing tz order ({tz} < {self.last_tz})")
         self.last_tz = tz
+
+        # Fast Triton GPU fused scatter-add path (1 kernel launch instead of 10, zero 3D weight reads!)
+        if (
+            self._use_triton_accum
+            and isinstance(band_prob, torch.Tensor)
+            and isinstance(normal_xyz, torch.Tensor)
+            and band_prob.device == self.accum_device
+            and normal_xyz.device == self.accum_device
+        ):
+            wz_t, wz_lo, wz_hi = self._get_1d_weight(tz == 0, tz + self.tile_size >= self.vol_shape[0])
+            wy_t, _, _ = self._get_1d_weight(ty == 0, ty + self.tile_size >= self.vol_shape[1])
+            wx_t, _, _ = self._get_1d_weight(tx == 0, tx + self.tile_size >= self.vol_shape[2])
+
+            gz0 = max(tz + wz_lo, self.z0)
+            gz1 = min(tz + wz_hi, self.z1)
+            gy0 = max(ty, self.y0)
+            gy1 = min(ty + self.tile_size, self.y1)
+            gx0 = max(tx, self.x0)
+            gx1 = min(tx + self.tile_size, self.x1)
+            if gz0 >= gz1 or gy0 >= gy1 or gx0 >= gx1:
+                return
+
+            z_indices = np.arange(gz0, gz1, dtype=np.int64)
+            slots = z_indices % self.z_buf
+            existing = self.slot_z[slots]
+            bad = (existing != -1) & (existing != z_indices)
+            if bad.any():
+                raise RuntimeError(
+                    f"Ring-buffer overwrite detected at global Z={z_indices[bad][0]} "
+                    f"(held Z={existing[bad][0]}). Flush completed chunks earlier."
+                )
+            self.slot_z[slots] = z_indices
+
+            from gpu_tile_postproc import triton_accumulate_s1_tile
+
+            triton_accumulate_s1_tile(
+                band_prob.float(),
+                normal_xyz.float(),
+                wz_t, wy_t, wx_t,
+                self.w_sum, self.band_sum, self.s6,
+                lz0=gz0 - tz, ly0=gy0 - ty, lx0=gx0 - tx,
+                gz0=gz0, dy0=gy0 - self.y0, dx0=gx0 - self.x0,
+                nz=gz1 - gz0, ny=gy1 - gy0, nx=gx1 - gx0,
+            )
+            return
 
         w_full, wz_lo, wz_hi = self._get_weight(tz, ty, tx)
 

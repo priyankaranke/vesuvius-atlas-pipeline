@@ -197,6 +197,9 @@ def load_fused_model(
     compile_model: bool = False,
     compile_mode: str = "default",
     channels_last_3d: bool = False,
+    hopper_fast: bool = False,
+    fp8_decoder: bool = False,
+    fp8_vit: bool = False,
 ) -> Tuple[nn.Module, dict]:
     """Load unified single-pass Stage 1+1B model (`atlas-mini-h + embed2vx` OR `atlas-large`).
 
@@ -246,7 +249,32 @@ def load_fused_model(
             dinovol_path=dv_p,
             device=dev,
         ).eval()
-        net: nn.Module = _AtlasLargeFusedAdapter(
+        use_hopper = bool(hopper_fast and dev.type == "cuda")
+        if use_hopper:
+            from hopper_fast_decoder import HopperFastAtlasLarge
+
+            net: nn.Module = HopperFastAtlasLarge(
+                inner,
+                compile_backbone=bool(compile_model),
+                backbone_compile_mode=str(compile_mode or "default"),
+                fp8_vit=bool(fp8_vit),
+                fp8_decoder=bool(fp8_decoder),
+            ).eval()
+            info = {
+                "model_type": "atlas_large",
+                "checkpoint": str(large_ckpt),
+                "has_embed": True,
+                "embed_dim": int(net.embed_dim),
+                "channels_last_3d": True,
+                "hopper_fast": True,
+                "fp8_decoder": bool(fp8_decoder),
+                "fp8_vit": bool(fp8_vit),
+                "compiled": bool(compile_model),
+                "compile_mode": str(compile_mode or "default") if compile_model else None,
+            }
+            return net, info
+
+        net = _AtlasLargeFusedAdapter(
             inner, channels_last_3d=channels_last_3d
         ).to(dev).eval()
         if channels_last_3d and hasattr(inner, "decoder"):
@@ -257,6 +285,7 @@ def load_fused_model(
             "has_embed": True,
             "embed_dim": int(net.embed_dim),
             "channels_last_3d": bool(channels_last_3d),
+            "hopper_fast": False,
         }
     elif resolved_type == "atlas_mini_h":
         if dinovol_path and Path(dinovol_path).exists():

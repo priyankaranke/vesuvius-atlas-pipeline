@@ -292,6 +292,59 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _unlink_macro_tile_zarr_chunks(
+    mt_bbox: BBox6,
+    *,
+    pred_path: Path,
+    embed_affinity_path: Optional[Path],
+    vol_origin_zyx: Tuple[int, int, int],
+    chunk_size_l0: int = 128,
+) -> int:
+    """Unlink on-disk/tmpfs Zarr chunks strictly inside `mt_bbox` once all dependent cubes finish.
+
+    Only removes chunks when `mt_bbox` is chunk-aligned relative to `vol_origin_zyx` so adjacent
+    still-live macro-tiles are NEVER disturbed!
+    """
+    vz0, vy0, vx0 = vol_origin_zyx
+    lz0, lz1 = mt_bbox[0] - vz0, mt_bbox[1] - vz0
+    ly0, ly1 = mt_bbox[2] - vy0, mt_bbox[3] - vy0
+    lx0, lx1 = mt_bbox[4] - vx0, mt_bbox[5] - vx0
+    ch = int(chunk_size_l0)
+    if (lz0 % ch != 0) or (ly0 % ch != 0) or (lx0 % ch != 0):
+        return 0
+    if lz1 <= lz0 or ly1 <= ly0 or lx1 <= lx0:
+        return 0
+
+    removed = 0
+    cz_rng = range(lz0 // ch, (lz1 - 1) // ch + 1)
+    cy_rng = range(ly0 // ch, (ly1 - 1) // ch + 1)
+    cx_rng = range(lx0 // ch, (lx1 - 1) // ch + 1)
+    for cz in cz_rng:
+        cz_s = str(cz)
+        for cy in cy_rng:
+            cy_s = str(cy)
+            for cx in cx_rng:
+                cx_s = str(cx)
+                for p in (
+                    pred_path / "band" / cz_s / cy_s / cx_s,
+                    pred_path / "ct_mask" / cz_s / cy_s / cx_s,
+                    pred_path / "normal" / "0" / cz_s / cy_s / cx_s,
+                ):
+                    try:
+                        p.unlink()
+                        removed += 1
+                    except FileNotFoundError:
+                        pass
+                if embed_affinity_path is not None:
+                    p_aff = embed_affinity_path / "affinity" / "0" / cz_s / cy_s / cx_s
+                    try:
+                        p_aff.unlink()
+                        removed += 1
+                    except FileNotFoundError:
+                        pass
+    return removed
+
+
 class SlabExtractStreamer:
     """Streaming cube extractor that runs overlapped with GPU `infer_fused.py`."""
 
@@ -313,6 +366,9 @@ class SlabExtractStreamer:
         extract_params: Optional[Dict[str, Any]] = None,
         worker_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
         use_process_pool: bool = True,
+        unlink_consumed_macro_tiles: bool = False,
+        global_origin_zyx: Optional[Tuple[int, int, int]] = None,
+        core_z_range: Optional[Tuple[int, int]] = None,
     ) -> None:
         self.pred_path = Path(pred_path)
         self.embed_affinity_path = Path(embed_affinity_path) if embed_affinity_path else None
@@ -383,7 +439,7 @@ class SlabExtractStreamer:
             defaults.update(extract_params)
         self.extract_params = defaults
 
-        self.macro_tiles, self.cube_specs, self.grid_shape = build_cube_dependency_graph(
+        self.macro_tiles, all_specs, self.grid_shape = build_cube_dependency_graph(
             self.volume_bbox,
             slab_z=self.slab_z,
             block_yx=self.block_yx,
@@ -391,7 +447,50 @@ class SlabExtractStreamer:
             halo=self.halo,
             phase_zyx=self.phase_zyx,
         )
+        # Optional core_z_range filter + global cube_id alignment for Dual-GH200 Z-sharded runs
+        self.core_z_range = core_z_range
+        self.global_origin_zyx = (
+            tuple(int(v) for v in global_origin_zyx)
+            if global_origin_zyx is not None
+            else self.origin_zyx
+        )
+        if core_z_range is not None:
+            gz_lo, gz_hi = int(core_z_range[0]), int(core_z_range[1])
+            vz0 = self.origin_zyx[0]
+            gz_orig = self.global_origin_zyx[0]
+            filtered: List[CubeTaskSpec] = []
+            for sp in all_specs:
+                core_gz0 = vz0 + sp.core_local[0]
+                core_gz1 = vz0 + sp.core_local[1]
+                if core_gz0 >= gz_lo and core_gz1 <= gz_hi:
+                    cz_g = (core_gz0 - gz_orig) // self.cube_size
+                    cy_g, cx_g = sp.cube_id[1], sp.cube_id[2]
+                    cname = f"cube_{cz_g:03d}_{cy_g:03d}_{cx_g:03d}.npz"
+                    filtered.append(
+                        CubeTaskSpec(
+                            cube_id=(cz_g, cy_g, cx_g),
+                            core_local=sp.core_local,
+                            read_local=sp.read_local,
+                            read_global=sp.read_global,
+                            required_macro_keys=sp.required_macro_keys,
+                            rel_file=f"cubes/{cname}",
+                        )
+                    )
+            self.cube_specs = filtered
+        else:
+            self.cube_specs = all_specs
+
         self.all_macro_keys: Set[str] = {macro_tile_key(mt) for mt in self.macro_tiles}
+        self._mt_by_key: Dict[str, BBox6] = {macro_tile_key(mt): mt for mt in self.macro_tiles}
+        self.unlink_consumed_macro_tiles = bool(unlink_consumed_macro_tiles)
+        self.chunk_size_l0 = int(self.prov.get("chunk_size", 128))
+        self._mt_remaining_cubes: Dict[str, Set[Tuple[int, int, int]]] = {}
+        self._unlinked_mt_keys: Set[str] = set()
+        self.n_chunks_unlinked = 0
+        if self.unlink_consumed_macro_tiles:
+            for sp in self.cube_specs:
+                for mk in sp.required_macro_keys:
+                    self._mt_remaining_cubes.setdefault(mk, set()).add(sp.cube_id)
 
         # State tracking
         self.completed_records: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
@@ -401,6 +500,28 @@ class SlabExtractStreamer:
 
         if self.resume:
             self._scan_existing_cubes()
+            if self.unlink_consumed_macro_tiles:
+                for cid in list(self.completed_records.keys()):
+                    self._on_cube_completed_gc(cid)
+
+    def _on_cube_completed_gc(self, cube_id: Tuple[int, int, int]) -> None:
+        if not self.unlink_consumed_macro_tiles:
+            return
+        for mk, deps in list(self._mt_remaining_cubes.items()):
+            if cube_id in deps:
+                deps.discard(cube_id)
+                if not deps and mk not in self._unlinked_mt_keys:
+                    mt = self._mt_by_key.get(mk)
+                    if mt is not None:
+                        self.n_chunks_unlinked += _unlink_macro_tile_zarr_chunks(
+                            mt,
+                            pred_path=self.pred_path,
+                            embed_affinity_path=self.embed_affinity_path,
+                            vol_origin_zyx=self.origin_zyx,
+                            chunk_size_l0=self.chunk_size_l0,
+                        )
+                    self._unlinked_mt_keys.add(mk)
+                    del self._mt_remaining_cubes[mk]
 
     def _scan_existing_cubes(self) -> None:
         import numpy as np
@@ -541,7 +662,13 @@ class SlabExtractStreamer:
         _atomic_write_json(self.out_dir / "extract_manifest.json", manifest)
         return manifest
 
-    def run(self, *, once: bool = False, verbose: bool = True) -> Dict[str, Any]:
+    def run(
+        self,
+        *,
+        once: bool = False,
+        verbose: bool = True,
+        stop_event: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         """Run the streaming loop until all cubes complete (or one wave if `once=True`)."""
         n_total = len(self.cube_specs)
         if verbose:
@@ -554,7 +681,7 @@ class SlabExtractStreamer:
             )
 
         if not self.use_process_pool or self.workers <= 1:
-            return self._run_inline(once=once, verbose=verbose)
+            return self._run_inline(once=once, verbose=verbose, stop_event=stop_event)
 
         # Ensure C++ accelerator is compiled once in parent before forking
         try:
@@ -571,6 +698,10 @@ class SlabExtractStreamer:
         ) as ex:
             last_manifest_count = len(self.completed_records)
             while len(self.completed_records) < n_total:
+                if stop_event is not None and stop_event.is_set():
+                    for fut in list(self.in_flight.keys()):
+                        fut.cancel()
+                    break
                 newly_ready = self.find_newly_ready_cubes()
                 for sp in newly_ready:
                     fut = ex.submit(self.worker_fn, self._build_worker_job(sp))
@@ -593,6 +724,7 @@ class SlabExtractStreamer:
                             "n_splits": int(rec.get("n_splits", 0)),
                             "elapsed_s": float(rec.get("elapsed_s", 0.0)),
                         }
+                        self._on_cube_completed_gc(sp.cube_id)
                         if verbose and (rec.get("n_fragments", 0) > 0 or len(self.completed_records) == n_total):
                             print(
                                 f"[slab-streamer] cube {sp.cube_id} "
@@ -609,19 +741,35 @@ class SlabExtractStreamer:
                 else:
                     if once:
                         break
-                    time.sleep(self.poll_sec)
+                    if stop_event is not None:
+                        if stop_event.wait(timeout=self.poll_sec):
+                            break
+                    else:
+                        time.sleep(self.poll_sec)
 
         return self.write_manifest()
 
-    def _run_inline(self, *, once: bool = False, verbose: bool = True) -> Dict[str, Any]:
+    def _run_inline(
+        self,
+        *,
+        once: bool = False,
+        verbose: bool = True,
+        stop_event: Optional[Any] = None,
+    ) -> Dict[str, Any]:
         """Single-process execution path (used when `--jobs 1` or in unit tests)."""
         n_total = len(self.cube_specs)
         while len(self.completed_records) < n_total:
+            if stop_event is not None and stop_event.is_set():
+                break
             newly_ready = self.find_newly_ready_cubes()
             if not newly_ready:
                 if once:
                     break
-                time.sleep(self.poll_sec)
+                if stop_event is not None:
+                    if stop_event.wait(timeout=self.poll_sec):
+                        break
+                else:
+                    time.sleep(self.poll_sec)
                 continue
             for sp in newly_ready:
                 self.submitted_ids.add(sp.cube_id)
@@ -633,6 +781,7 @@ class SlabExtractStreamer:
                     "n_splits": int(rec.get("n_splits", 0)),
                     "elapsed_s": float(rec.get("elapsed_s", 0.0)),
                 }
+                self._on_cube_completed_gc(sp.cube_id)
                 if verbose and (rec.get("n_fragments", 0) > 0 or len(self.completed_records) == n_total):
                     print(
                         f"[slab-streamer] cube {sp.cube_id} "
@@ -669,6 +818,19 @@ def main() -> int:
     ap.add_argument("--h3-max-embed-dist", type=float, default=0.70)
     ap.add_argument("--h3-min-step-aff", type=float, default=0.85)
     ap.add_argument("--h3-min-bridge-pairs", type=int, default=6)
+    ap.add_argument(
+        "--unlink-consumed-macro-tiles",
+        action="store_true",
+        help="Unlink Stage 1/1B Zarr chunks of a macro-tile once all dependent 640^3 cubes complete (for bounded-RAM /dev/shm streaming)",
+    )
+    ap.add_argument(
+        "--core-z-range",
+        type=int,
+        nargs=2,
+        metavar=("Z0", "Z1"),
+        default=None,
+        help="Optional global L0 Z range [Z0, Z1) of cubes to extract (when Zarr includes ±halo for Dual-GH200 Z-sharding)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print wave overlap schedule and exit without extracting")
     args = ap.parse_args()
 
@@ -705,6 +867,8 @@ def main() -> int:
         max_cpu_threads=args.max_cpu_threads,
         poll_sec=args.poll_sec,
         resume=not args.no_resume,
+        unlink_consumed_macro_tiles=bool(args.unlink_consumed_macro_tiles),
+        core_z_range=tuple(args.core_z_range) if args.core_z_range is not None else None,
         extract_params={
             "aff_boost": float(args.aff_boost),
             "micro_crack_bridge": bool(args.micro_crack_bridge),

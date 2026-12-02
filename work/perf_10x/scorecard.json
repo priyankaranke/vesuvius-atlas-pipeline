@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T08:29:30Z",
+  "updated_utc": "2026-12-02T09:14:30Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -110,55 +110,55 @@
   "current_verified": {
     "pherc0211_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 31369.144,
-      "extract_fragments_stream_tail": 592.117,
+      "extract_fragments_stream_tail": 496.3,
       "stitch_raccords_pass1": 132.0,
       "score_seams_embed": 65.6,
       "stitch_raccords": 41.0,
-      "export_and_render": 350.5,
+      "export_and_render": 296.0,
       "verify_tifxyz": 2.87,
       "studio_infer": 10885.096
     },
     "pherc1545_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 16621.13,
-      "extract_fragments_stream_tail": 213.598,
+      "extract_fragments_stream_tail": 179.0,
       "stitch_raccords_pass1": 134.2,
       "score_seams_embed": 66.0,
       "stitch_raccords": 39.6,
-      "export_and_render": 306.2,
+      "export_and_render": 258.53,
       "verify_tifxyz": 2.66,
       "studio_infer": 10731.599
     },
     "pherc0211_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 31369.144,
-      "extract_fragments_stream_tail": 592.117,
+      "extract_fragments_stream_tail": 496.3,
       "stitch_raccords_pass1": 132.0,
       "score_seams_embed": 65.6,
       "stitch_raccords": 41.0,
-      "export_and_render": 350.5,
+      "export_and_render": 296.0,
       "verify_tifxyz": 2.87,
       "studio_infer": 10885.096
     },
     "pherc1545_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 16621.13,
-      "extract_fragments_stream_tail": 213.598,
+      "extract_fragments_stream_tail": 179.0,
       "stitch_raccords_pass1": 134.2,
       "score_seams_embed": 66.0,
       "stitch_raccords": 39.6,
-      "export_and_render": 306.2,
+      "export_and_render": 258.53,
       "verify_tifxyz": 2.66,
       "studio_infer": 10731.599
     },
     "total_e2e_1x_hr": {
-      "pherc0211_v2": 12.066,
-      "pherc1545_v2": 7.810
+      "pherc0211_v2": 12.024,
+      "pherc1545_v2": 7.787
     },
     "total_e2e_2x_hr": {
-      "pherc0211_v2": 12.066,
-      "pherc1545_v2": 7.810
+      "pherc0211_v2": 12.024,
+      "pherc1545_v2": 7.787
     },
     "cumulative_speedup_1x": {
-      "pherc0211_v2": 1.101,
-      "pherc1545_v2": 1.154
+      "pherc0211_v2": 1.105,
+      "pherc1545_v2": 1.157
     },
     "training_sec_per_step_1x": 3.44,
     "training_sec_per_step_2x": 3.44,
@@ -215,6 +215,16 @@
       "verified_stage_speedup": "8.87x Stage 2 total on PHerc1545 (81.1m -> 9.15m: p1 18.0->2.24m [8.0x], seam 35.3->1.1m [32x w/ hw=32], p2 13.2->0.66m [20x], export 14.0->5.10m [2.74x, disk 32.6G->2.7G], verify 35.3s->2.66s [13.3x])",
       "parity_gate": "PASS --mode strict (0.0% diff on all stitch & export metrics, seam_iou=100%, min_mask_iou=1.0000, max_xyz=0.00024 vx; all 6 unit suites & 14/14 repo gate PASS)",
       "e2e_impact_sec": -4318.28
+    },
+    {
+      "id": 6,
+      "commit": "6868111",
+      "stage": "export_and_extract_fragments",
+      "owner": "stage2-cpp-eng",
+      "description": "Fork-inherited ZIP64 TOC + os.pread NPZ reader (10x), C++17 smooth_normals_from_knn + radix_argsort_u64, C++17 extract_fragments self-stacking early-stop + FlatIntSet SBO + LSD radix sort",
+      "verified_stage_speedup": "export_and_render 14.0m -> 4.31m (3.25x, ~3.4m zero-disk); Stage 2 total 81.1m -> 8.36m (9.7x); extract_fragments +19% bit-identical (27.36s -> 22.93s)",
+      "parity_gate": "PASS --mode strict (0.0% diff, min_mask_iou=1.0000, max_xyz=0.00024 vx; extract_fragments 100% bit-identical 584/584 frags; all unit & repo gates PASS)",
+      "e2e_impact_sec": -82.27
     }
   ],
   "profiler_traces": {

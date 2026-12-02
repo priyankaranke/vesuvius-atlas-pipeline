@@ -25,7 +25,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -43,6 +46,13 @@ for _d in (str(_THIS_DIR), str(_STAGE1B_DIR)):
 
 from constants import DEFAULT_AFFINITY_SIGMA, DEFAULT_EMBED_DIM
 from fused_model import load_fused_model
+from gpu_tile_postproc import (
+    box_fg_upper_bound,
+    build_coarse_fg_integral,
+    gpu_build_fg_integral,
+    gpu_gather_tile_batch,
+    triton_compute_13dir_affinities,
+)
 from infer_embed_affinity import AffinityRollingAccumulator, AffinityZarrWriter
 from infer_pherc0257 import DEFAULT_SCAN_URL, DEFAULT_VOXEL_UM, PRESETS, enumerate_macro_tiles, resolve_accum_device
 from model_embed import compute_13dir_affinities
@@ -203,6 +213,7 @@ def process_macro_tile_fused(
     pad_to_batch_size: bool = False,
     tta_modes: Tuple[str, ...] = ("id",),
     tta_z_min: int = -1,
+    tta_uncertain_thr: float = 0.0,
 ) -> dict:
     """Run fused single-pass tiled inference + GPU-resident rolling accumulators + async dual Zarr writes."""
     mz0, mz1, my0, my1, mx0, mx1 = macro_bbox
@@ -417,15 +428,104 @@ def process_macro_tile_fused(
         _tta_inv_scalar = invert_tta_scalar
         _tta_inv_normal = invert_tta_normal_xyz
 
-    # Double-buffered pinned H2D staging so CPU slices batch k+1 while GPU computes batch k
+    # Upload macro-tile CT block ONCE to GPU (~2.8 GB, ~6 ms over GH200 NVLink-C2C!) when CUDA is active:
+    # eliminates ~2.5s CPU fg_integral + ~1.5s CPU tile memcpy per macro-tile!
+    ct_gpu: Optional[torch.Tensor] = None
+    if device.type == "cuda":
+        ct_c = ct_block if ct_block.flags.c_contiguous else np.ascontiguousarray(ct_block)
+        ct_gpu = torch.from_numpy(ct_c).to(device, non_blocking=True)
+
+    # Double-buffered pinned H2D staging (used on CPU fallback; GPU uses zero-copy `ct_gpu` gather!)
     cur_h2d_slot = 0
     h2d_done_events: List[Optional[torch.cuda.Event]] = [None, None]
     gpu_timing_pairs: List[Tuple[torch.cuda.Event, torch.cuda.Event]] = []
     batch_coords: List[Tuple[int, int, int]] = []
+    tta_skipped_tiles = 0
+    tta_extra_views_ran = 0
+    use_triton_aff = device.type == "cuda"
+
+    # Optional secondary queue for confidence-gated selective upper-Z TTA (`--tta-uncertain-thr > 0`)
+    sel_tta_coords: List[Tuple[int, int, int]] = []
+    sel_tta_host = (
+        torch.empty((batch_size, tile_size, tile_size, tile_size), dtype=torch.uint8, pin_memory=(device.type == "cuda"))
+        if (tta_uncertain_thr > 0.0 and len(tta_modes) > 1 and ct_gpu is None)
+        else None
+    )
+    use_sel_tta_mode = (tta_uncertain_thr > 0.0 and len(tta_modes) > 1)
+
+    def _tta_active_for_tz(tz_val: int) -> Tuple[str, ...]:
+        if len(tta_modes) > 1 and (tta_z_min < 0 or (tz_val + tile_size // 2) >= tta_z_min):
+            return tta_modes
+        if len(tta_modes) == 1:
+            return tta_modes
+        return ("id",)
+
+    @torch.inference_mode()
+    def _flush_sel_tta_batch(extra_views: Tuple[str, ...]) -> None:
+        nonlocal tta_extra_views_ran, t_gpu
+        b_ex = len(sel_tta_coords)
+        if b_ex == 0:
+            return
+        if device.type == "cuda":
+            ev_s = torch.cuda.Event(enable_timing=True)
+            ev_e = torch.cuda.Event(enable_timing=True)
+            ev_s.record()
+        else:
+            t0 = time.perf_counter()
+
+        if ct_gpu is not None:
+            local_ex = [(ctz - fz0, cty - fy0, ctx - fx0) for (ctz, cty, ctx) in sel_tta_coords]
+            t_in_ex = gpu_gather_tile_batch(
+                ct_gpu, local_ex, tile_size, pad_to_batch_size=(batch_size if pad_to_batch_size else 0)
+            )
+        else:
+            assert sel_tta_host is not None
+            if pad_to_batch_size and b_ex < batch_size:
+                sel_tta_host[b_ex:batch_size].copy_(sel_tta_host[0:1].expand(batch_size - b_ex, -1, -1, -1))
+                t_in_ex = sel_tta_host.to(device, non_blocking=True)
+            else:
+                t_in_ex = sel_tta_host[:b_ex].to(device, non_blocking=True)
+
+        for tta_mode in extra_views:
+            t_view = _tta_apply(t_in_ex, tta_mode)  # type: ignore[misc]
+            if use_bf16 and device.type == "cuda":
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    band_logits, normal_xyz, emb = model(t_view)
+            else:
+                band_logits, normal_xyz, emb = model(t_view)
+            if pad_to_batch_size and b_ex < batch_size:
+                band_logits = band_logits[:b_ex]
+                normal_xyz = normal_xyz[:b_ex]
+                if emb is not None:
+                    emb = emb[:b_ex]
+            band_prob = _tta_inv_scalar(band_logits[:, 0].float().sigmoid(), tta_mode)  # type: ignore[misc]
+            normal_f32 = _tta_inv_normal(normal_xyz.float(), tta_mode)  # type: ignore[misc]
+            if want_aff and emb is not None:
+                emb_aff = _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
+                aff_13 = triton_compute_13dir_affinities(emb_aff, sigma=sigma) if use_triton_aff else compute_13dir_affinities(emb_aff, sigma=sigma)
+            else:
+                aff_13 = None
+            if not keep_on_dev:
+                band_prob = band_prob.cpu()
+                normal_f32 = normal_f32.cpu()
+                if aff_13 is not None:
+                    aff_13 = aff_13.cpu()
+            for idx, (ctz, cty, ctx) in enumerate(sel_tta_coords):
+                s1_acc.add_tile(ctz, cty, ctx, band_prob[idx], normal_f32[idx])
+                if aff_acc is not None and aff_13 is not None:
+                    aff_acc.add_tile(ctz, cty, ctx, aff_13[idx])
+            tta_extra_views_ran += b_ex
+
+        if device.type == "cuda":
+            ev_e.record()
+            gpu_timing_pairs.append((ev_s, ev_e))
+        else:
+            t_gpu += time.perf_counter() - t0
+        sel_tta_coords.clear()
 
     @torch.inference_mode()
     def _run_pending_batch() -> None:
-        nonlocal ran_tiles, t_gpu, cur_h2d_slot
+        nonlocal ran_tiles, t_gpu, cur_h2d_slot, tta_skipped_tiles, tta_extra_views_ran
         b = len(batch_coords)
         if b == 0:
             return
@@ -437,28 +537,32 @@ def process_macro_tile_fused(
         else:
             t0 = time.perf_counter()
 
-        if pad_to_batch_size and b < batch_size:
-            # Pad partial Z-plane tail batches to fixed `batch_size` so `torch.compile`
-            # compiles strictly ONCE and never recompiles or falls back to eager!
-            # All layers (z-score, GroupNorm, LayerNorm, Conv3d, ViT) are strictly per-sample.
-            runtime.h2d_hosts[slot][b:batch_size].copy_(runtime.h2d_hosts[slot][0:1].expand(batch_size - b, -1, -1, -1))
-            t_in = runtime.h2d_hosts[slot].to(device, non_blocking=True)
+        if ct_gpu is not None:
+            local_c = [(ctz - fz0, cty - fy0, ctx - fx0) for (ctz, cty, ctx) in batch_coords]
+            t_in = gpu_gather_tile_batch(
+                ct_gpu, local_c, tile_size, pad_to_batch_size=(batch_size if pad_to_batch_size else 0)
+            )
         else:
-            t_in = runtime.h2d_hosts[slot][:b].to(device, non_blocking=True)
-        if device.type == "cuda":
-            ev_h2d = torch.cuda.Event()
-            ev_h2d.record()
-            h2d_done_events[slot] = ev_h2d
+            if pad_to_batch_size and b < batch_size:
+                runtime.h2d_hosts[slot][b:batch_size].copy_(runtime.h2d_hosts[slot][0:1].expand(batch_size - b, -1, -1, -1))
+                t_in = runtime.h2d_hosts[slot].to(device, non_blocking=True)
+            else:
+                t_in = runtime.h2d_hosts[slot][:b].to(device, non_blocking=True)
+            if device.type == "cuda":
+                ev_h2d = torch.cuda.Event()
+                ev_h2d.record()
+                h2d_done_events[slot] = ev_h2d
 
-        tz_cur = batch_coords[0][0]
-        if len(tta_modes) > 1 and (tta_z_min < 0 or (tz_cur + tile_size // 2) >= tta_z_min):
-            active_views = tta_modes
-        elif len(tta_modes) == 1:
-            active_views = tta_modes
-        else:
-            active_views = ("id",)
+        active_views = _tta_active_for_tz(batch_coords[0][0])
+        use_selective_tta = use_sel_tta_mode and (len(active_views) > 1) and (active_views[0] == "id")
+        views_now = ("id",) if use_selective_tta else active_views
 
-        for v_idx, tta_mode in enumerate(active_views):
+        views_band: List[torch.Tensor] = []
+        views_nrm: List[torch.Tensor] = []
+        views_aff: List[Optional[torch.Tensor]] = []
+        uncertain_flags: Optional[List[bool]] = None
+
+        for v_idx, tta_mode in enumerate(views_now):
             t_view = t_in if tta_mode == "id" else _tta_apply(t_in, tta_mode)  # type: ignore[misc]
             if use_bf16 and device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -479,16 +583,25 @@ def process_macro_tile_fused(
                 normal_f32 = _tta_inv_normal(normal_f32, tta_mode)  # type: ignore[misc]
 
             # Capture face_embed_cache strictly on canonical `id` view so O(16) invariance stays 100% exact
-            is_canon_face_view = (tta_mode == "id") or (v_idx == 0 and "id" not in active_views)
+            is_canon_face_view = (tta_mode == "id") or (v_idx == 0 and "id" not in views_now)
             if is_canon_face_view and face_cache_writer is not None and emb is not None:
                 emb_fc = emb if tta_mode == "id" else _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
                 face_cache_writer.maybe_capture_batch(batch_coords, band_prob, emb_fc)
 
             if want_aff and emb is not None:
                 emb_aff = emb if tta_mode == "id" else _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
-                aff_13 = compute_13dir_affinities(emb_aff, sigma=sigma)
+                aff_13 = triton_compute_13dir_affinities(emb_aff, sigma=sigma) if use_triton_aff else compute_13dir_affinities(emb_aff, sigma=sigma)
             else:
                 aff_13 = None
+
+            # Confidence-gated selective upper-Z TTA: screen uncertain tiles on GPU!
+            if use_selective_tta and tta_mode == "id":
+                pos = band_prob >= 0.15
+                weak = pos & (band_prob < 0.55)
+                pos_cnt = pos.sum(dim=(1, 2, 3))
+                weak_cnt = weak.sum(dim=(1, 2, 3))
+                unc_t = (pos_cnt >= 256) & (weak_cnt.float() >= (tta_uncertain_thr * pos_cnt.float()))
+                uncertain_flags = unc_t.tolist()
 
             if not keep_on_dev:
                 band_prob = band_prob.cpu()
@@ -496,10 +609,35 @@ def process_macro_tile_fused(
                 if aff_13 is not None:
                     aff_13 = aff_13.cpu()
 
-            for idx, (ctz, cty, ctx) in enumerate(batch_coords):
-                s1_acc.add_tile(ctz, cty, ctx, band_prob[idx], normal_f32[idx])
-                if aff_acc is not None and aff_13 is not None:
-                    aff_acc.add_tile(ctz, cty, ctx, aff_13[idx])
+            views_band.append(band_prob)
+            views_nrm.append(normal_f32)
+            views_aff.append(aff_13)
+
+            if tta_mode != "id":
+                tta_extra_views_ran += b
+
+        # Accumulate tile-by-tile (outer) across TTA views (inner) so `ctz` stays strictly monotonic
+        # even when `batch_coords` spans two Z planes, preserving bit-exact 3x3 structure-tensor blending!
+        n_extra_views = len(active_views) - 1
+        for idx, (ctz, cty, ctx) in enumerate(batch_coords):
+            for v_idx in range(len(views_band)):
+                s1_acc.add_tile(ctz, cty, ctx, views_band[v_idx][idx], views_nrm[v_idx][idx])
+                if aff_acc is not None and views_aff[v_idx] is not None:
+                    aff_acc.add_tile(ctz, cty, ctx, views_aff[v_idx][idx])  # type: ignore[index]
+            if uncertain_flags is not None:
+                if uncertain_flags[idx]:
+                    if sel_tta_host is not None:
+                        sel_tta_host[len(sel_tta_coords)].copy_(runtime.h2d_hosts[slot][idx])
+                    sel_tta_coords.append((ctz, cty, ctx))
+                    if len(sel_tta_coords) == batch_size:
+                        _flush_sel_tta_batch(active_views[1:])
+                else:
+                    # Match uniform `len(active_views)` blend weight across confident & uncertain tiles
+                    for _ in range(n_extra_views):
+                        s1_acc.add_tile(ctz, cty, ctx, views_band[0][idx], views_nrm[0][idx])
+                        if aff_acc is not None and views_aff[0] is not None:
+                            aff_acc.add_tile(ctz, cty, ctx, views_aff[0][idx])  # type: ignore[index]
+                    tta_skipped_tiles += 1
 
         if device.type == "cuda":
             ev_end.record()
@@ -509,54 +647,117 @@ def process_macro_tile_fused(
 
         ran_tiles += b
         batch_coords.clear()
-        cur_h2d_slot = 1 - cur_h2d_slot
-        if device.type == "cuda" and h2d_done_events[cur_h2d_slot] is not None:
-            h2d_done_events[cur_h2d_slot].synchronize()
-            h2d_done_events[cur_h2d_slot] = None
+        if ct_gpu is None:
+            cur_h2d_slot = 1 - cur_h2d_slot
+            if device.type == "cuda" and h2d_done_events[cur_h2d_slot] is not None:
+                h2d_done_events[cur_h2d_slot].synchronize()
+                h2d_done_events[cur_h2d_slot] = None
+
+    # Build O(1) 8-vx block foreground integral table ONCE per macro-tile (~2 ms on GPU vs 2.5s on CPU!)
+    fg_cell = 8
+    fg_ps = gpu_build_fg_integral(ct_gpu, ct_threshold, cell=fg_cell) if ct_gpu is not None else build_coarse_fg_integral(ct_block, ct_threshold, cell=fg_cell)
 
     t_drain = 0.0
     try:
         for tz in zs:
-            if batch_coords and batch_coords[-1][0] < tz:
-                _run_pending_batch()
-            s1_acc.flush_ready(
-                tz,
-                _ct_core_strip,
-                None if use_async_d2h else _write_s1_strip_cpu,
-                gpu_strip_hook=_on_s1_gpu_strip,
-                skip_empty_d2h=True,
-                gpu_write_callback=_write_s1_strip_gpu if use_async_d2h else None,
+            # Flush pending batch before changing TTA regime, advancing Z in selective-TTA mode,
+            # or whenever an accumulator Z-chunk is ready to flush
+            need_flush_for_tta = bool(batch_coords) and (_tta_active_for_tz(batch_coords[0][0]) != _tta_active_for_tz(tz))
+            need_flush_for_sel_z = use_sel_tta_mode and (
+                (bool(batch_coords) and batch_coords[-1][0] < tz)
+                or (bool(sel_tta_coords) and sel_tta_coords[-1][0] < tz)
             )
-            if aff_acc is not None:
-                aff_acc.flush_ready(
+            next_b_z = min(mz1, mz0 + (((s1_acc.next_flush_z - mz0) // chunk_z) + 1) * chunk_z)
+            eff_next_lo = 0 if tz == 0 else (tz + border_crop)
+            need_flush_for_ring = (s1_acc.next_flush_z < mz1) and (eff_next_lo >= next_b_z)
+            if (batch_coords or sel_tta_coords) and (need_flush_for_tta or need_flush_for_sel_z or need_flush_for_ring):
+                if batch_coords:
+                    _run_pending_batch()
+                if sel_tta_coords:
+                    _flush_sel_tta_batch(_tta_active_for_tz(sel_tta_coords[0][0])[1:])
+
+            if need_flush_for_ring:
+                s1_acc.flush_ready(
                     tz,
-                    _aff_fg_provider,
-                    None if use_async_d2h else _write_aff_strip_cpu,
+                    _ct_core_strip,
+                    None if use_async_d2h else _write_s1_strip_cpu,
+                    gpu_strip_hook=_on_s1_gpu_strip,
                     skip_empty_d2h=True,
-                    gpu_write_callback=_write_aff_strip_gpu if use_async_d2h else None,
+                    gpu_write_callback=_write_s1_strip_gpu if use_async_d2h else None,
                 )
+                if aff_acc is not None:
+                    aff_acc.flush_ready(
+                        tz,
+                        _aff_fg_provider,
+                        None if use_async_d2h else _write_aff_strip_cpu,
+                        skip_empty_d2h=True,
+                        gpu_write_callback=_write_aff_strip_gpu if use_async_d2h else None,
+                    )
 
             lz0 = tz - fz0
             lz1 = lz0 + tile_size
+            wz_lo = 0 if tz == 0 else border_crop
+            wz_hi = tile_size if (tz + tile_size >= vol_shape[0]) else (tile_size - border_crop)
+            cz_lo = max(tz + wz_lo, mz0) - fz0
+            cz_hi = min(tz + wz_hi, mz1) - fz0
+            if cz_lo >= cz_hi:
+                skipped_tiles += len(ys) * len(xs)
+                continue
+
             for ty in ys:
                 ly0 = ty - fy0
                 ly1 = ly0 + tile_size
+                wy_lo = 0 if ty == 0 else border_crop
+                wy_hi = tile_size if (ty + tile_size >= vol_shape[1]) else (tile_size - border_crop)
+                cy_lo = max(ty + wy_lo, my0) - fy0
+                cy_hi = min(ty + wy_hi, my1) - fy0
+                if cy_lo >= cy_hi:
+                    skipped_tiles += len(xs)
+                    continue
+
                 for tx in xs:
                     lx0 = tx - fx0
                     lx1 = lx0 + tile_size
-                    sub = ct_block[lz0:lz1, ly0:ly1, lx0:lx1]
-                    if sub.shape != (tile_size, tile_size, tile_size):
-                        pad = [(0, tile_size - s) for s in sub.shape]
-                        sub = np.pad(sub, pad, mode="edge")
-                    if int(np.count_nonzero(sub > ct_threshold)) < min_fg_voxels:
+                    wx_lo = 0 if tx == 0 else border_crop
+                    wx_hi = tile_size if (tx + tile_size >= vol_shape[2]) else (tile_size - border_crop)
+                    cx_lo = max(tx + wx_lo, mx0) - fx0
+                    cx_hi = min(tx + wx_hi, mx1) - fx0
+                    if cx_lo >= cx_hi:
                         skipped_tiles += 1
                         continue
-                    runtime.h2d_bufs[cur_h2d_slot][len(batch_coords)] = sub
+
+                    # Fast O(1) GPU-computed integral pre-screen (exact on 8-vx-aligned stride=96/104/112!)
+                    fg_est = box_fg_upper_bound(fg_ps, lz0, lz1, ly0, ly1, lx0, lx1, cell=fg_cell)
+                    if fg_est < min_fg_voxels:
+                        skipped_tiles += 1
+                        continue
+                    if box_fg_upper_bound(fg_ps, cz_lo, cz_hi, cy_lo, cy_hi, cx_lo, cx_hi, cell=fg_cell) == 0:
+                        skipped_tiles += 1
+                        continue
+
+                    if ct_gpu is None:
+                        sub = ct_block[lz0:lz1, ly0:ly1, lx0:lx1]
+                        if sub.shape != (tile_size, tile_size, tile_size):
+                            pad = [(0, tile_size - s) for s in sub.shape]
+                            sub = np.pad(sub, pad, mode="edge")
+                        if int(np.count_nonzero(sub > ct_threshold)) < min_fg_voxels:
+                            skipped_tiles += 1
+                            continue
+                        runtime.h2d_bufs[cur_h2d_slot][len(batch_coords)] = sub
+                    elif (lz0 % fg_cell != 0) or (ly0 % fg_cell != 0) or (lx0 % fg_cell != 0):
+                        # Only check exact count on rare unaligned edge tiles
+                        sub = ct_block[lz0:lz1, ly0:ly1, lx0:lx1]
+                        if int(np.count_nonzero(sub > ct_threshold)) < min_fg_voxels:
+                            skipped_tiles += 1
+                            continue
+
                     batch_coords.append((tz, ty, tx))
                     if len(batch_coords) == batch_size:
                         _run_pending_batch()
 
         _run_pending_batch()
+        if sel_tta_coords:
+            _flush_sel_tta_batch(_tta_active_for_tz(sel_tta_coords[0][0])[1:])
         s1_acc.flush_ready(
             None,
             _ct_core_strip,
@@ -586,6 +787,7 @@ def process_macro_tile_fused(
             _drain_one_aff()
         t_drain = time.perf_counter() - t_d0
     finally:
+        ct_gpu = None
         s1_pool.shutdown(wait=True)
         if aff_pool is not None:
             aff_pool.shutdown(wait=True)
@@ -596,10 +798,89 @@ def process_macro_tile_fused(
         "total_tiles": total_tiles,
         "ran_tiles": ran_tiles,
         "skipped_tiles": skipped_tiles,
+        "tta_skipped_tiles": tta_skipped_tiles,
+        "tta_extra_views_ran": tta_extra_views_ran,
         "gpu_seconds": t_gpu,
         "write_drain_seconds": t_drain,
         "accum_device": str(accum_dev),
     }
+
+
+def compute_cost_balanced_z_shard(
+    bbox: Tuple[int, int, int, int, int, int],
+    *,
+    shard_id: int,
+    num_shards: int,
+    cube_size: int = 640,
+    tta_z_min: int = -1,
+    tta_n_views: int = 1,
+    l4_mask: Optional[np.ndarray] = None,
+    l4_scale: Tuple[float, float, float] = (16.0, 16.0, 16.0),
+) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """Split `bbox` along exact `cube_size`-aligned Z boundaries balanced by L4 fg × TTA cost.
+
+    Returns:
+      `(core_z_range, infer_z_range)` where `core_z_range = (cz_lo, cz_hi)` is the shard's exact
+      disjoint Stage 2 cube Z range and `infer_z_range` adds a 128-vx chunk-aligned Z-halo at
+      internal shard boundaries so Stage 2's `±32 vx` cube halo is 100.000% seam-free!
+    """
+    z0, z1, y0, y1, x0, x1 = bbox
+    if num_shards <= 1:
+        return (z0, z1), (z0, z1)
+    if not (0 <= shard_id < num_shards):
+        raise ValueError(f"Invalid shard_id={shard_id} for num_shards={num_shards}")
+
+    # Build exact 640-aligned Z-cube slices covering [z0, z1)
+    slices: List[Tuple[int, int]] = []
+    cur = z0
+    while cur < z1:
+        nxt = min(z1, cur + cube_size)
+        slices.append((cur, nxt))
+        cur = nxt
+
+    weights: List[float] = []
+    for sz0, sz1 in slices:
+        if l4_mask is not None:
+            lz0 = max(0, int(np.floor(sz0 / l4_scale[0])))
+            lz1 = min(l4_mask.shape[0], int(np.ceil(sz1 / l4_scale[0])))
+            ly0 = max(0, int(np.floor(y0 / l4_scale[1])))
+            ly1 = min(l4_mask.shape[1], int(np.ceil(y1 / l4_scale[1])))
+            lx0 = max(0, int(np.floor(x0 / l4_scale[2])))
+            lx1 = min(l4_mask.shape[2], int(np.ceil(x1 / l4_scale[2])))
+            fg_w = float(l4_mask[lz0:lz1, ly0:ly1, lx0:lx1].sum())
+        else:
+            fg_w = float(sz1 - sz0)
+        mult = float(tta_n_views) if (tta_n_views > 1 and (tta_z_min < 0 or (sz0 + sz1) // 2 >= tta_z_min)) else 1.0
+        weights.append(max(fg_w, 1.0) * mult)
+
+    total_w = sum(weights)
+    # Partition slices into `num_shards` contiguous groups with balanced cumulative weight
+    cuts = [0]
+    cum = 0.0
+    for s_idx in range(1, num_shards):
+        target = total_w * (s_idx / float(num_shards))
+        best_i = cuts[-1] + 1
+        best_err = 1e30
+        running = cum
+        for i in range(cuts[-1], len(slices) - (num_shards - s_idx) + 1):
+            if i > cuts[-1]:
+                running += weights[i - 1]
+                err = abs(running - target)
+                if err < best_err:
+                    best_err = err
+                    best_i = i
+        cuts.append(best_i)
+        cum = sum(weights[:best_i])
+    cuts.append(len(slices))
+
+    i0, i1 = cuts[shard_id], cuts[shard_id + 1]
+    core_lo = slices[i0][0]
+    core_hi = slices[i1 - 1][1]
+    # Add 128-vx chunk-aligned Z-halo at internal shard seams (covers Stage 2 ±32 vx halo cleanly!)
+    halo_z = 128
+    inf_lo = max(z0, core_lo - halo_z) if core_lo > z0 else z0
+    inf_hi = min(z1, core_hi + halo_z) if core_hi < z1 else z1
+    return (core_lo, core_hi), (inf_lo, inf_hi)
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
@@ -609,10 +890,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--scan-url", default=DEFAULT_SCAN_URL, help="Input L0 uint8 CT Zarr URL or path")
     p.add_argument("--scroll", default="PHerc0211", help="Scroll identifier stored in .zattrs")
     p.add_argument("--voxel-um", type=float, default=DEFAULT_VOXEL_UM)
-    p.add_argument("--output", required=True, help="Output Stage 1 Zarr v2 directory (band, normal, ct_mask)")
+    p.add_argument("--output", default=None, help="Output Stage 1 Zarr v2 directory (optional if --stream-extract-out is set without --keep-stage1-zarr)")
     p.add_argument("--embed-output", default=None, help="Output Stage 1B 2-vx affinity Zarr v2 directory (omit for Stage 1 only)")
     p.add_argument("--preset", choices=sorted(PRESETS), default=None)
     p.add_argument("--bbox", type=int, nargs=6, metavar=("Z0", "Z1", "Y0", "Y1", "X0", "X1"), default=None)
+    p.add_argument("--z-start", type=int, default=None, help="Optional explicit Z-start override for Dual-GH200 Z-sharding")
+    p.add_argument("--z-end", type=int, default=None, help="Optional explicit Z-end override for Dual-GH200 Z-sharding")
+    p.add_argument("--z-shard-id", type=int, default=0, help="Cost-balanced Z-shard index in [0, --z-num-shards)")
+    p.add_argument("--z-num-shards", type=int, default=1, help="Number of Dual-GH200 Z-shards (1 = full volume)")
 
     # Unified model configuration (supports both atlas-mini-h + embed2vx AND joint atlas-large!)
     p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "atlas_large"), default="auto")
@@ -653,12 +938,27 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Convert 3D conv decoder/embed head to channels_last_3d (NDHWC) for Hopper Tensor Cores",
     )
     p.add_argument(
+        "--hopper-fast",
+        dest="hopper_fast",
+        action="store_true",
+        default=True,
+        help="Enable HopperFastAtlasLarge (Triton NDHWC GroupNorm + 64-ch Hopper Conv3d + fused band/normal head; default ON for atlas_large on CUDA)",
+    )
+    p.add_argument(
+        "--no-hopper-fast",
+        dest="hopper_fast",
+        action="store_false",
+        help="Disable HopperFastAtlasLarge and fall back to standard PyTorch AtlasLarge",
+    )
+    p.add_argument("--fp8-decoder", action="store_true", help="Enable cuDNN-frontend FP8 E4M3 3D Conv on 128^3/64^3 decoder ResBlocks")
+    p.add_argument("--fp8-vit", action="store_true", help="Enable native Hopper torch._scaled_mm FP8 ViT Linears")
+    p.add_argument(
         "--face-embed-cache",
         default=None,
         help="Optional directory to write O(16)-invariant cube-face sparse 2-vx embedding cache (.femb)",
     )
     p.add_argument("--face-cache-cube-size", type=int, default=640)
-    p.add_argument("--face-cache-half-width", type=int, default=24)
+    p.add_argument("--face-cache-half-width", type=int, default=32)
     p.add_argument("--face-cache-band-thr", type=float, default=0.25)
     p.add_argument("--face-cache-phase-zyx", type=str, default="0,0,0")
     p.add_argument("--face-cache-fp16", action="store_true", help="Store face cache embeddings in fp16 instead of int8")
@@ -674,6 +974,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=-1,
         help="Optional minimum Z coordinate (L0) to activate --tta (-1 = all Z; e.g. 10240 for selective upper-Z TTA)",
     )
+    p.add_argument(
+        "--tta-uncertain-thr",
+        type=float,
+        default=0.0,
+        help="Optional confidence-gated selective TTA threshold (0.0 = run TTA on 100%% of eligible tiles; e.g. 0.45 = run extra TTA views only on uncertain tiles with weak-band frac >= thr)",
+    )
+    # Zero-disk /dev/shm RAM streaming directly into Stage 2 extract_fragments!
+    p.add_argument(
+        "--stream-extract-out",
+        default=None,
+        help="Stream completed Z-slabs directly into Stage 2 extract_fragments cubes at this output dir (eliminates 530 GB NVMe stage1.zarr write/read when --keep-stage1-zarr is unset!)",
+    )
+    p.add_argument("--keep-stage1-zarr", action="store_true", help="Persist stage1.zarr + embed_aff.zarr to --output/--embed-output even when --stream-extract-out is enabled")
+    p.add_argument("--ram-zarr-dir", default="/dev/shm", help="Base tmpfs/RAM directory for ephemeral streaming Zarr (default: /dev/shm)")
+    p.add_argument("--extract-jobs", type=int, default=20, help="CPU worker processes for overlapped --stream-extract-out")
+    p.add_argument("--extract-max-cpu-threads", type=int, default=32, help="Hard CPU thread cap for overlapped --stream-extract-out")
+    p.add_argument("--extract-micro-crack-bridge", action="store_true", help="Enable H3 intra-cube micro-crack bridging inside --stream-extract-out")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
     p.add_argument("--resume", action="store_true")
@@ -691,9 +1008,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         raise SystemExit("Specify either --preset or --bbox")
 
-    want_aff = args.embed_output is not None
-    if want_aff:
-        assert all(v % 2 == 0 for v in bbox), f"BBox must be even-aligned for 2-vx affinity: {bbox}"
+    use_ram_stream = bool(args.stream_extract_out) and (not args.keep_stage1_zarr)
+    ram_root: Optional[Path] = None
+    if use_ram_stream:
+        # Runtime RAM capability guard (GH200 525 GiB / H100 large RAM vs smaller hosts):
+        # require >= 16 GiB free on `ram_zarr_dir`, otherwise fall back cleanly to disk Zarr!
+        ram_dir_p = Path(args.ram_zarr_dir)
+        free_gb = 0.0
+        if ram_dir_p.exists():
+            try:
+                free_gb = shutil.disk_usage(ram_dir_p).free / (1024.0 ** 3)
+            except OSError:
+                free_gb = 0.0
+        if free_gb < 16.0:
+            fallback_root = Path(args.stream_extract_out).parent / f".stage1_tmp_{os.getpid()}"
+            print(
+                f"[stage1+1b:fused] WARN: {ram_dir_p} has only {free_gb:.1f} GiB free (<16 GiB); "
+                f"falling back to portable ephemeral disk Zarr at {fallback_root}",
+                flush=True,
+            )
+            ram_root = fallback_root
+        else:
+            ram_root = ram_dir_p / f"stage1_stream_{os.getpid()}"
+        ram_root.mkdir(parents=True, exist_ok=True)
+        s1_out_path = str(ram_root / "stage1.zarr")
+        # In RAM-stream mode, always enable 1B affinity if model has embed head (unless explicitly disabled)
+        aff_out_path = str(ram_root / "embed_aff.zarr") if (args.embed_output or args.atlas_large_checkpoint or args.head_checkpoint) else None
+    else:
+        if not args.output:
+            raise SystemExit("Specify --output (or pass --stream-extract-out for ephemeral /dev/shm streaming)")
+        s1_out_path = args.output
+        aff_out_path = args.embed_output
+
+    want_aff = aff_out_path is not None
 
     if args.tta and args.tta != "none":
         _tta_dir = str(_THIS_DIR.parent / "v2_exp_tta")
@@ -717,7 +1064,45 @@ def main(argv: Optional[List[str]] = None) -> int:
         max(0, bbox[2]), min(vol_shape[1], bbox[3]),
         max(0, bbox[4]), min(vol_shape[2], bbox[5]),
     )
-    bbox = (z0, z1, y0, y1, x0, x1)
+    full_bbox = (z0, z1, y0, y1, x0, x1)
+    core_z_range: Optional[Tuple[int, int]] = None
+
+    # Dual-GH200 Z-shard slicing (explicit --z-start/--z-end OR automatic cost-balanced --z-shard-id/--z-num-shards)
+    if args.z_start is not None or args.z_end is not None:
+        sz0 = max(z0, int(args.z_start)) if args.z_start is not None else z0
+        sz1 = min(z1, int(args.z_end)) if args.z_end is not None else z1
+        core_z_range = (sz0, sz1)
+        halo_z = 128
+        inf_lo = max(z0, sz0 - halo_z) if sz0 > z0 else z0
+        inf_hi = min(z1, sz1 + halo_z) if sz1 < z1 else z1
+        bbox = (inf_lo, inf_hi, y0, y1, x0, x1)
+        print(
+            f"[stage1+1b:fused] Explicit Z-shard: core_z={core_z_range} | infer_z=({inf_lo}, {inf_hi})",
+            flush=True,
+        )
+    elif int(args.z_num_shards) > 1:
+        core_z_range, (inf_lo, inf_hi) = compute_cost_balanced_z_shard(
+            full_bbox,
+            shard_id=int(args.z_shard_id),
+            num_shards=int(args.z_num_shards),
+            cube_size=args.face_cache_cube_size,
+            tta_z_min=int(args.tta_z_min),
+            tta_n_views=len(tta_modes),
+            l4_mask=reader.l4_mask,
+            l4_scale=reader.l4_scale,
+        )
+        bbox = (inf_lo, inf_hi, y0, y1, x0, x1)
+        print(
+            f"[stage1+1b:fused] Cost-balanced Z-shard {args.z_shard_id}/{args.z_num_shards}: "
+            f"core_z={core_z_range} | infer_z=({inf_lo}, {inf_hi})",
+            flush=True,
+        )
+    else:
+        bbox = full_bbox
+
+    if want_aff:
+        assert all(v % 2 == 0 for v in bbox), f"BBox must be even-aligned for 2-vx affinity: {bbox}"
+
     macro_tiles = enumerate_macro_tiles(bbox, args.slab_z, args.block_yx)
 
     planned = []
@@ -735,13 +1120,33 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(
         f"[stage1+1b:fused] Volume={vol_shape} | BBox={bbox} | L4={'ON' if reader.l4_mask is not None else 'OFF'} | "
         f"Macro-tiles={n_fg_mt}/{len(planned)} (slab_z={args.slab_z}, block_yx={args.block_yx}) | "
-        f"Max tiles={total_grid_tiles:,} | dual_embed={'ON' if want_aff else 'OFF'}",
+        f"Max tiles={total_grid_tiles:,} | dual_embed={'ON' if want_aff else 'OFF'} | ram_stream={'ON' if use_ram_stream else 'OFF'}",
         flush=True,
     )
     if args.dry_run:
+        if ram_root is not None:
+            shutil.rmtree(ram_root, ignore_errors=True)
         return 0
 
     device = torch.device(args.device)
+    eff_fp8_decoder = bool(args.fp8_decoder)
+    eff_fp8_vit = bool(args.fp8_vit)
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
+        cc_maj, cc_min = torch.cuda.get_device_capability(device)
+        if (eff_fp8_decoder or eff_fp8_vit) and cc_maj < 9:
+            print(
+                f"[stage1+1b:fused] WARN: GPU SM {cc_maj}.{cc_min} < 9.0 (Hopper); "
+                "falling back from FP8 to portable BF16 HopperFast path",
+                flush=True,
+            )
+            eff_fp8_decoder = False
+            eff_fp8_vit = False
+    else:
+        eff_fp8_decoder = False
+        eff_fp8_vit = False
+
     t_load0 = time.perf_counter()
     model, model_info = load_fused_model(
         model_type=args.model_type,
@@ -755,6 +1160,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         compile_model=args.compile,
         compile_mode=args.compile_mode,
         channels_last_3d=args.channels_last_3d,
+        hopper_fast=bool(args.hopper_fast),
+        fp8_decoder=eff_fp8_decoder,
+        fp8_vit=eff_fp8_vit,
     )
     load_s = time.perf_counter() - t_load0
     print(f"[stage1+1b:fused] Loaded model in {load_s:.1f}s: {model_info}", flush=True)
@@ -775,9 +1183,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         fc_phase_parts = tuple(int(v.strip()) for v in args.face_cache_phase_zyx.split(","))
         if len(fc_phase_parts) != 3:
             raise ValueError(f"--face-cache-phase-zyx must have 3 ints, got {args.face_cache_phase_zyx!r}")
+        # Always anchor face_embed_cache to full_bbox origin so Z-shards have identical 640-face coordinates!
         face_cache_writer = FaceEmbedCacheWriter(
             args.face_embed_cache,
-            bbox_origin_zyx=(bbox[0], bbox[2], bbox[4]),
+            bbox_origin_zyx=(full_bbox[0], full_bbox[2], full_bbox[4]),
             cube_size=args.face_cache_cube_size,
             stride=args.stride,
             tile_size=args.tile_size,
@@ -786,11 +1195,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             quantize_int8=not args.face_cache_fp16,
             embed_dim=int(model_info.get("embed_dim", DEFAULT_EMBED_DIM)),
             phase_zyx=fc_phase_parts,  # type: ignore[arg-type]
+            async_capture=True,
         )
         print(
             f"[stage1+1b:fused] FaceEmbedCache ON -> {args.face_embed_cache} "
             f"(cube={args.face_cache_cube_size}, ±{args.face_cache_half_width}vx, "
-            f"{'fp16' if args.face_cache_fp16 else 'int8'}, phase={fc_phase_parts})",
+            f"{'fp16' if args.face_cache_fp16 else 'int8'}, phase={fc_phase_parts}, async=ON)",
             flush=True,
         )
 
@@ -816,20 +1226,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         "batch_size": args.batch_size,
         "precision": "fp32" if args.no_bf16 else "bf16",
         "fused_stage1_1b": want_aff,
+        "hopper_fast": bool(model_info.get("hopper_fast", False)),
+        "fp8_decoder": bool(model_info.get("fp8_decoder", False)),
     }
     if tta_modes != ("id",):
         s1_meta["tta"] = args.tta
         s1_meta["tta_modes"] = list(tta_modes)
         s1_meta["tta_z_min"] = int(args.tta_z_min)
+        s1_meta["tta_uncertain_thr"] = float(args.tta_uncertain_thr)
         print(
-            f"[stage1+1b:fused] Dihedral TTA ON: preset={args.tta} modes={list(tta_modes)} tta_z_min={args.tta_z_min}",
+            f"[stage1+1b:fused] Dihedral TTA ON: preset={args.tta} modes={list(tta_modes)} "
+            f"tta_z_min={args.tta_z_min} uncertain_thr={args.tta_uncertain_thr}",
             flush=True,
         )
     s1_writer = Stage1ZarrWriter(
-        args.output,
+        s1_out_path,
         bbox_zyx=bbox,
         chunk_size=args.chunk_size,
-        resume=args.resume,
+        resume=args.resume if not use_ram_stream else False,
         clevel=args.clevel,
         write_empty_chunks=False,
         write_workers=args.write_workers,
@@ -838,11 +1252,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     aff_writer = None
     if want_aff:
+        assert aff_out_path is not None
         aff_writer = AffinityZarrWriter(
-            args.embed_output,
+            aff_out_path,
             bbox_l0=bbox,
             chunk_2vx=args.chunk_size // 2,
-            resume=args.resume,
+            resume=args.resume if not use_ram_stream else False,
             clevel=args.clevel,
             write_empty_chunks=False,
             write_workers=args.write_workers,
@@ -861,6 +1276,57 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "border_crop": args.border_crop,
                 "fused_stage1_1b": True,
             },
+        )
+
+    # Optionally launch overlapped Stage 2 SlabExtractStreamer (with /dev/shm Z-slab GC when use_ram_stream=True!)
+    streamer_thread: Optional[threading.Thread] = None
+    streamer_stop_event = threading.Event()
+    streamer_result: Dict[str, object] = {}
+    if args.stream_extract_out:
+        _perf_r2_dir = str(_THIS_DIR.parent / "perf_r2")
+        if _perf_r2_dir not in sys.path:
+            sys.path.insert(0, _perf_r2_dir)
+        from slab_streamer import SlabExtractStreamer
+
+        # Compute cube phase so cubes align cleanly to full_bbox even when bbox has a ±128 Z-shard halo!
+        phase_z = (full_bbox[0] - bbox[0]) % args.face_cache_cube_size
+        streamer = SlabExtractStreamer(
+            pred_path=Path(s1_out_path),
+            out_dir=Path(args.stream_extract_out),
+            embed_affinity_path=Path(aff_out_path) if aff_out_path else None,
+            slab_z=args.slab_z,
+            block_yx=args.block_yx,
+            cube_size=args.face_cache_cube_size,
+            halo=32,
+            phase_zyx=(phase_z, 0, 0),
+            workers=int(args.extract_jobs),
+            max_cpu_threads=int(args.extract_max_cpu_threads),
+            poll_sec=1.5,
+            resume=bool(args.resume),
+            unlink_consumed_macro_tiles=use_ram_stream,
+            global_origin_zyx=(full_bbox[0], full_bbox[2], full_bbox[4]),
+            core_z_range=core_z_range,
+            extract_params={
+                "aff_boost": 2.0,  # Hard-locked: NEVER relax!
+                "micro_crack_bridge": bool(args.extract_micro_crack_bridge),
+            },
+        )
+
+        def _run_streamer() -> None:
+            try:
+                streamer_result["manifest"] = streamer.run(
+                    once=False, verbose=True, stop_event=streamer_stop_event
+                )
+                streamer_result["chunks_unlinked"] = streamer.n_chunks_unlinked
+            except Exception as exc:
+                streamer_result["error"] = exc
+
+        streamer_thread = threading.Thread(target=_run_streamer, name="slab-extract-streamer", daemon=True)
+        streamer_thread.start()
+        print(
+            f"[stage1+1b:fused] Overlapped SlabExtractStreamer STARTED -> {args.stream_extract_out} "
+            f"(ram_gc={'ON' if use_ram_stream else 'OFF'}, jobs={args.extract_jobs}, cap={args.extract_max_cpu_threads})",
+            flush=True,
         )
 
     todo = []
@@ -886,6 +1352,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     if not todo:
         print("[stage1+1b:fused] All macro-tiles already complete!", flush=True)
+        if streamer_thread is not None:
+            streamer_thread.join()
+        if ram_root is not None:
+            shutil.rmtree(ram_root, ignore_errors=True)
         return 0
 
     if device.type == "cuda":
@@ -894,6 +1364,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_wall0 = time.perf_counter()
     cum_ran = 0
     cum_skipped = 0
+    cum_tta_skipped = 0
+    cum_tta_extra = 0
     cum_fetch_s = 0.0
     cum_fetch_wait_s = 0.0
     cum_gpu_s = 0.0
@@ -906,6 +1378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     runtime = _FusedRuntimeCache(device, args.batch_size, args.tile_size, ring_depth=4)
     face_cache_manifest = None
+    main_loop_ok = False
     try:
         with ThreadPoolExecutor(max_workers=1) as prefetcher:
             next_fut = prefetcher.submit(_fetch, todo[0][1])
@@ -942,9 +1415,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     accum_device_mode=args.accum_device,
                     runtime=runtime,
                     face_cache_writer=face_cache_writer,
-                    pad_to_batch_size=bool(args.compile),
+                    pad_to_batch_size=bool(args.compile or model_info.get("hopper_fast", False)),
                     tta_modes=tta_modes,
                     tta_z_min=int(args.tta_z_min),
+                    tta_uncertain_thr=float(args.tta_uncertain_thr),
                 )
                 s1_writer.mark_completed(mt)
                 if aff_writer is not None:
@@ -956,6 +1430,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 mt_s = time.perf_counter() - t_mt0
                 cum_ran += stats["ran_tiles"]
                 cum_skipped += stats["skipped_tiles"]
+                cum_tta_skipped += stats.get("tta_skipped_tiles", 0)
+                cum_tta_extra += stats.get("tta_extra_views_ran", 0)
                 cum_fetch_s += fetch_s
                 cum_fetch_wait_s += wait_s
                 cum_gpu_s += stats["gpu_seconds"]
@@ -974,13 +1450,26 @@ def main(argv: Optional[List[str]] = None) -> int:
                     f"({rate:.1f} blk/s) | vram={vram_gb:.1f}GB | elapsed={elapsed/60:.1f}m eta={eta_s/60:.1f}m",
                     flush=True,
                 )
+        main_loop_ok = True
     finally:
         if face_cache_writer is not None:
-            face_cache_manifest = face_cache_writer.flush()
+            face_cache_manifest = face_cache_writer.close()
         runtime.close()
         s1_writer.close()
         if aff_writer is not None:
             aff_writer.close()
+        if streamer_thread is not None:
+            if not main_loop_ok:
+                streamer_stop_event.set()
+                streamer_thread.join(timeout=15.0)
+            else:
+                t_tail0 = time.perf_counter()
+                streamer_thread.join()
+                streamer_result["tail_wait_s"] = round(time.perf_counter() - t_tail0, 2)
+                if "error" in streamer_result:
+                    raise RuntimeError(f"Overlapped SlabExtractStreamer failed: {streamer_result['error']}")
+        if ram_root is not None:
+            shutil.rmtree(ram_root, ignore_errors=True)
 
     total_s = time.perf_counter() - t_wall0
     peak_vram_gb = (
@@ -988,6 +1477,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     summary = {
         "bbox_zyx": list(bbox),
+        "full_bbox_zyx": list(full_bbox),
+        "core_z_range": list(core_z_range) if core_z_range is not None else None,
         "model_info": model_info,
         "load_seconds": round(load_s, 3),
         "wall_seconds": round(total_s, 3),
@@ -997,12 +1488,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         "write_drain_seconds": round(cum_drain_s, 3),
         "ran_tiles": int(cum_ran),
         "skipped_tiles": int(cum_skipped),
+        "tta_skipped_tiles": int(cum_tta_skipped),
+        "tta_extra_views_ran": int(cum_tta_extra),
         "tiles_per_sec_gpu": round(cum_ran / max(cum_gpu_s, 1e-6), 2),
         "tiles_per_sec_wall": round(cum_ran / max(total_s, 1e-6), 2),
         "peak_vram_gb": round(peak_vram_gb, 2),
-        "stage1_output": str(args.output),
-        "embed_output": str(args.embed_output) if args.embed_output else None,
-        "tta": {"preset": args.tta, "modes": list(tta_modes), "tta_z_min": int(args.tta_z_min)},
+        "stage1_output": None if use_ram_stream else str(s1_out_path),
+        "embed_output": None if use_ram_stream else (str(aff_out_path) if aff_out_path else None),
+        "ram_stream_extract": (
+            {
+                "extract_out": str(args.stream_extract_out),
+                "tail_wait_seconds": streamer_result.get("tail_wait_s", 0.0),
+                "chunks_unlinked": streamer_result.get("chunks_unlinked", 0),
+                "n_cubes_completed": streamer_result.get("manifest", {}).get("summary", {}).get("n_cubes_completed", 0)
+                if isinstance(streamer_result.get("manifest"), dict)
+                else 0,
+            }
+            if args.stream_extract_out
+            else None
+        ),
+        "tta": {
+            "preset": args.tta,
+            "modes": list(tta_modes),
+            "tta_z_min": int(args.tta_z_min),
+            "tta_uncertain_thr": float(args.tta_uncertain_thr),
+        },
         "face_embed_cache": (
             {
                 "dir": str(args.face_embed_cache),
@@ -1015,12 +1525,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             else None
         ),
     }
-    stats_path = Path(args.stats_json) if args.stats_json else (Path(args.output) / "fused_timing.json")
+    if args.stats_json:
+        stats_path = Path(args.stats_json)
+    elif not use_ram_stream:
+        stats_path = Path(s1_out_path) / "fused_timing.json"
+    else:
+        stats_path = Path(args.stream_extract_out) / "fused_timing.json"
+    stats_path.parent.mkdir(parents=True, exist_ok=True)
     stats_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(
         f"[stage1+1b:fused] DONE in {total_s/60:.2f} min (gpu={cum_gpu_s/60:.2f}m, fetch_wait={cum_fetch_wait_s:.1f}s, "
-        f"vram_peak={peak_vram_gb:.1f}GB) | ran={cum_ran:,} tiles -> {args.output}"
-        + (f" + {args.embed_output}" if args.embed_output else ""),
+        f"vram_peak={peak_vram_gb:.1f}GB) | ran={cum_ran:,} tiles ({summary['tiles_per_sec_gpu']:.1f} gpu blk/s, "
+        f"{summary['tiles_per_sec_wall']:.1f} wall blk/s)",
         flush=True,
     )
     return 0

@@ -286,6 +286,11 @@ def _build_stage1_infer_cmd(
     run_dir: Path,
     checkpoint: str,
     args: argparse.Namespace,
+    prof: hw_profile.MachineProfile,
+    *,
+    use_integrated_stream: bool = False,
+    z_shard_id: int = 0,
+    z_num_shards: int = 1,
 ) -> List[str]:
     infer_script = code_root / "stage1_infer" / "infer_fused.py"
     cmd = [
@@ -295,8 +300,6 @@ def _build_stage1_infer_cmd(
         "--scroll", str(cfg["scroll"]),
         "--voxel-um", str(cfg["voxel_um"]),
         "--bbox", *[str(int(v)) for v in bbox_zyx],
-        "--output", str(run_dir / "stage1.zarr"),
-        "--embed-output", str(run_dir / "embed_aff.zarr"),
         "--atlas-large-checkpoint", str(checkpoint),
         "--slab-z", str(args.slab_z),
         "--block-yx", str(args.block_yx),
@@ -318,11 +321,34 @@ def _build_stage1_infer_cmd(
         "--stats-json", str(run_dir / "fused_timing.json"),
         "--resume",
     ]
-    # Auto-enable new verified acceleration flags when present in infer_fused.py
-    if args.no_stage1_zarr and _supports_flag(py, infer_script, "--no-stage1-zarr"):
-        cmd.append("--no-stage1-zarr")
-    if args.fp8 and _supports_flag(py, infer_script, "--fp8"):
-        cmd.append("--fp8")
+    if use_integrated_stream:
+        cmd += [
+            "--stream-extract-out", str(run_dir / "extract"),
+            "--extract-jobs", str(args.stream_jobs),
+            "--extract-max-cpu-threads", str(args.stream_jobs),
+        ]
+        if args.micro_crack_bridge and _supports_flag(py, infer_script, "--extract-micro-crack-bridge"):
+            cmd.append("--extract-micro-crack-bridge")
+        if args.keep_stage1_zarr:
+            cmd += [
+                "--keep-stage1-zarr",
+                "--output", str(run_dir / "stage1.zarr"),
+                "--embed-output", str(run_dir / "embed_aff.zarr"),
+            ]
+    else:
+        cmd += [
+            "--output", str(run_dir / "stage1.zarr"),
+            "--embed-output", str(run_dir / "embed_aff.zarr"),
+        ]
+    if z_num_shards > 1 and _supports_flag(py, infer_script, "--z-num-shards"):
+        cmd += ["--z-shard-id", str(z_shard_id), "--z-num-shards", str(z_num_shards)]
+    if not prof.use_hopper_sm90 and _supports_flag(py, infer_script, "--no-hopper-fast"):
+        cmd.append("--no-hopper-fast")
+    if args.fp8 and prof.use_fp8_capable:
+        if _supports_flag(py, infer_script, "--fp8-decoder"):
+            cmd.append("--fp8-decoder")
+        elif _supports_flag(py, infer_script, "--fp8"):
+            cmd.append("--fp8")
     return cmd
 
 
@@ -336,11 +362,33 @@ def _run_local_stage1_and_extract(
     bbox_zyx: Sequence[int],
     checkpoint: str,
     args: argparse.Namespace,
+    prof: hw_profile.MachineProfile,
     gpu_env: Dict[str, str],
     cpu_env: Dict[str, str],
+    *,
+    z_shard_id: int = 0,
+    z_num_shards: int = 1,
 ) -> None:
+    infer_script = code_root / "stage1_infer" / "infer_fused.py"
+    use_integrated = _supports_flag(py, infer_script, "--stream-extract-out") and (
+        prof.use_shm_streaming or args.keep_stage1_zarr
+    )
+    if use_integrated:
+        infer_cmd = _build_stage1_infer_cmd(
+            py, code_root, cfg, bbox_zyx, root, checkpoint, args, prof,
+            use_integrated_stream=True, z_shard_id=z_shard_id, z_num_shards=z_num_shards,
+        )
+        _run_cmd_logged(root, timings_path, timings, "stage1_plus_1b_fused", infer_cmd, gpu_env, use_gpu=True)
+        aff_dir = root / "embed_aff.zarr"
+        if aff_dir.exists() and not args.keep_embed_aff:
+            shutil.rmtree(aff_dir)
+        return
+
     stream_script = _ensure_stream_runner_script(root, code_root)
-    infer_cmd = _build_stage1_infer_cmd(py, code_root, cfg, bbox_zyx, root, checkpoint, args)
+    infer_cmd = _build_stage1_infer_cmd(
+        py, code_root, cfg, bbox_zyx, root, checkpoint, args, prof,
+        use_integrated_stream=False, z_shard_id=z_shard_id, z_num_shards=z_num_shards,
+    )
     stream_cmd = [
         py,
         str(stream_script),
@@ -444,17 +492,24 @@ def _run_dual_host_stage1_and_extract(
     checkpoint: str,
     peer_host: str,
     args: argparse.Namespace,
+    prof: hw_profile.MachineProfile,
     gpu_env: Dict[str, str],
     cpu_env: Dict[str, str],
 ) -> None:
-    """Run lower-Z half locally on Host A and upper-Z half on `peer_host` concurrently, then merge over VPC."""
+    """Run cost-balanced Dual-GH200 Z-sharded Stage 1+1B on Host A (shard 0) & `peer_host` (shard 1), then merge over VPC."""
+    infer_script = code_root / "stage1_infer" / "infer_fused.py"
+    merge_script = code_root / "stage1_infer" / "merge_stage1_shards.py"
+    use_native_z_shards = _supports_flag(py, infer_script, "--z-num-shards") and merge_script.is_file()
+
     bbox_a, bbox_b = split_z_bbox_for_dual_host(bbox_zyx, cube_size=640)
-    if bbox_b[0] >= bbox_b[1]:
-        _run_local_stage1_and_extract(py, code_root, root, timings_path, timings, cfg, bbox_zyx, checkpoint, args, gpu_env, cpu_env)
+    if not use_native_z_shards and bbox_b[0] >= bbox_b[1]:
+        _run_local_stage1_and_extract(
+            py, code_root, root, timings_path, timings, cfg, bbox_zyx, checkpoint, args, prof, gpu_env, cpu_env
+        )
         return
 
     print(
-        f"[dual-gh200] Stage 1+1B Z-split: local={bbox_a[0]}:{bbox_a[1]} | peer({peer_host})={bbox_b[0]}:{bbox_b[1]}",
+        f"[dual-gh200] Stage 1+1B Z-sharding ({'cost-balanced --z-num-shards 2' if use_native_z_shards else f'midpoint {bbox_a[0]}:{bbox_a[1]} | {bbox_b[0]}:{bbox_b[1]}'}) on local + {peer_host}",
         flush=True,
     )
     remote_shard_dir = Path(str(root) + "_peer_z1")
@@ -467,6 +522,7 @@ def _run_dual_host_stage1_and_extract(
     subprocess.check_call(["rsync", "-az", str(ckpt_p), f"{peer_host}:{ckpt_p}"])
 
     # Launch peer shard via recursive single-stage invocation on peer_host
+    peer_bbox = list(bbox_zyx) if use_native_z_shards else bbox_b
     peer_cmd = [
         py,
         str(Path(__file__).resolve()),
@@ -475,7 +531,7 @@ def _run_dual_host_stage1_and_extract(
         "--voxel-um", str(cfg["voxel_um"]),
         "--run-dir", str(remote_shard_dir),
         "--run-id", f"{args.run_id}_z1",
-        "--bbox", *[str(v) for v in bbox_b],
+        "--bbox", *[str(v) for v in peer_bbox],
         "--base-checkpoint", str(ckpt_p),
         "--single-gpu",
         "--skip-finetune",
@@ -488,10 +544,12 @@ def _run_dual_host_stage1_and_extract(
         "--face-cache-band-thr", str(args.face_cache_band_thr),
         "--stream-jobs", str(args.stream_jobs),
     ]
+    if use_native_z_shards:
+        peer_cmd += ["--z-shard-id", "1", "--z-num-shards", "2"]
     if args.micro_crack_bridge:
         peer_cmd.append("--micro-crack-bridge")
-    if args.no_stage1_zarr:
-        peer_cmd.append("--no-stage1-zarr")
+    if args.keep_stage1_zarr:
+        peer_cmd.append("--keep-stage1-zarr")
     if args.fp8:
         peer_cmd.append("--fp8")
 
@@ -503,28 +561,47 @@ def _run_dual_host_stage1_and_extract(
             stdout=plf,
             stderr=subprocess.STDOUT,
         )
-        # Run local lower-Z shard concurrently
+        # Run local shard 0 concurrently
         _run_local_stage1_and_extract(
             py, code_root, local_shard_dir, local_shard_dir / "stage_timings.json", {},
-            cfg, bbox_a, str(ckpt_p), args, gpu_env, cpu_env,
+            cfg, list(bbox_zyx) if use_native_z_shards else bbox_a, str(ckpt_p), args, prof, gpu_env, cpu_env,
+            z_shard_id=0, z_num_shards=2 if use_native_z_shards else 1,
         )
         rc_peer = p_peer.wait()
     if rc_peer != 0:
         raise RuntimeError(f"Peer Stage 1+1B failed on {peer_host} rc={rc_peer} (see {peer_log})")
 
-    # Merge local + peer compact extract/ and face_embed_cache/ over 50 Gbps VPC
+    # Sync peer compact extract/ and face_embed_cache/ over 50 Gbps VPC & merge seamlessly
     t_sync0 = time.perf_counter()
-    (root / "extract").mkdir(parents=True, exist_ok=True)
-    (root / "face_embed_cache").mkdir(parents=True, exist_ok=True)
-    subprocess.check_call(["rsync", "-a", f"{local_shard_dir}/extract/", f"{root}/extract/"])
-    subprocess.check_call(["rsync", "-a", f"{local_shard_dir}/face_embed_cache/", f"{root}/face_embed_cache/"])
-    subprocess.check_call(
-        ["rsync", "-a", "--exclude", "extract_manifest.json", f"{peer_host}:{remote_shard_dir}/extract/", f"{root}/extract/"]
-    )
-    subprocess.check_call(["rsync", "-a", f"{peer_host}:{remote_shard_dir}/face_embed_cache/", f"{root}/face_embed_cache/"])
-    peer_mf = root / "extract" / "extract_manifest_peer_z1.json"
-    subprocess.check_call(["rsync", "-a", f"{peer_host}:{remote_shard_dir}/extract/extract_manifest.json", str(peer_mf)])
-    merge_extract_manifests([local_shard_dir / "extract" / "extract_manifest.json", peer_mf], root / "extract" / "extract_manifest.json")
+    peer_local_stage = root / "_peer_z1"
+    peer_local_stage.mkdir(parents=True, exist_ok=True)
+    subprocess.check_call(["rsync", "-a", f"{peer_host}:{remote_shard_dir}/extract/", f"{peer_local_stage}/extract/"])
+    subprocess.check_call(["rsync", "-a", f"{peer_host}:{remote_shard_dir}/face_embed_cache/", f"{peer_local_stage}/face_embed_cache/"])
+
+    if use_native_z_shards:
+        subprocess.check_call(
+            [
+                py, str(merge_script),
+                "--extract-shards", str(local_shard_dir / "extract"), str(peer_local_stage / "extract"),
+                "--extract-out", str(root / "extract"),
+                "--face-cache-shards", str(local_shard_dir / "face_embed_cache"), str(peer_local_stage / "face_embed_cache"),
+                "--face-cache-out", str(root / "face_embed_cache"),
+                "--full-bbox", *[str(int(v)) for v in bbox_zyx],
+            ]
+        )
+    else:
+        (root / "extract").mkdir(parents=True, exist_ok=True)
+        (root / "face_embed_cache").mkdir(parents=True, exist_ok=True)
+        subprocess.check_call(["rsync", "-a", f"{local_shard_dir}/extract/", f"{root}/extract/"])
+        subprocess.check_call(["rsync", "-a", f"{local_shard_dir}/face_embed_cache/", f"{root}/face_embed_cache/"])
+        subprocess.check_call(
+            ["rsync", "-a", "--exclude", "extract_manifest.json", f"{peer_local_stage}/extract/", f"{root}/extract/"]
+        )
+        subprocess.check_call(["rsync", "-a", f"{peer_local_stage}/face_embed_cache/", f"{root}/face_embed_cache/"])
+        merge_extract_manifests(
+            [local_shard_dir / "extract" / "extract_manifest.json", peer_local_stage / "extract" / "extract_manifest.json"],
+            root / "extract" / "extract_manifest.json",
+        )
     dt_tot = time.perf_counter() - t0
     dt_sync = time.perf_counter() - t_sync0
     timings["stage1_plus_1b_dual_gh200"] = {
@@ -533,8 +610,7 @@ def _run_dual_host_stage1_and_extract(
         "vpc_merge_sec": round(dt_sync, 2),
         "returncode": 0,
         "peer_host": peer_host,
-        "bbox_local": bbox_a,
-        "bbox_peer": bbox_b,
+        "z_sharding_mode": "cost_balanced_native" if use_native_z_shards else "midpoint_bbox",
     }
     timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
 
@@ -795,9 +871,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--aff-min-sp", type=float, default=0.65)
     ap.add_argument("--aff-boost", type=float, default=2.0)
     ap.add_argument("--micro-crack-bridge", action="store_true", default=True)
-    ap.add_argument("--no-stage1-zarr", action="store_true", help="Skip 500GB stage1.zarr write when supported")
+    ap.add_argument("--no-stage1-zarr", action="store_true", help="Alias (default on GH200): zero-disk /dev/shm streaming")
+    ap.add_argument("--keep-stage1-zarr", action="store_true", help="Persist ~500GB stage1.zarr on disk instead of zero-disk /dev/shm streaming")
     ap.add_argument("--fp8", action="store_true", help="Enable Hopper FP8 when supported (auto-disabled if SM<9.0)")
     ap.add_argument("--keep-embed-aff", action="store_true")
+    ap.add_argument("--z-shard-id", type=int, default=0, help="Internal: Z-shard index for Dual-GH200 peer worker")
+    ap.add_argument("--z-num-shards", type=int, default=1, help="Internal: total Z-shards for Dual-GH200 peer worker")
 
     # Stage 2 stitch & export
     ap.add_argument("--stitch-jobs", type=int, default=None)
@@ -983,11 +1062,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if should_run("stage1_plus_1b_fused") and should_run("stage1_plus_1b_dual_gh200"):
         if peer_host:
             _run_dual_host_stage1_and_extract(
-                py, _CODE_ROOT, root, timings_path, timings, cfg, bbox_zyx, active_ckpt, peer_host, args, gpu_env, cpu_env
+                py, _CODE_ROOT, root, timings_path, timings, cfg, bbox_zyx, active_ckpt, peer_host, args, prof, gpu_env, cpu_env
             )
         else:
             _run_local_stage1_and_extract(
-                py, _CODE_ROOT, root, timings_path, timings, cfg, bbox_zyx, active_ckpt, args, gpu_env, cpu_env
+                py, _CODE_ROOT, root, timings_path, timings, cfg, bbox_zyx, active_ckpt, args, prof, gpu_env, cpu_env,
+                z_shard_id=args.z_shard_id, z_num_shards=args.z_num_shards,
             )
     if args.only_stage1:
         return 0

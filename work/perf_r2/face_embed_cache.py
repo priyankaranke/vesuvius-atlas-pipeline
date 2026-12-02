@@ -36,6 +36,7 @@ import struct
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -47,7 +48,7 @@ SIDE_L0 = 128
 HALF_2VX = SIDE_L0 // 2  # 64
 DEFAULT_CUBE_SIZE = 640
 DEFAULT_STRIDE = 96
-DEFAULT_HALF_WIDTH_L0 = 24  # ±24 L0 vx = 24 2-vx slices -> ~95.2% seam coverage
+DEFAULT_HALF_WIDTH_L0 = 32  # ±32 L0 vx = 32 2-vx slices -> >99.5% seam coverage (matches Stage 2 halo=32)
 DEFAULT_BAND_THR = 0.25     # strictly below Stage 2's 0.35 hysteresis threshold
 DEFAULT_SIGMA = 1.0
 
@@ -174,6 +175,8 @@ class FaceEmbedCacheWriter:
         quantize_int8: bool = True,
         embed_dim: int = 16,
         phase_zyx: Tuple[int, int, int] = (0, 0, 0),
+        async_capture: bool = True,
+        pack_workers: int = 2,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -186,6 +189,11 @@ class FaceEmbedCacheWriter:
         self.quantize_int8 = bool(quantize_int8)
         self.embed_dim = int(embed_dim)
         self.phase_zyx = tuple(int(v) % self.cube_size for v in phase_zyx)
+        self.async_capture = bool(async_capture)
+        self._pack_workers = max(1, int(pack_workers))
+        self._d2h_stream: Optional[torch.cuda.Stream] = None
+        self._pack_pool: Optional[ThreadPoolExecutor] = None
+        self._pending_futs: List[object] = []
 
         self._lock = threading.Lock()
         self._buffers: Dict[Tuple[int, int], List[bytes]] = {}
@@ -326,6 +334,11 @@ class FaceEmbedCacheWriter:
             captured += 1
         return captured
 
+    def _drain_pending(self, max_keep: int = 0) -> None:
+        while len(self._pending_futs) > max_keep:
+            fut = self._pending_futs.pop(0)
+            fut.result()  # type: ignore[attr-defined]
+
     @torch.inference_mode()
     def maybe_capture_batch(
         self,
@@ -333,14 +346,140 @@ class FaceEmbedCacheWriter:
         band_prob_batch: torch.Tensor | np.ndarray,
         emb_2vx_batch: torch.Tensor | np.ndarray,
     ) -> int:
-        """Capture sparse face slabs for any tiles in a batch straddling a 640-face."""
-        total = 0
-        for i, (tz, ty, tx) in enumerate(tile_origins_zyx):
-            total += self.maybe_capture_tile(tz, ty, tx, band_prob_batch[i], emb_2vx_batch[i])
-        return total
+        """Capture sparse face slabs for any tiles in a batch straddling a 640-face.
+
+        On CUDA with `async_capture=True`, performs ZERO synchronous GPU->CPU waits on the
+        caller thread: thin slabs are copied asynchronously on a dedicated D2H stream into
+        pinned host memory and sparse-packed on a background CPU thread pool.
+        """
+        use_async_cuda = (
+            self.async_capture
+            and isinstance(band_prob_batch, torch.Tensor)
+            and isinstance(emb_2vx_batch, torch.Tensor)
+            and band_prob_batch.device.type == "cuda"
+        )
+        if not use_async_cuda:
+            total = 0
+            for i, (tz, ty, tx) in enumerate(tile_origins_zyx):
+                total += self.maybe_capture_tile(tz, ty, tx, band_prob_batch[i], emb_2vx_batch[i])
+            return total
+
+        # 1. Pure-CPU hit discovery & deduplication (zero GPU work if no tile straddles a face)
+        jobs: List[Tuple[int, int, int, int, int, int, int, int]] = []
+        with self._lock:
+            for i, (tz, ty, tx) in enumerate(tile_origins_zyx):
+                hits = find_straddled_faces_for_tile(
+                    tz, ty, tx,
+                    bbox_origin_zyx=self.bbox_origin_zyx,
+                    cube_size=self.cube_size,
+                    stride=self.stride,
+                    tile_size=self.tile_size,
+                    half_width_l0=self.half_width_l0,
+                    phase_zyx=self.phase_zyx,
+                )
+                for axis_zyx, fc, s0_2, s1_2 in hits:
+                    key = (axis_zyx, fc, int(tz), int(ty), int(tx))
+                    if key not in self._seen_keys:
+                        self._seen_keys.add(key)
+                        jobs.append((i, int(tz), int(ty), int(tx), axis_zyx, fc, s0_2, s1_2))
+        if not jobs:
+            return 0
+
+        if self._d2h_stream is None:
+            self._d2h_stream = torch.cuda.Stream(device=band_prob_batch.device)
+        if self._pack_pool is None:
+            self._pack_pool = ThreadPoolExecutor(max_workers=self._pack_workers)
+
+        # Bound in-flight pinned RAM to ~8 batches (~100-200 MB max)
+        self._drain_pending(max_keep=8)
+
+        # 2. ONE batched 2x2x2 max-pool on ONLY the straddling tiles
+        hit_indices = sorted({j[0] for j in jobs})
+        idx_map = {orig_i: k for k, orig_i in enumerate(hit_indices)}
+        idx_t = torch.tensor(hit_indices, dtype=torch.long, device=band_prob_batch.device)
+        b_max_sub = F.max_pool3d(
+            band_prob_batch.index_select(0, idx_t).float().unsqueeze(1),
+            kernel_size=2,
+            stride=2,
+        )[:, 0].to(torch.float16)  # (K, 64, 64, 64) fp16
+        emb_sub = emb_2vx_batch.index_select(0, idx_t).to(torch.float16)  # (K, E, 64, 64, 64) fp16
+        emb_dim = int(emb_sub.shape[1])
+
+        # 3. Async D2H copy of ONLY the thin slabs on dedicated stream (ZERO sync on GPU thread!)
+        cur_stream = torch.cuda.current_stream(band_prob_batch.device)
+        d2h = self._d2h_stream
+        d2h.wait_stream(cur_stream)
+        staged: List[Tuple[int, int, int, int, int, int, int, torch.Tensor, torch.Tensor]] = []
+        with torch.cuda.stream(d2h):
+            for bi, tz, ty, tx, axis_zyx, fc, s0_2, s1_2 in jobs:
+                k = idx_map[bi]
+                sl_b = [slice(None), slice(None), slice(None)]
+                sl_b[axis_zyx] = slice(s0_2, s1_2)
+                sl_e = [slice(None), slice(None), slice(None), slice(None)]
+                sl_e[axis_zyx + 1] = slice(s0_2, s1_2)
+                b_slab_gpu = b_max_sub[k][tuple(sl_b)].contiguous()
+                e_slab_gpu = emb_sub[k][tuple(sl_e)].contiguous()
+                b_pin = torch.empty_like(b_slab_gpu, device="cpu", pin_memory=True)
+                e_pin = torch.empty_like(e_slab_gpu, device="cpu", pin_memory=True)
+                b_pin.copy_(b_slab_gpu, non_blocking=True)
+                e_pin.copy_(e_slab_gpu, non_blocking=True)
+                staged.append((tz, ty, tx, axis_zyx, fc, s0_2, s1_2, b_pin, e_pin))
+            ev = torch.cuda.Event()
+            ev.record(d2h)
+        b_max_sub.record_stream(d2h)
+        emb_sub.record_stream(d2h)
+
+        def _pack_staged(ev_=ev, items=staged, edim=emb_dim) -> None:
+            ev_.synchronize()
+            local_recs: Dict[Tuple[int, int], List[bytes]] = {}
+            n_saved = 0
+            n_vox = 0
+            for tz, ty, tx, axis_zyx, fc, s0_2, s1_2, b_pin, e_pin in items:
+                b_sub = b_pin.numpy()
+                nz = np.nonzero(b_sub >= self.band_thr)
+                if nz[0].size == 0:
+                    continue
+                coords = [nz[0].astype(np.uint32), nz[1].astype(np.uint32), nz[2].astype(np.uint32)]
+                e_np = e_pin.numpy()
+                # Gather from slab-local coords BEFORE offsetting along axis_zyx
+                vals = e_np[:, nz[0], nz[1], nz[2]].T.astype(np.float32, copy=False)
+                coords[axis_zyx] = coords[axis_zyx] + np.uint32(s0_2)
+                z2, y2, x2 = coords
+                lin = z2 * np.uint32(HALF_2VX * HALF_2VX) + y2 * np.uint32(HALF_2VX) + x2
+                order = np.argsort(lin)
+                lin = lin[order]
+                vals = vals[order]
+                if self.quantize_int8:
+                    max_abs = float(np.max(np.abs(vals)))
+                    scale = max(max_abs / 127.0, 1e-8)
+                    payload = np.clip(np.rint(vals / scale), -127.0, 127.0).astype(np.int8)
+                    dtype_code = 1
+                else:
+                    scale = 1.0
+                    payload = vals.astype(np.float16)
+                    dtype_code = 0
+                hdr = _REC_HDR.pack(
+                    int(tz), int(ty), int(tx),
+                    int(s0_2), int(s1_2),
+                    int(lin.size), edim,
+                    int(dtype_code), float(scale),
+                )
+                local_recs.setdefault((axis_zyx, fc), []).append(hdr + lin.tobytes() + payload.tobytes())
+                n_saved += 1
+                n_vox += int(lin.size)
+            if n_saved > 0:
+                with self._lock:
+                    for k_sf, rlist in local_recs.items():
+                        self._buffers.setdefault(k_sf, []).extend(rlist)
+                    self.n_tiles_saved += n_saved
+                    self.n_voxels_saved += n_vox
+
+        self._pending_futs.append(self._pack_pool.submit(_pack_staged))
+        return len(jobs)
 
     def flush(self) -> dict:
-        """Compress & append all buffered face shards (O(1) incremental, resume-safe) + update `manifest.json`."""
+        """Drain async packers, compress & append all buffered face shards + update `manifest.json`."""
+        self._drain_pending(max_keep=0)
         with self._lock:
             for (axis_zyx, fc), recs in sorted(self._buffers.items()):
                 if not recs:
@@ -389,6 +528,14 @@ class FaceEmbedCacheWriter:
             tmp_m.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             os.replace(tmp_m, mpath)
             return manifest
+
+    def close(self) -> dict:
+        """Flush all pending async captures and shut down background packer threads."""
+        manifest = self.flush()
+        if self._pack_pool is not None:
+            self._pack_pool.shutdown(wait=True)
+            self._pack_pool = None
+        return manifest
 
 
 class FaceEmbedCacheReader:
