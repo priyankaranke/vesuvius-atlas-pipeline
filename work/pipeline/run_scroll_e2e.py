@@ -553,6 +553,8 @@ def _run_dual_host_stage1_and_extract(
         peer_cmd.append("--keep-stage1-zarr")
     if args.fp8:
         peer_cmd.append("--fp8")
+    else:
+        peer_cmd.append("--no-fp8")
 
     peer_log = root / "stage1_peer_z1.log"
     t0 = time.perf_counter()
@@ -900,7 +902,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--micro-crack-bridge", action="store_true", default=True)
     ap.add_argument("--no-stage1-zarr", action="store_true", help="Alias (default on GH200): zero-disk /dev/shm streaming")
     ap.add_argument("--keep-stage1-zarr", action="store_true", help="Persist ~500GB stage1.zarr on disk instead of zero-disk /dev/shm streaming")
-    ap.add_argument("--fp8", action="store_true", help="Enable Hopper FP8 when supported (auto-disabled if SM<9.0)")
+    ap.add_argument("--fp8", dest="fp8", action="store_true", default=None, help="Enable Hopper FP8 decoder (default ON on SM90; auto-disabled if SM<9.0)")
+    ap.add_argument("--no-fp8", dest="fp8", action="store_false", help="Disable Hopper FP8 decoder (use pure BF16 HopperFastAtlasLarge)")
     ap.add_argument("--keep-embed-aff", action="store_true")
     ap.add_argument("--z-shard-id", type=int, default=0, help="Internal: Z-shard index for Dual-GH200 peer worker")
     ap.add_argument("--z-num-shards", type=int, default=1, help="Internal: total Z-shards for Dual-GH200 peer worker")
@@ -962,8 +965,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.studio_fetch_workers = prof.studio_fetch_workers
     if args.studio_shards_per_gpu is None:
         args.studio_shards_per_gpu = prof.studio_shards_per_gpu
-    # Enforce portable fallback: never request Hopper FP8 on non-SM90 profiles
-    if args.fp8 and not prof.use_fp8_capable:
+    # Auto-enable verified Hopper FP8 decoder on SM90 (both Slab A & B PASS),
+    # and enforce portable fallback (never request FP8 on non-SM90 profiles)
+    if args.fp8 is None:
+        args.fp8 = bool(prof.use_fp8_capable)
+    elif args.fp8 and not prof.use_fp8_capable:
         args.fp8 = False
 
     # Stage 0A: Auto-detect scroll Zarr metadata, papyrus bbox, umbilicus, and seed surfaces

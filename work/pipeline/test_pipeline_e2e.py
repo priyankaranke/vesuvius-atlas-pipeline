@@ -135,7 +135,7 @@ class TestPipelineE2E(unittest.TestCase):
             plan_gh = json.loads((run_gh / "e2e_plan.json").read_text(encoding="utf-8"))
             self.assertEqual(plan_gh["hw_profile"]["name"], "gh200")
             self.assertTrue(plan_gh["effective_params"]["fp8"])
-            self.assertEqual(plan_gh["effective_params"]["infer_batch_size"], 24)
+            self.assertEqual(plan_gh["effective_params"]["infer_batch_size"], 16)
             self.assertEqual(plan_gh["effective_params"]["stream_jobs"], 8)
             self.assertEqual(plan_gh["effective_params"]["stream_max_cpu_threads"], 64)
             self.assertFalse(plan_gh["effective_params"]["keep_stage1_zarr"])

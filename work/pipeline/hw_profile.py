@@ -231,7 +231,7 @@ def select_machine_profile(
             train_grad_accum=2,
             train_num_workers=min(28, max(2, cores // 2)),
             train_ram_cache=(hw.ram_gib >= 160.0),
-            infer_batch_size=24,
+            infer_batch_size=16,
             infer_compile_mode="max-autotune-no-cudagraphs",
             infer_fetch_workers=32,
             # Optimal 64-core Grace sweet spot (8 cube workers x 8 OpenMP threads = 64 threads; 7.1x faster!)

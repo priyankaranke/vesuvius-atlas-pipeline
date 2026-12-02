@@ -34,7 +34,7 @@ class TestHardwareProfile(unittest.TestCase):
         self.assertTrue(prof.use_fp8_capable)
         self.assertTrue(prof.use_shm_streaming)
         self.assertFalse(prof.train_grad_ckpt)
-        self.assertEqual(prof.infer_batch_size, 24)
+        self.assertEqual(prof.infer_batch_size, 16)
         self.assertEqual(prof.studio_batch_size, 80)
         self.assertEqual(prof.studio_shards_per_gpu, 3)
         self.assertEqual(prof.stream_jobs, 8)
