@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T14:21:00Z",
+  "updated_utc": "2026-12-02T14:54:30Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -369,6 +369,40 @@
       "miss_hit_2to3_pts_below_min4_pct": 0.61,
       "miss_band_thr_035_pct": 0.06,
       "key_finding": "59% of misses are pts outside +-16vx face slab (need half_width_l0=32), 32% are pts outside single canonical 128-tile box (check tangential neighbors), 8% are 2-3 pts below min_valid_pts=4."
+    }
+  },
+  "live_dual_gh200_e2e_proof": {
+    "status": "awaiting_verifier_signoff",
+    "run_dir": "runs/e2e_dual_gh200_slabA_proof",
+    "target": "PHerc0211 Locked Slab A (160 cubes, 600 sheets, zero disk stage1.zarr, lossless studio-stride 64)",
+    "hosts": ["172.26.134.208 (Host A)", "172.26.135.221 (Host B)"],
+    "total_wall_sec": 1090.6,
+    "total_wall_min": 18.18,
+    "stages_sec": {
+      "stage1_plus_1b_dual_gh200": 372.67,
+      "stage1_vpc_merge_included": 13.84,
+      "stitch_raccords_pass1": 6.44,
+      "score_seams_embed": 56.13,
+      "stitch_raccords_pass2": 1.16,
+      "export_and_render_zerodisk": 19.89,
+      "verify_tifxyz": 0.26,
+      "studio_infer_dual_gh200_6shard_600sheets": 634.2,
+      "stage4_dashboard_autodiscovery": 0.5,
+      "stage5_archive_tar_zst": 1.44
+    },
+    "dual_gh200_studio_balance_pct": 99.0,
+    "parity": {
+      "studio_ink_top50_mm2": 4963.98,
+      "studio_ink_top50_ref_mm2": 4963.40,
+      "studio_ink_top50_diff_pct": 0.012,
+      "top1_cm2": 10.72,
+      "top1_ref_cm2": 10.48,
+      "frags_per_cube": 452.9,
+      "frags_per_cube_ref": 454.0,
+      "verify_tifxyz_pass_pct": 100.0,
+      "inline_clarity_count": 600,
+      "inline_thumbs_count": 600,
+      "archive_size_mb": 584
     }
   }
 }

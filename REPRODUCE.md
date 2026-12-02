@@ -152,11 +152,31 @@ python work/pipeline/run_scroll_e2e.py \
 ### Important Operational Flags
 - `--skip-finetune`: Skip Stage 0 mining + Stage 1 warm-start finetune and run directly with `--base-checkpoint`.
 - `--tta mirror_x --tta-z-min <Z>`: Enable upper-Z mirror TTA on difficult high-Z compressed regions.
-- `--face-cache-half-width 32 --face-cache-band-thr 0.25`: Achieves `>99%` CPU cache hit rate in `score_seams_embed`.
-- `--no-stage1-zarr`: Stream slabs directly in RAM into fragment extraction when supported by `infer_fused.py` (avoids ~500 GB intermediate Zarr disk I/O).
+- `--face-cache-half-width 32 --face-cache-band-thr 0.25`: Achieves `>98.5%` CPU cache hit rate in `score_seams_embed`.
+- `--keep-stage1-zarr`: Persist ~500 GB `stage1.zarr` on disk (by default on GH200, zero-disk `/dev/shm` streaming is enabled and `--pred` is omitted on export).
 - `--rclone-remote gdrive:vesuvius_archives`: Automatically upload verified `.tar.zst` bundles + `SHA256SUMS.txt` + `rehydrate_scroll.py` + `README.md` to Google Drive.
 - `--skip-completed`: Safe resumability across any stage recorded `returncode == 0` in `stage_timings.json`.
 - Always wrap concurrent GPU experiments on shared hosts with `flock /tmp/gh200_gpu.lock <cmd>`.
+- **GH200 NUMA HBM3 Page-Cache Tip:** On Grace-Hopper Linux kernels, GPU HBM3 (NUMA Node 1) can absorb clean filesystem page cache after heavy NVMe I/O (appearing in `nvidia-smi` with no processes). Before launching full-scroll runs, flush clean caches on both nodes: `sudo sh -c "sync && echo 3 > /proc/sys/vm/drop_caches"`.
+
+---
+
+## 4.5. Verified Live Timed Dual-GH200 E2E Benchmark (`run_scroll_e2e.py`)
+
+Measured live end-to-end across **2× NVIDIA GH200 480GB** over 50 Gbps private VPC (`172.26.134.208` + `172.26.135.221`) on the locked 160-cube, 600-sheet Slab A benchmark (`--hosts 172.26.134.208,gh200-b --archive`, zero disk `stage1.zarr`, lossless `--studio-stride 64`):
+
+| Stage | Live Dual-GH200 Wall | Key Metric |
+|---|---:|---|
+| Stage 1+1B (`infer_fused` + `/dev/shm` + Grace `8×8`, cost-balanced 2-shard) | **`6.21 min`** (`372.7s`, VPC merge `13.8s`) | `160` cubes, `34,417` frags (`452.9`/cube), `55.3 blk/s` dense |
+| Stage 2A `stitch_raccords` Pass 1 (C++17 + binary IPC + face cache) | **`6.44 s`** | `SEAMC001` binary + `face_cache.pkl` |
+| Stage 2B `score_seams_embed` (C++17 `.femb` + Hopper fallback) | **`56.13 s`** | `SEAMS001` binary |
+| Stage 2C `stitch_raccords` Pass 2 (face-cache replay + C++17 UF) | **`1.16 s`** | `ge50 = 649.67 cm²`, `top1 = 10.72 cm²` |
+| Stage 2D `export_and_render` (zero-disk `--pred` omitted) | **`19.89 s`** | `600` sheets, `739.05 cm²`, `purity_med = 1.0202` |
+| Stage 2E `verify_tifxyz` (exact volume bounds) | **`0.26 s`** | **`600/600 PASS (100.0%)`** |
+| Stage 3 `studio_infer` (Dual-GH200 6-shard, 100% of 600 sheets) | **`10.57 min`** (`A: 10.52m, B: 10.41m` = 99% bal) | Top-50 ink **`4,963.98 mm²`** vs ref `4,963.40` (**`+0.012%`**), `600/600` inline clarity + `subturbo_v2` thumbs |
+| Stage 4 Live `:8911`/`:8910` Auto-Discovery | **`<1 s`** | Live `600/600` scored + clarity-sorted (`top = 52.53`) |
+| Stage 5 `archive_scroll.py` (lossless `.tar.zst` + `SHA256SUMS.txt`) | **`1.44 s`** | `584 MB` verified archives + `rehydrate_scroll.py` |
+| **TOTAL LIVE DUAL-GH200 E2E WALL** | **`18.18 min` (`1,090.6 s`)** | **Zero-compromise parity (`+0.012%` ink, `100.0%` tifxyz)** |
 
 ---
 

@@ -3,7 +3,7 @@
 > **Single Source of Truth** maintained by `@trace-profiler`.  
 > Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
 
-Last updated: `2026-12-02 14:21 UTC`
+Last updated: `2026-12-02 14:54 UTC`
 
 ---
 
@@ -107,3 +107,25 @@ Last updated: `2026-12-02 14:21 UTC`
 - `MISS: pts_outside_128_tile_box`: **`2.45%`** (32% of misses — fix: check tangential neighbor tiles in shard)
 - `MISS: hit_2to3_pts_below_min4`: **`0.61%`** (8% of misses — fix: `min_valid_pts=2` matching GPU fallback)
 - `MISS: pts_dropped_by_band_thr_0.35`: **`0.06%`**
+
+---
+
+## 5. Live Timed Dual-GH200 E2E Proof (`PHerc0211` Locked Slab A — All 7 Stages)
+
+Executed live across **Host A (`172.26.134.208`) + Host B (`172.26.135.221`)** via `work/pipeline/run_scroll_e2e.py --hosts 172.26.134.208,gh200-b --archive` (`160` cubes, `600` exported sheets, zero disk `stage1.zarr`, lossless `--studio-stride 64`, `50 Gbps` private VPC):
+
+| Stage | Live Dual-GH200 Wall | Notes |
+|---|---:|---|
+| `stage1_plus_1b_dual_gh200` | **`6.21 min`** (`372.67s`) | Cost-balanced 2-shard + `/dev/shm` + Grace `8x8` + `--fp8-decoder` (`55.3 blk/s` dense; VPC merge `13.84s`) |
+| `stitch_raccords_pass1` | **`6.44 s`** | C++17 + `SEAMC001` binary + `face_cache.pkl` |
+| `score_seams_embed` | **`56.13 s`** | C++17 `.femb` + Hopper fallback + `SEAMS001` |
+| `stitch_raccords` Pass 2 | **`1.16 s`** | Face-cache replay + C++17 UF |
+| `export_and_render` (zero-disk) | **`19.89 s`** | `--pred` omitted (`600` sheets, `8.77M` verts) |
+| `verify_tifxyz` | **`0.26 s`** | **`600/600 PASS` (`100.0%`)** |
+| `studio_infer` (6-shard, ALL 600) | **`10.57 min`** (`634.2s`) | `Host A 10.52m` vs `Host B 10.41m` (**`99.0%` balance**); `600/600` inline clarity & `subturbo_v2` WebP |
+| `stage4` live `:8911` discovery | **`<1 s`** | Auto-discovered `600/600` clarity + thumbs (`top_text_clarity=52.53`) |
+| `stage5_archive` (`.tar.zst`) | **`1.44 s`** | `584 MB` lossless archive + `SHA256SUMS.txt` + `rehydrate_scroll.py` |
+| **TOTAL LIVE E2E WALL** | **`18.18 min` (`1,090.6s`)** | **`studio_ink_top50 = 4,963.98` vs `4,963.40 mm²` (`+0.012%`)**, `top1 = 10.72` vs `10.48 cm²` (`+2.29%`), `frags/cube = 452.9` vs `454` (`-0.2%`) |
+
+*(GH200 Ops Note: On Grace-Hopper Linux kernels, NUMA Node 1 HBM3 can absorb clean page cache — flush `sudo sh -c "sync && echo 3 > /proc/sys/vm/drop_caches"` before GPU runs to guarantee full `96.8+ GiB` VRAM headroom.)*
+
