@@ -851,7 +851,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     # Stage 0 & Stage 1 finetune
     ap.add_argument("--skip-finetune", action="store_true", help="Skip Stage 0 mining & Stage 1 warm-start finetune")
     ap.add_argument("--base-checkpoint", default=str(_CODE_ROOT / "runs/atlas_large_v2/atlas_large_v2_ema.pt"))
-    ap.add_argument("--finetune-steps", type=int, default=800, help="Warm-start finetune steps (when finetuning)")
+    ap.add_argument("--finetune-steps", type=int, default=None, help="Warm-start unfrozen finetune steps (default: 1400 on 2x DDP, 1000 on 1x GPU)")
 
     # Stage 1+1B inference & extraction (None defaults auto-filled from hw_profile)
     ap.add_argument("--slab-z", type=int, default=1280)
@@ -1043,21 +1043,75 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _run_cmd_logged(root, timings_path, timings, "stage0_mine_pool", mine_cmd, cpu_env, use_gpu=False)
 
         train_script = _CODE_ROOT / "atlas_large" / "train.py"
+        ddp_launcher = _CODE_ROOT / "atlas_large" / "launch_ddp.py"
         ft_dir = root / "finetune"
-        ft_ckpt = ft_dir / f"atlas_large_{cfg['scroll'].lower()}_ema.pt"
+        ckpt_fname = f"atlas_large_{cfg['scroll'].lower()}_ema.pt"
+        ft_ckpt = ft_dir / ckpt_fname
         if train_script.is_file() and pool_dir.is_dir() and should_run("stage1_finetune"):
-            ft_cmd = [
-                py, str(train_script),
-                "--init-from", str(args.base_checkpoint),
-                "--out-dir", str(ft_dir),
-                "--max-steps", str(args.finetune_steps),
+            use_ddp = bool(peer_host and ddp_launcher.is_file())
+            n_steps = int(args.finetune_steps) if args.finetune_steps is not None else (1400 if use_ddp else 1000)
+            train_hw = prof.name if prof.name in ("gh200", "h100") else "portable"
+
+            # Build balanced multi-scroll + target-scroll training mix (no catastrophic forgetting)
+            source_specs = [f"{pool_dir}:0.45:1.0"]
+            for rel_anchor, prob, sw in (
+                ("atlas_large_windows/train", 0.25, 1.0),
+                ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
+                ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
+            ):
+                ap_dir = Path(args.datasets_root) / rel_anchor
+                if ap_dir.is_dir():
+                    source_specs.append(f"{ap_dir}:{prob}:{sw}")
+
+            train_args = [
+                "--out", str(ft_dir),
+                "--resume", str(args.base_checkpoint),
+                "--checkpoint-name", ckpt_fname,
+                "--no-holdout",
+                "--frozen-steps", "0",
+                "--unfrozen-steps", str(n_steps),
                 "--batch-size", str(prof.train_batch_size),
-                "--grad-accum", str(prof.train_grad_accum),
-                "--num-workers", str(prof.train_num_workers),
-                "--source-dir", f"{pool_dir}:0.45:1.0",
+                "--accum", "1" if use_ddp else str(prof.train_grad_accum),
+                "--workers", str(prof.train_num_workers),
             ]
-            if not prof.train_grad_ckpt and _supports_flag(py, train_script, "--no-grad-ckpt"):
-                ft_cmd.append("--no-grad-ckpt")
+            for sp in source_specs:
+                train_args += ["--source-dir", sp]
+            if (Path(args.datasets_root) / "atlas_large_windows").is_dir():
+                train_args += ["--data-dir", str(Path(args.datasets_root) / "atlas_large_windows")]
+            if (_CODE_ROOT / "v2_synth" / "deformations.py").is_file():
+                train_args += [
+                    "--synth-deform-module", "v2_synth.deformations:v2_synth_deform_hard",
+                    "--ct-appearance-module", "v2_synth.deformations:v2_ct_appearance",
+                ]
+            if _supports_flag(py, train_script, "--hw-profile"):
+                train_args += ["--hw-profile", train_hw]
+            elif not prof.train_grad_ckpt and _supports_flag(py, train_script, "--no-grad-ckpt"):
+                train_args.append("--no-grad-ckpt")
+            if _supports_flag(py, train_script, "--polish-tail-frac"):
+                train_args += [
+                    "--polish-tail-frac", "0.20",
+                    "--polish-p-synth", "0.25",
+                    "--polish-p-ct-appear", "0.20",
+                    "--polish-ema-decay", "0.99",
+                ]
+            if _supports_flag(py, train_script, "--eval-primary-only-mid"):
+                train_args.append("--eval-primary-only-mid")
+
+            if use_ddp:
+                master_ip = hosts[0]
+                ft_cmd = [
+                    py, str(ddp_launcher),
+                    "--hosts", f"local,{peer_host}",
+                    "--master-addr", master_ip,
+                    "--repo-dir", str(_CODE_ROOT),
+                    "--python-bin", py,
+                    "--inductor-cache", str(args.inductor_cache),
+                    "--sync-dir", str(pool_dir),
+                    "--",
+                    *train_args,
+                ]
+            else:
+                ft_cmd = [py, str(train_script), *train_args]
             _run_cmd_logged(root, timings_path, timings, "stage1_finetune", ft_cmd, gpu_env, use_gpu=True)
         if ft_ckpt.is_file():
             active_ckpt = str(ft_ckpt)
