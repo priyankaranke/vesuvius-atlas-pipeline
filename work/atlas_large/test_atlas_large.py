@@ -520,6 +520,75 @@ def test_exclude_val_dir_filter_and_v2_1545_preset():
             assert "SPATIAL LEAKAGE" in str(e)
 
 
+def test_bf16_master_adamw_foreach_ema_and_97split_parity():
+    try:
+        from atlas_large.train import BF16MasterAdamW, _foreach_ema_update
+    except ImportError:
+        from work.atlas_large.train import BF16MasterAdamW, _foreach_ema_update
+
+    torch.manual_seed(0)
+    cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=8, embed_hidden=16, use_dummy_backbone=True)
+    m = AtlasLarge(cfg, backbone_mode="all").eval()
+    ct = torch.randint(0, 255, (2, 32, 32, 32), dtype=torch.uint8)
+    # Direct ResBlock3d 97=96+1 algebraic split parity (< 1e-5) + full model parity
+    xb = torch.randn(1, 2 * cfg.widths[3] + 1, 16, 16, 16)
+    with torch.no_grad():
+        yb_split = m.decoder.block0a(xb)
+        o_split = m.forward_fused(ct)
+        m.decoder.block0a.split_in_channels = None
+        yb_full = m.decoder.block0a(xb)
+        o_full = m.forward_fused(ct)
+    assert (yb_split - yb_full).abs().max().item() < 1e-5, f"block0a split mismatch: {(yb_split - yb_full).abs().max().item()}"
+    assert (o_split[0] - o_full[0]).abs().max().item() < 1e-5, "band split mismatch"
+    assert (o_split[2] - o_full[2]).abs().max().item() < 1e-5, "embed split mismatch"
+    assert (o_split[1] - o_full[1]).abs().max().item() < 1e-3, "normal split mismatch"
+    m.decoder.block0a.split_in_channels = 2 * cfg.widths[3]
+
+    # Verify BF16MasterAdamW + _foreach_ema_update on CPU BF16 dummy model
+    m_bf16 = AtlasLarge(cfg, backbone_mode="all").to(dtype=torch.bfloat16)
+    m_bf16.set_backbone_trainable("all")
+    ema = {k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone() for k, v in m_bf16.state_dict().items()}
+    pg = m_bf16.build_param_groups(lr_decoder=1e-3, lr_backbone=1e-4)
+    opt = BF16MasterAdamW(pg, fused=False)
+    m_bf16.train()
+    opt.zero_grad()
+    out = m_bf16.forward_train(ct)
+    loss = out["band"].mean() + out["normal"].mean() + out["embed"].mean() + out["surface"].mean()
+    loss.backward()
+    before_w = opt.master_params[0].detach().clone()
+    opt.step_with_clip(max_norm=1.0)
+    assert not torch.allclose(before_w, opt.master_params[0]), "BF16MasterAdamW did not update master params"
+    _foreach_ema_update(ema, m_bf16.state_dict(), decay=0.9)
+    assert ema["decoder.band_head.0.weight"].dtype == torch.float32
+
+    # Verify hardware auto-detection profile & portable fallback
+    try:
+        from atlas_large.train import detect_hardware_profile
+    except ImportError:
+        from work.atlas_large.train import detect_hardware_profile
+    p_cpu = detect_hardware_profile(torch.device("cpu"), requested="auto")
+    assert p_cpu["tier"] == "portable" and not p_cpu["recommend_bf16_master"]
+    p_gh = detect_hardware_profile(torch.device("cpu"), requested="gh200")
+    assert p_gh["tier"] == "gh200" and p_gh["recommend_bf16_master"] and p_gh["max_unckpt_bs"] == 8
+    p_h100 = detect_hardware_profile(torch.device("cpu"), requested="h100")
+    assert p_h100["tier"] == "h100" and p_h100["max_unckpt_bs"] == 6
+
+    # Verify hopper_train_kernels portable fallback on CPU (and Triton SM90 parity when on Hopper GPU)
+    try:
+        from atlas_large.hopper_train_kernels import enable_hopper_ndhwc_decoder, triton_group_norm_silu
+    except ImportError:
+        from work.atlas_large.hopper_train_kernels import enable_hopper_ndhwc_decoder, triton_group_norm_silu
+    gn_cpu = torch.nn.GroupNorm(4, 16)
+    xc = torch.randn(1, 16, 8, 8, 8, requires_grad=True)
+    skc = torch.randn(1, 16, 8, 8, 8, requires_grad=True)
+    yc = triton_group_norm_silu(xc, gn_cpu, skip=skc, apply_silu=True, c_out=32)
+    assert yc.shape == (1, 32, 8, 8, 8)
+    yc_ref = torch.nn.functional.silu(gn_cpu(xc) + skc)
+    assert torch.allclose(yc[:, :16], yc_ref, atol=1e-5)
+    assert (yc[:, 16:] == 0).all()
+    assert enable_hopper_ndhwc_decoder(m) is False  # CPU cleanly falls back to False
+
+
 if __name__ == "__main__":
     test_zero_leakage_holdout()
     print("[PASS] test_zero_leakage_holdout")
@@ -537,4 +606,6 @@ if __name__ == "__main__":
     print("[PASS] test_v2_multi_source_synth_hook_and_warmstart")
     test_exclude_val_dir_filter_and_v2_1545_preset()
     print("[PASS] test_exclude_val_dir_filter_and_v2_1545_preset")
-    print("ALL ATLAS-LARGE V2 UNIT TESTS PASSED (8/8)!")
+    test_bf16_master_adamw_foreach_ema_and_97split_parity()
+    print("[PASS] test_bf16_master_adamw_foreach_ema_and_97split_parity")
+    print("ALL ATLAS-LARGE V2 UNIT TESTS PASSED (9/9)!")

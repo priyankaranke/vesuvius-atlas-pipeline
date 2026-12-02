@@ -21,11 +21,13 @@ def discriminative_loss(
     reg_weight: float = 0.001,
     sample_weights: Optional[torch.Tensor] = None,
     eps: float = 1e-6,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
+    return_tensors: bool = False,
+) -> Tuple[torch.Tensor, Dict[str, float | torch.Tensor]]:
     """De Brabandere (2017) discriminative sheet-instance loss with 3x hard adjacent-sheet weighting.
 
     Exact match to `stage1b_embed/model_embed.py` so embeddings remain 100% compatible with
     `compute_13dir_affinities(sigma=1.0)` and Track C `v3.1`. Safely handles `K == 0` and `K == 1`.
+    Vectorized GPU `index_add_` implementation avoids per-sheet `.item()` and `.cpu()` syncs.
     """
     embeddings = embeddings.float()
     bsz, dim = embeddings.shape[0], embeddings.shape[1]
@@ -41,29 +43,32 @@ def discriminative_loss(
         sw = sample_weights[b] if sample_weights is not None else embeddings.new_ones(())
         emb = embeddings[b].reshape(dim, -1)  # (D, N)
         lbl = inst_ids[b].reshape(-1)
-        valid_lbl = lbl[(lbl > 0) & (lbl < IGNORE_INST_ID)]
-        if valid_lbl.numel() == 0:
+        valid_mask = (lbl > 0) & (lbl < IGNORE_INST_ID)
+        v_lbl = lbl[valid_mask].long()
+        if v_lbl.numel() == 0:
             continue
-        uniq = torch.unique(valid_lbl)
-        k_num = int(uniq.numel())
+        uniq, inv = torch.unique(v_lbl, sorted=True, return_inverse=True)
+        k_num = int(uniq.shape[0])
         if k_num == 0:
             continue
 
-        means = []
-        var_terms = []
-        id_to_idx: Dict[int, int] = {}
-        for idx, sid_t in enumerate(uniq):
-            sid = int(sid_t.item())
-            id_to_idx[sid] = idx
-            pts = emb[:, lbl == sid_t]
-            mu = pts.mean(dim=1)
-            means.append(mu)
-            d_i = torch.sqrt(((pts - mu[:, None]) ** 2).sum(dim=0) + eps)
-            var_terms.append(F.relu(d_i - delta_v).pow(2).mean())
+        v_emb = emb[:, valid_mask].transpose(0, 1)  # (M, D)
+        ones = torch.ones((v_emb.shape[0],), device=device, dtype=torch.float32)
+        counts = torch.zeros((k_num,), device=device, dtype=torch.float32)
+        counts.index_add_(0, inv, ones)
+        sums = torch.zeros((k_num, dim), device=device, dtype=torch.float32)
+        sums.index_add_(0, inv, v_emb)
+        mu_mat = sums / counts[:, None].clamp_min(1.0)  # (K, D)
 
-        mu_mat = torch.stack(means, dim=0)  # (K, D)
-        total_var = total_var + sw * torch.stack(var_terms).mean()
-        total_reg = total_reg + sw * torch.sqrt((mu_mat ** 2).sum(dim=1) + eps).mean()
+        diff_v = v_emb - mu_mat[inv]
+        d_i = torch.sqrt((diff_v * diff_v).sum(dim=1) + eps)
+        hinge_v = F.relu(d_i - delta_v).pow(2)
+        var_sums = torch.zeros((k_num,), device=device, dtype=torch.float32)
+        var_sums.index_add_(0, inv, hinge_v)
+        var_means = var_sums / counts.clamp_min(1.0)
+
+        total_var = total_var + sw * var_means.mean()
+        total_reg = total_reg + sw * torch.sqrt((mu_mat * mu_mat).sum(dim=1) + eps).mean()
         var_w_sum = var_w_sum + sw
 
         if k_num >= 2:
@@ -72,23 +77,20 @@ def discriminative_loss(
             pair_dist = torch.sqrt((diff[iu, ju] ** 2).sum(dim=1) + eps)
             hinge = F.relu(2.0 * delta_d - pair_dist).pow(2)
 
-            weights = torch.ones_like(hinge)
             adj = adj_pairs_batch[b]
             if adj is not None and len(adj) > 0:
-                adj_np = adj.cpu().numpy() if isinstance(adj, torch.Tensor) else np.asarray(adj)
-                adj_set = set()
-                for a_id, b_id in adj_np:
-                    ia = id_to_idx.get(int(a_id))
-                    ib = id_to_idx.get(int(b_id))
-                    if ia is not None and ib is not None and ia != ib:
-                        adj_set.add((min(ia, ib), max(ia, ib)))
-                if adj_set:
-                    w_np = np.ones(len(iu), dtype=np.float32)
-                    iu_np, ju_np = iu.cpu().numpy(), ju.cpu().numpy()
-                    for p_idx in range(len(iu_np)):
-                        if (int(iu_np[p_idx]), int(ju_np[p_idx])) in adj_set:
-                            w_np[p_idx] = adj_weight
-                    weights = torch.from_numpy(w_np).to(device)
+                if isinstance(adj, torch.Tensor):
+                    adj_t = adj.to(device=device, dtype=torch.long, non_blocking=True)
+                else:
+                    adj_t = torch.as_tensor(np.asarray(adj, dtype=np.int64), device=device)
+                adj_mat = torch.ones((256, 256), device=device, dtype=torch.float32)
+                a_ids = adj_t[:, 0].clamp(0, 255)
+                b_ids = adj_t[:, 1].clamp(0, 255)
+                adj_mat[a_ids, b_ids] = float(adj_weight)
+                adj_mat[b_ids, a_ids] = float(adj_weight)
+                weights = adj_mat[uniq[iu], uniq[ju]]
+            else:
+                weights = torch.ones_like(hinge)
 
             total_dist = total_dist + sw * ((hinge * weights).sum() / weights.sum().clamp_min(1.0))
             dist_w_sum = dist_w_sum + sw
@@ -97,6 +99,12 @@ def discriminative_loss(
     l_dist = total_dist / dist_w_sum.clamp_min(1e-6)
     l_reg = total_reg / var_w_sum.clamp_min(1e-6)
     loss = l_var + l_dist + reg_weight * l_reg
+    if return_tensors:
+        return loss, {
+            "l_embed": loss.detach(),
+            "l_var": l_var.detach(),
+            "l_dist": l_dist.detach(),
+        }
     return loss, {
         "l_embed": float(loss.detach().item()),
         "l_var": float(l_var.detach().item()),
@@ -123,7 +131,8 @@ def atlas_large_loss(
     surface_weight: float = 0.25,
     normal_weight: float = 0.50,
     embed_weight: float = 0.25,
-) -> Tuple[torch.Tensor, Dict[str, float]]:
+    return_tensors: bool = False,
+) -> Tuple[torch.Tensor, Dict[str, float | torch.Tensor]]:
     """Compute joint band + surface + normal + 2-vx discriminative loss with ignore_mask & hard-bend weighting."""
     device = outputs["band"].device
     band_logits = outputs["band"][:, 0].float()
@@ -183,25 +192,33 @@ def atlas_large_loss(
         F.binary_cross_entropy_with_logits(surface_logits, surface, reduction="none") * w_surf
     ).sum() / w_surf.sum().clamp(min=1.0)
 
-    # Sign-invariant surface normal loss with hard-bend upweighting
+    # Sign-invariant surface normal loss with hard-bend upweighting (branchless, zero GPU->CPU sync!)
     normal_gt = normal_i8.float() / 127.0
     known = (normal_gt ** 2).sum(dim=1) > 0.25
     if ignore_mask_u8 is not None:
         known = known & (~(ignore_mask_u8 > 0))
-    if bool(known.any().item()):
-        cos_abs = (normal_pred * normal_gt).sum(dim=1).abs().clamp(0.0, 1.0)
-        n_err = 0.5 * (1.0 - cos_abs)
-        nw = (bend_mult * sw_vox)[known]
-        l_normal = (n_err[known] * nw).sum() / nw.sum().clamp(min=1.0)
-    else:
-        l_normal = band_logits.new_zeros(())
+    cos_abs = (normal_pred * normal_gt).sum(dim=1).abs().clamp(0.0, 1.0)
+    n_err = 0.5 * (1.0 - cos_abs)
+    nw = bend_mult * sw_vox * known.float()
+    l_normal = (n_err * nw).sum() / nw.sum().clamp(min=1.0)
 
     # Joint 2-vx discriminative sheet-instance embedding loss
     l_embed, emb_stats = discriminative_loss(
-        embed_2vx, inst_eff, adj_pairs_batch, sample_weights=sw_b
+        embed_2vx, inst_eff, adj_pairs_batch, sample_weights=sw_b, return_tensors=return_tensors
     )
 
     total = l_band + surface_weight * l_surface + normal_weight * l_normal + embed_weight * l_embed
+    if return_tensors:
+        stats: Dict[str, float | torch.Tensor] = {
+            "loss": total.detach(),
+            "l_band": l_band.detach(),
+            "l_bce": l_bce.detach(),
+            "l_dice": l_dice.detach(),
+            "l_surface": l_surface.detach(),
+            "l_normal": l_normal.detach(),
+            **emb_stats,
+        }
+        return total, stats
     stats = {
         "loss": float(total.detach().item()),
         "l_band": float(l_band.detach().item()),

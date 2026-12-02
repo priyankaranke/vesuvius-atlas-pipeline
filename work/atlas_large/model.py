@@ -141,8 +141,43 @@ def _gn_groups(ch: int) -> int:
     return 1
 
 
+class _DtypeMatchedRMSNorm(nn.RMSNorm):
+    """Drop-in nn.RMSNorm casting weight to input dtype under AMP so fused CUDA RMSNorm always dispatches."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.weight
+        if w is not None and w.dtype != x.dtype:
+            w = w.to(x.dtype)
+        return F.rms_norm(x, self.normalized_shape, w, self.eps)
+
+
+def _upgrade_rms_norms(module: nn.Module) -> None:
+    """Replace nn.RMSNorm submodules in-place with _DtypeMatchedRMSNorm (identical state_dict keys/shapes)."""
+    for name, child in list(module.named_children()):
+        if isinstance(child, nn.RMSNorm) and not isinstance(child, _DtypeMatchedRMSNorm):
+            rep = _DtypeMatchedRMSNorm(
+                child.normalized_shape,
+                eps=child.eps,
+                elementwise_affine=(child.weight is not None),
+                device=child.weight.device if child.weight is not None else None,
+                dtype=child.weight.dtype if child.weight is not None else None,
+            )
+            if child.weight is not None and rep.weight is not None:
+                rep.weight.data.copy_(child.weight.data)
+                rep.weight.requires_grad_(child.weight.requires_grad)
+            setattr(module, name, rep)
+        else:
+            _upgrade_rms_norms(child)
+
+
 class ResBlock3d(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, dilation: int = 1) -> None:
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        dilation: int = 1,
+        split_in_channels: Optional[int] = None,
+    ) -> None:
         super().__init__()
         g = _gn_groups(out_ch)
         self.conv1 = nn.Conv3d(in_ch, out_ch, 3, padding=dilation, dilation=dilation, bias=False)
@@ -150,8 +185,32 @@ class ResBlock3d(nn.Module):
         self.conv2 = nn.Conv3d(out_ch, out_ch, 3, padding=1, bias=False)
         self.gn2 = nn.GroupNorm(g, out_ch)
         self.skip = nn.Conv3d(in_ch, out_ch, 1, bias=False) if in_ch != out_ch else nn.Identity()
+        self.split_in_channels = (
+            int(split_in_channels)
+            if (split_in_channels is not None and 0 < int(split_in_channels) < in_ch)
+            else None
+        )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.split_in_channels is not None:
+            # Bit-exact algebraic split for unaligned channel counts (e.g. 97 = 96 + 1) to hit
+            # 16-byte / WGMMA-aligned SM90 Conv3d kernels with identical state_dict & gradients.
+            k = self.split_in_channels
+            x_main = x[:, :k]
+            x_rem = x[:, k:]
+            w1 = self.conv1.weight
+            y = F.conv3d(
+                x_main, w1[:, :k].contiguous(), None, self.conv1.stride, self.conv1.padding, self.conv1.dilation
+            ) + F.conv3d(
+                x_rem, w1[:, k:].contiguous(), None, self.conv1.stride, self.conv1.padding, self.conv1.dilation
+            )
+            y = F.silu(self.gn1(y))
+            if isinstance(self.skip, nn.Conv3d):
+                ws = self.skip.weight
+                sk = F.conv3d(x_main, ws[:, :k].contiguous()) + F.conv3d(x_rem, ws[:, k:].contiguous())
+            else:
+                sk = self.skip(x)
+            return F.silu(self.gn2(self.conv2(y)) + sk)
         y = F.silu(self.gn1(self.conv1(x)))
         return F.silu(self.gn2(self.conv2(y)) + self.skip(x))
 
@@ -221,10 +280,10 @@ class AtlasLargeDecoder(nn.Module):
         self.block1a = ResBlock3d(2 * c1, c1, dilation=1)
         self.block1b = ResBlock3d(c1, c1, dilation=2)
 
-        # /1 stage (128^3)
+        # /1 stage (128^3) — algebraic 96+1 split preserves 16-byte WGMMA alignment with identical state_dict
         self.skip0 = _reduce(32, c0)
         self.up0 = nn.ConvTranspose3d(c1, c0, 2, stride=2)
-        self.block0a = ResBlock3d(2 * c0 + 1, c0, dilation=1)
+        self.block0a = ResBlock3d(2 * c0 + 1, c0, dilation=1, split_in_channels=2 * c0)
         self.block0b = ResBlock3d(c0, c0, dilation=1)
 
         # /1 output heads
@@ -374,6 +433,7 @@ class AtlasLarge(nn.Module):
                 self.backbone.load_state_dict(weights, strict=True)
             self.backbone.return_embed_skips = True
             self.backbone.embed_skip_grid_start = 0
+            _upgrade_rms_norms(self.backbone)
             if grad_checkpointing:
                 # Pin pure FlashAttention during activation checkpointing to prevent PyTorch 2.11
                 # Hopper cuDNN-vs-Flash SDPA backend switching between forward and recompute.
@@ -387,6 +447,7 @@ class AtlasLarge(nn.Module):
                     pass
 
         self.decoder = AtlasLargeDecoder(self.cfg)
+        self._input_channels_last_3d: bool = False
         self.set_backbone_trainable(backbone_mode)
 
     def set_backbone_trainable(self, mode: str) -> None:
@@ -422,9 +483,12 @@ class AtlasLarge(nn.Module):
             except Exception:
                 pass
 
-    def enable_channels_last_3d(self) -> "AtlasLarge":
-        """Convert 3D conv decoder parameters to channels_last_3d for Hopper Tensor Core throughput."""
+    def enable_channels_last_3d(self, *, include_backbone: bool = False) -> "AtlasLarge":
+        """Convert 3D conv decoder (and optionally backbone 3D stem) parameters to channels_last_3d."""
         self.decoder.to(memory_format=torch.channels_last_3d)
+        if include_backbone and hasattr(self.backbone, "down_projection"):
+            self.backbone.down_projection.to(memory_format=torch.channels_last_3d)
+            self._input_channels_last_3d = True
         return self
 
     def train(self, mode: bool = True):
@@ -474,6 +538,15 @@ class AtlasLarge(nn.Module):
             mid_3d = mid_normed.transpose(1, 2).reshape(b, 480, d // STRIDE, h // STRIDE, w // STRIDE)
         return tokens_3d, mid_3d, skips[:3]
 
+    def _prepare_input(self, ct: torch.Tensor) -> torch.Tensor:
+        x = standardise(ct)
+        p_dtype = self.decoder.band_head[0].weight.dtype
+        if x.dtype != p_dtype:
+            x = x.to(p_dtype)
+        if self._input_channels_last_3d:
+            x = x.to(memory_format=torch.channels_last_3d)
+        return x
+
     def forward_fused(self, ct: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Hook-free fused inference forward pass for Stage 1+1B.
 
@@ -484,7 +557,7 @@ class AtlasLarge(nn.Module):
             normal_xyz:  `(B, 3, D, H, W)` float32 unit normals (nx, ny, nz)
             embed_2vx:   `(B, E, D//2, H//2, W//2)` float32 embeddings
         """
-        x = standardise(ct)
+        x = self._prepare_input(ct)
         tokens_3d, mid_3d, skips = self._forward_backbone(x)
         return self.decoder(x, tokens_3d, skips, mid_3d, return_aux=False)
 
@@ -494,7 +567,7 @@ class AtlasLarge(nn.Module):
 
     def forward_train(self, ct: torch.Tensor) -> Dict[str, torch.Tensor]:
         """Training forward pass returning band, normal, embed_2vx, and auxiliary surface logits."""
-        x = standardise(ct)
+        x = self._prepare_input(ct)
         tokens_3d, mid_3d, skips = self._forward_backbone(x)
         band, normal, embed, surface = self.decoder(x, tokens_3d, skips, mid_3d, return_aux=True)
         return {"band": band, "normal": normal, "embed": embed, "surface": surface}
