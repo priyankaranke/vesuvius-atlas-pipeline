@@ -44,6 +44,7 @@ from PIL import Image, ImageDraw
 import tifffile
 
 DEFAULT_TRACK_SPECS = [
+    ("pherc1545_v2", "Full PHerc1545 Baseline v2: Continuous Scroll (AtlasLarge-v2-1545 + v3.3)", "pherc1545_v2/export"),
     ("pherc0211_v2", "Full PHerc0211 Baseline v2: Continuous Scroll (AtlasLarge-v2 + v3.3)", "pherc0211_v2/export"),
     ("pherc0211_full", "Full PHerc0211: Complete Scroll (Atlas-Large + v3.2)", "pherc0211_full/export"),
     ("pherc0211_full_v32", "Full PHerc0211: Complete Scroll (Stage 2 v3.2)", "pherc0211_full_stage2_v32/export"),

@@ -292,6 +292,196 @@ def collate_atlas(batch):
     )
 
 
+def parse_window_coords(path: Path) -> Optional[Tuple[str, int, int, int]]:
+    """Parse `(scroll, lx, ly, lz)` from `<scroll>_<lx>_<ly>_<lz>.npz`, with `.npz` fallback."""
+    parts = path.stem.rsplit("_", 3)
+    if len(parts) == 4:
+        try:
+            return parts[0], int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError:
+            pass
+    try:
+        with np.load(path, allow_pickle=False) as item:
+            if "scroll" in item and "low_xyz" in item:
+                low = item["low_xyz"]
+                return str(item["scroll"]), int(low[0]), int(low[1]), int(low[2])
+    except Exception:
+        pass
+    return None
+
+
+def build_exclusions_from_val_dirs(
+    val_dirs: Sequence[Path],
+    *,
+    guard: int = 256,
+    core_side: int = SIDE,
+) -> List[ExclusionBox]:
+    """Build exact per-window `ExclusionBox`es (plus any `split_audit.json` boxes) from held-out val dirs."""
+    boxes: List[ExclusionBox] = []
+    g = int(guard)
+    for vd in val_dirs:
+        if not vd.is_dir():
+            raise FileNotFoundError(f"--exclude-val-dir does not exist or is not a directory: {vd}")
+        vpaths = sorted(p for p in vd.glob("*.npz") if not p.name.endswith(".tmp.npz"))
+        if not vpaths:
+            raise RuntimeError(f"--exclude-val-dir contains no .npz windows: {vd}")
+        for vp in vpaths:
+            parsed = parse_window_coords(vp)
+            if parsed is None:
+                raise ValueError(f"Cannot parse scroll/low_xyz for val window {vp}; refusing silent leakage bypass!")
+            sc, lx, ly, lz = parsed
+            boxes.append(
+                ExclusionBox(
+                    scroll=sc,
+                    z0=lz,
+                    z1=lz + core_side,
+                    y0=ly,
+                    y1=ly + core_side,
+                    x0=lx,
+                    x1=lx + core_side,
+                    guard=g,
+                )
+            )
+        audit_p = vd / "split_audit.json"
+        if audit_p.is_file():
+            try:
+                aud = json.loads(audit_p.read_text(encoding="utf-8"))
+                for key in ("val_bboxes", "exclusions"):
+                    for entry in aud.get(key, []) or []:
+                        if isinstance(entry, str):
+                            ex = ExclusionBox.parse(entry)
+                            boxes.append(
+                                ExclusionBox(
+                                    scroll=ex.scroll,
+                                    z0=ex.z0,
+                                    z1=ex.z1,
+                                    y0=ex.y0,
+                                    y1=ex.y1,
+                                    x0=ex.x0,
+                                    x1=ex.x1,
+                                    guard=max(ex.guard, g),
+                                )
+                            )
+                        elif isinstance(entry, dict) and {"scroll", "z0", "z1", "y0", "y1", "x0", "x1"} <= set(entry):
+                            boxes.append(
+                                ExclusionBox(
+                                    scroll=str(entry["scroll"]),
+                                    z0=int(entry["z0"]),
+                                    z1=int(entry["z1"]),
+                                    y0=int(entry["y0"]),
+                                    y1=int(entry["y1"]),
+                                    x0=int(entry["x0"]),
+                                    x1=int(entry["x1"]),
+                                    guard=max(int(entry.get("guard", g)), g),
+                                )
+                            )
+            except Exception as exc:
+                raise RuntimeError(f"Failed parsing {audit_p}: {exc}") from exc
+    return boxes
+
+
+def filter_paths_against_exclusions(
+    paths: Sequence[Path],
+    exclusions: Sequence[ExclusionBox],
+    *,
+    src_side: int = SRC_SIDE,
+    core_side: int = SIDE,
+) -> Tuple[List[Path], List[Path]]:
+    """Filter out any window whose full `src_side^3` context overlaps any `ExclusionBox` + guard."""
+    if not exclusions:
+        return list(paths), []
+
+    halo = (src_side - core_side) // 2
+    by_scroll: Dict[str, np.ndarray] = {}
+    grouped: Dict[str, List[Tuple[int, int, int, int, int, int]]] = {}
+    for ex in exclusions:
+        g = int(ex.guard)
+        grouped.setdefault(ex.scroll, []).append(
+            (ex.x0 - g, ex.x1 + g, ex.y0 - g, ex.y1 + g, ex.z0 - g, ex.z1 + g)
+        )
+    for sc, rows in grouped.items():
+        by_scroll[sc] = np.asarray(rows, dtype=np.int64)  # (M, 6): x0, x1, y0, y1, z0, z1
+
+    kept: List[Path] = []
+    excluded: List[Path] = []
+    for p in paths:
+        parts = p.stem.rsplit("_", 3)
+        parsed = None
+        if len(parts) == 4:
+            if parts[0] not in by_scroll:
+                kept.append(p)
+                continue
+            try:
+                parsed = (parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            # Check if filename prefix might belong to a protected scroll; if so parse from .npz
+            if any(p.stem.startswith(sc) for sc in by_scroll):
+                parsed = parse_window_coords(p)
+                if parsed is None:
+                    raise ValueError(
+                        f"Protected-scroll file {p} has unparseable coords; refusing silent leakage bypass!"
+                    )
+            else:
+                kept.append(p)
+                continue
+
+        sc, lx, ly, lz = parsed
+        arr = by_scroll.get(sc)
+        if arr is None:
+            kept.append(p)
+            continue
+        wx0, wx1 = lx - halo, lx + core_side + halo
+        wy0, wy1 = ly - halo, ly + core_side + halo
+        wz0, wz1 = lz - halo, lz + core_side + halo
+        hit = (
+            (wx0 < arr[:, 1]) & (wx1 > arr[:, 0])
+            & (wy0 < arr[:, 3]) & (wy1 > arr[:, 2])
+            & (wz0 < arr[:, 5]) & (wz1 > arr[:, 4])
+        )
+        if bool(hit.any()):
+            excluded.append(p)
+        else:
+            kept.append(p)
+    return kept, excluded
+
+
+def verify_zero_leakage_against_exclusions(
+    train_paths: Sequence[Path],
+    exclusions: Sequence[ExclusionBox],
+    *,
+    src_side: int = SRC_SIDE,
+    core_side: int = SIDE,
+) -> None:
+    """Independent hard assertion that ZERO surviving train windows overlap any exclusion + guard."""
+    if not exclusions:
+        return
+    protected_scrolls = {ex.scroll for ex in exclusions}
+    for p in train_paths:
+        parts = p.stem.rsplit("_", 3)
+        parsed = None
+        if len(parts) == 4:
+            if parts[0] not in protected_scrolls:
+                continue
+            try:
+                parsed = (parts[0], int(parts[1]), int(parts[2]), int(parts[3]))
+            except ValueError:
+                parsed = None
+        if parsed is None:
+            if any(p.stem.startswith(sc) for sc in protected_scrolls):
+                parsed = parse_window_coords(p)
+                if parsed is None:
+                    raise AssertionError(f"Unparseable protected-scroll train window: {p}")
+            else:
+                continue
+        sc, lx, ly, lz = parsed
+        if window_overlaps_exclusion(sc, (lx, ly, lz), exclusions, src_side=src_side, core_side=core_side):
+            raise AssertionError(
+                f"SPATIAL LEAKAGE DETECTED against --exclude-val-dir: {p.name} ({sc} low_xyz={(lx, ly, lz)})!"
+            )
+
+
 def verify_train_dir_zero_leakage(
     train_paths: Sequence[Path],
     val_scrolls: Sequence[str],
@@ -391,7 +581,8 @@ def _format_val_line(tag: str, rep: Dict[str, Dict[str, float]]) -> str:
     for k, m in rep.items():
         chunks.append(
             f"{k}[dice={m['band_dice']:.4f} bce={m['band_bce']:.4f} ctr={m['centre_recall']:.3f} "
-            f"nrm={m['normal_deg']:.2f}deg auc={m['embed_roc_auc']:.4f} sep={m['embed_sep_ratio']:.2f}x]"
+            f"nrm={m['normal_deg']:.2f}deg auc={m['embed_roc_auc']:.4f} "
+            f"sep={m['embed_sep_ratio']:.2f}x adj10={m['adj_p10']:.2f}]"
         )
     return f"{tag} | " + " | ".join(chunks)
 
@@ -423,6 +614,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Weighted multi-source train dir spec `path:prob[:sample_weight[:tag]]` (repeatable, overrides --data-dir/train)",
     )
     p.add_argument("--val-dir", action="append", default=[], help="Optional explicit validation .npz dir(s) `name=path` or `path`")
+    p.add_argument(
+        "--primary-val",
+        default=None,
+        help="Optional validation split name for best-EMA selection & no secondary capping (default: val_pherc0211 if present else first)",
+    )
+    p.add_argument(
+        "--exclude-val-dir",
+        action="append",
+        default=[],
+        help="Filter out any training window whose 224^3 context overlaps any .npz window (+ guard) in this val dir (repeatable)",
+    )
+    p.add_argument(
+        "--exclude-val-guard",
+        type=int,
+        default=256,
+        help="Spatial guard band in L0 voxels around every window in --exclude-val-dir (default: 256)",
+    )
     p.add_argument("--out", type=Path, required=True)
     p.add_argument(
         "--base-checkpoint",
@@ -504,6 +712,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     if ct_appear_fn is not None:
         print(f"[train] Loaded v2 CT-appearance hook: {args.ct_appearance_module} (p_ct_appear={args.p_ct_appear})", flush=True)
 
+    # Optional held-out val-dir spatial exclusion filter (works in BOTH standard and --no-holdout modes!)
+    val_dir_exclusions: List[ExclusionBox] = []
+    leakage_audit_rows: List[dict] = []
+    if args.exclude_val_dir:
+        val_dir_paths = [Path(d) for d in args.exclude_val_dir]
+        val_dir_exclusions = build_exclusions_from_val_dirs(val_dir_paths, guard=args.exclude_val_guard)
+        protected_scrolls = sorted({ex.scroll for ex in val_dir_exclusions})
+        print(
+            f"[train] Built {len(val_dir_exclusions)} spatial exclusion boxes "
+            f"(guard={args.exclude_val_guard} vx, scrolls={protected_scrolls}) from {len(val_dir_paths)} --exclude-val-dir(s).",
+            flush=True,
+        )
+
     # Build training dataset (either multi-source weighted mix OR single --data-dir/train)
     all_train_paths: List[Path] = []
     if args.source_dir:
@@ -511,9 +732,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         src_probs: List[float] = []
         for spec in args.source_dir:
             sdir, prob, sw, tag = parse_source_spec(spec)
-            spaths = sorted(p for p in sdir.glob("*.npz") if not p.name.endswith(".tmp.npz"))
-            if not spaths:
+            raw_spaths = sorted(p for p in sdir.glob("*.npz") if not p.name.endswith(".tmp.npz"))
+            if not raw_spaths:
                 raise RuntimeError(f"No .npz windows found in --source-dir {sdir}")
+            if val_dir_exclusions:
+                spaths, excluded_p = filter_paths_against_exclusions(raw_spaths, val_dir_exclusions)
+                leakage_audit_rows.append(
+                    {
+                        "tag": tag,
+                        "dir": str(sdir),
+                        "raw_count": len(raw_spaths),
+                        "kept_count": len(spaths),
+                        "excluded_count": len(excluded_p),
+                        "excluded_sample": [p.name for p in excluded_p[:20]],
+                    }
+                )
+                if excluded_p:
+                    print(
+                        f"[train] Leakage filter on '{tag}': excluded {len(excluded_p)}/{len(raw_spaths)} "
+                        f"windows overlapping --exclude-val-dir (+{args.exclude_val_guard} vx guard).",
+                        flush=True,
+                    )
+                if not spaths:
+                    raise RuntimeError(f"All .npz windows in --source-dir {sdir} were excluded by --exclude-val-dir!")
+            else:
+                spaths = raw_spaths
             all_train_paths.extend(spaths)
             src_datasets.append(
                 AtlasLargeDataset(
@@ -533,9 +776,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         if args.data_dir is None:
             raise RuntimeError("Specify either --data-dir or one or more --source-dir specs")
-        all_train_paths = sorted(p for p in (args.data_dir / "train").glob("*.npz") if not p.name.endswith(".tmp.npz"))
-        if not all_train_paths:
+        raw_train_paths = sorted(p for p in (args.data_dir / "train").glob("*.npz") if not p.name.endswith(".tmp.npz"))
+        if not raw_train_paths:
             raise RuntimeError(f"No training .npz files found under {args.data_dir / 'train'}")
+        if val_dir_exclusions:
+            all_train_paths, excluded_p = filter_paths_against_exclusions(raw_train_paths, val_dir_exclusions)
+            leakage_audit_rows.append(
+                {
+                    "tag": "data_dir_train",
+                    "dir": str(args.data_dir / "train"),
+                    "raw_count": len(raw_train_paths),
+                    "kept_count": len(all_train_paths),
+                    "excluded_count": len(excluded_p),
+                    "excluded_sample": [p.name for p in excluded_p[:20]],
+                }
+            )
+            if excluded_p:
+                print(
+                    f"[train] Leakage filter on data_dir/train: excluded {len(excluded_p)}/{len(raw_train_paths)} "
+                    f"windows overlapping --exclude-val-dir (+{args.exclude_val_guard} vx guard).",
+                    flush=True,
+                )
+            if not all_train_paths:
+                raise RuntimeError("All training windows were excluded by --exclude-val-dir!")
+        else:
+            all_train_paths = raw_train_paths
         train_ds = AtlasLargeDataset(
             all_train_paths,
             augment=True,
@@ -544,6 +809,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             p_synth=args.p_synth,
             ct_appearance_fn=ct_appear_fn,
             p_ct_appear=args.p_ct_appear,
+        )
+
+    if val_dir_exclusions:
+        verify_zero_leakage_against_exclusions(all_train_paths, val_dir_exclusions)
+        audit_payload = {
+            "exclude_val_dirs": [str(Path(d)) for d in args.exclude_val_dir],
+            "exclude_val_guard": int(args.exclude_val_guard),
+            "num_exclusion_boxes": len(val_dir_exclusions),
+            "total_surviving_train_windows": len(all_train_paths),
+            "total_excluded_windows": sum(r["excluded_count"] for r in leakage_audit_rows),
+            "sources": leakage_audit_rows,
+            "zero_leakage_verified": True,
+        }
+        (args.out / "leakage_audit.json").write_text(json.dumps(audit_payload, indent=2), encoding="utf-8")
+        print(
+            f"[train] ZERO-LEAKAGE VERIFIED against --exclude-val-dir on all {len(all_train_paths)} surviving "
+            f"training windows (excluded {audit_payload['total_excluded_windows']} overlapping windows; "
+            f"audit -> {args.out / 'leakage_audit.json'}).",
+            flush=True,
         )
 
     if not args.no_holdout:
@@ -561,23 +845,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     val_loaders: Dict[str, DataLoader] = {}
     device = torch.device(args.device)
     val_specs: List[Tuple[str, Path]] = []
+    seen_val_names = set()
     for vs in args.val_dir:
         if "=" in vs:
             vname, vpath = vs.split("=", 1)
-            val_specs.append((vname.strip(), Path(vpath.strip())))
+            vname_c, vp = vname.strip(), Path(vpath.strip())
         else:
             vp = Path(vs.strip())
-            val_specs.append((vp.name, vp))
+            vname_c = vp.name
+        if vname_c not in seen_val_names:
+            val_specs.append((vname_c, vp))
+            seen_val_names.add(vname_c)
     if args.data_dir is not None:
         for vd in sorted(args.data_dir.glob("val_*")):
-            if vd.is_dir():
+            if vd.is_dir() and vd.name not in seen_val_names:
                 val_specs.append((vd.name, vd))
+                seen_val_names.add(vd.name)
 
+    uncapped_primary = args.primary_val if args.primary_val else "val_pherc0211"
     for vname, vd in val_specs:
         vpaths = sorted(p for p in vd.glob("*.npz") if not p.name.endswith(".tmp.npz"))
         if not vpaths:
             continue
-        if vname != "val_pherc0211" and args.max_val_secondary > 0 and len(vpaths) > args.max_val_secondary:
+        if vname != uncapped_primary and args.max_val_secondary > 0 and len(vpaths) > args.max_val_secondary:
             idx_sub = np.linspace(0, len(vpaths) - 1, args.max_val_secondary, dtype=int)
             vpaths = [vpaths[int(i)] for i in idx_sub]
         val_loaders[vname] = DataLoader(
@@ -590,11 +880,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         print(f"[train] Val split {vname}: {len(vpaths)} windows", flush=True)
 
-    primary_val = (
-        "val_pherc0211"
-        if "val_pherc0211" in val_loaders
-        else (next(iter(val_loaders.keys())) if val_loaders else None)
-    )
+    if args.primary_val:
+        if args.primary_val not in val_loaders:
+            raise RuntimeError(
+                f"--primary-val {args.primary_val!r} not found in loaded val splits: {list(val_loaders.keys())}"
+            )
+        primary_val: Optional[str] = args.primary_val
+    else:
+        primary_val = (
+            "val_pherc0211"
+            if "val_pherc0211" in val_loaders
+            else (next(iter(val_loaders.keys())) if val_loaders else None)
+        )
     print(f"[train] Primary model selection split: {primary_val}", flush=True)
 
     baseline_report = None

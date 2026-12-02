@@ -90,6 +90,16 @@
   button.active { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
   button.accent { background: #0f3b57; border-color: var(--accent); color: #e0f2fe; font-weight: 600; }
   button.ink-on { background: #7c2d12; border-color: var(--accent-2); color: #ffedd5; font-weight: 600; }
+  a.fast-gal-link {
+    display: inline-flex; align-items: center; gap: 5px;
+    background: linear-gradient(135deg, #9a3412, #c2410c);
+    border: 1px solid #fb923c; color: #fff7ed; font-weight: 700;
+    border-radius: 5px; padding: 4px 10px; font-size: 11.5px;
+    text-decoration: none; white-space: nowrap;
+    box-shadow: 0 0 0 1px rgba(251,146,60,0.22);
+    transition: background 0.12s, border-color 0.12s;
+  }
+  a.fast-gal-link:hover { background: linear-gradient(135deg, #b45309, #ea580c); border-color: #fdba74; color: #ffffff; }
   .btn-group button { border: none; border-right: 1px solid var(--border); border-radius: 0; }
   .btn-group button:last-child { border-right: none; }
   .spacer { flex: 1; }
@@ -377,6 +387,7 @@
       <option value="2">Cyan-Gold</option>
     </select>
     <div class="spacer"></div>
+    <a id="link-fast-gallery" class="fast-gal-link" href="#" title="Open Ultra-Fast 2D Pre-Baked Studio Ink Gallery on :8911">⚡ Fast Ink Gallery (:8911)</a>
     <button id="btn-ink-gallery" class="ink-on" title="First-Letters Ink Column Gallery & Leaderboard">Ink Gallery</button>
     <button id="btn-pins-drawer" title="Open Weakness Triage Pins Drawer">Pins (<span id="pins-count">0</span>)</button>
     <button id="btn-ablation" title="Compare all tracks vs Qual Demo Reference">Ablations</button>
@@ -1058,8 +1069,18 @@ function setLoading(msg) {
   else { loadingEl.textContent = msg; loadingEl.classList.remove('hidden'); }
 }
 
+function updateFastGalleryLink(tid) {
+  const el = document.getElementById('link-fast-gallery');
+  if (!el) return;
+  const host = window.location.hostname || 'localhost';
+  const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+  const q = tid ? `?track=${encodeURIComponent(tid)}` : '';
+  el.href = `${proto}//${host}:8911/${q}`;
+}
+
 async function loadTrack(tid) {
   state.trackId = tid;
+  updateFastGalleryLink(tid);
   state.viewMode = 'all';
   state.selectedFid = null;
   setLoading(`Loading ${tid} manifest & 3D mesh bundle…`);
@@ -2541,11 +2562,21 @@ async function boot() {
     sel.appendChild(opt);
   }
   if (state.tracks.length > 0) {
-    // Prefer the highest-priority track that already has Studio Ink scores!
-    const initialTrack = state.tracks.find(t => t.n_studio_scored > 0) || state.tracks[0];
+    const params = new URLSearchParams(window.location.search);
+    const reqTrack = params.get('track');
+    const reqFeuille = params.get('feuille');
+    // Honor ?track=... from Fast Ink Gallery (:8911), else prefer highest-priority track with Studio Ink scores
+    const initialTrack =
+      (reqTrack && state.tracks.find(t => t.id === reqTrack)) ||
+      state.tracks.find(t => t.n_studio_scored > 0) ||
+      state.tracks[0];
     sel.value = initialTrack.id;
     await loadTrack(initialTrack.id);
+    if (reqFeuille && state.manifest && state.manifest.feuilles.some(f => f.id === reqFeuille)) {
+      await selectSingleFeuille(reqFeuille);
+    }
   } else {
+    updateFastGalleryLink(null);
     setLoading('No Stage 2 export tracks found under --runs-dir.');
   }
 }

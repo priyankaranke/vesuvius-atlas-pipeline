@@ -33,7 +33,14 @@ try:
         window_overlaps_exclusion,
     )
     from atlas_large.targets import apply_3d_geometric_augment, rasterize_all_targets
-    from atlas_large.train import AtlasLargeDataset, WeightedMultiSourceDataset, collate_atlas
+    from atlas_large.train import (
+        AtlasLargeDataset,
+        WeightedMultiSourceDataset,
+        build_exclusions_from_val_dirs,
+        collate_atlas,
+        filter_paths_against_exclusions,
+        verify_zero_leakage_against_exclusions,
+    )
 except ImportError:
     from work.atlas_large.compression import SheetCompaction
     from work.atlas_large.losses import ValidationAccumulator, atlas_large_loss
@@ -46,7 +53,14 @@ except ImportError:
         window_overlaps_exclusion,
     )
     from work.atlas_large.targets import apply_3d_geometric_augment, rasterize_all_targets
-    from work.atlas_large.train import AtlasLargeDataset, WeightedMultiSourceDataset, collate_atlas
+    from work.atlas_large.train import (
+        AtlasLargeDataset,
+        WeightedMultiSourceDataset,
+        build_exclusions_from_val_dirs,
+        collate_atlas,
+        filter_paths_against_exclusions,
+        verify_zero_leakage_against_exclusions,
+    )
 
 
 def test_zero_leakage_holdout():
@@ -460,6 +474,52 @@ def test_v2_multi_source_synth_hook_and_warmstart():
         assert out["band"].shape == (1, 1, 32, 32, 32) and out["embed"].shape == (1, 16, 16, 16, 16)
 
 
+def test_exclude_val_dir_filter_and_v2_1545_preset():
+    try:
+        from v2_data.data_mix_presets import PRESETS
+    except ImportError:
+        from work.v2_data.data_mix_presets import PRESETS
+
+    assert "v2_1545" in PRESETS
+    tot_prob = sum(p for _, p, _, _ in PRESETS["v2_1545"])
+    assert abs(tot_prob - 1.0) < 1e-6, f"v2_1545 probs should sum to 1.0, got {tot_prob}"
+    assert all("bootstrap" not in rel for rel, _, _, _ in PRESETS["v2_1545"]), "v2_1545 must be clean GT only!"
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        val_dir = td_p / "val_pherc1545"
+        train_dir = td_p / "train"
+        val_dir.mkdir()
+        train_dir.mkdir()
+
+        # Val window at low_xyz=(2000, 3000, 10000), core=[10000, 10128), guard=256 -> forbidden Z=[9744, 10384)
+        # Train window has halo=48 (224^3):
+        #   - lz=9568 -> [9520, 9744) -> JUST outside (allowed!)
+        #   - lz=9569 -> [9521, 9745) -> overlaps guard by 1 vx (MUST be excluded!)
+        #   - lz=10000 -> exact duplicate (MUST be excluded!)
+        #   - PHerc0211 at same coords -> different scroll (allowed!)
+        (val_dir / "PHerc1545_02000_03000_10000.npz").touch()
+        p_ok_edge = train_dir / "PHerc1545_02000_03000_09568.npz"
+        p_leak_1vx = train_dir / "PHerc1545_02000_03000_09569.npz"
+        p_leak_dup = train_dir / "PHerc1545_02000_03000_10000.npz"
+        p_ok_other = train_dir / "PHerc0211_02000_03000_10000.npz"
+        for p in (p_ok_edge, p_leak_1vx, p_leak_dup, p_ok_other):
+            p.touch()
+
+        exclusions = build_exclusions_from_val_dirs([val_dir], guard=256)
+        assert len(exclusions) == 1
+        kept, excl = filter_paths_against_exclusions([p_ok_edge, p_leak_1vx, p_leak_dup, p_ok_other], exclusions)
+        assert set(kept) == {p_ok_edge, p_ok_other}, f"Unexpected kept: {kept}"
+        assert set(excl) == {p_leak_1vx, p_leak_dup}, f"Unexpected excl: {excl}"
+
+        verify_zero_leakage_against_exclusions(kept, exclusions)
+        try:
+            verify_zero_leakage_against_exclusions([p_leak_1vx], exclusions)
+            raise AssertionError("Expected spatial leakage AssertionError!")
+        except AssertionError as e:
+            assert "SPATIAL LEAKAGE" in str(e)
+
+
 if __name__ == "__main__":
     test_zero_leakage_holdout()
     print("[PASS] test_zero_leakage_holdout")
@@ -475,4 +535,6 @@ if __name__ == "__main__":
     print("[PASS] test_ignore_mask_3d_augment_alignment")
     test_v2_multi_source_synth_hook_and_warmstart()
     print("[PASS] test_v2_multi_source_synth_hook_and_warmstart")
-    print("ALL ATLAS-LARGE V2 UNIT TESTS PASSED (7/7)!")
+    test_exclude_val_dir_filter_and_v2_1545_preset()
+    print("[PASS] test_exclude_val_dir_filter_and_v2_1545_preset")
+    print("ALL ATLAS-LARGE V2 UNIT TESTS PASSED (8/8)!")

@@ -41,6 +41,17 @@ PRESETS: Dict[str, List[Tuple[str, float, float, str]]] = {
         ("v2_data/pherc0211_coh_gold", 0.20, 0.95, "coh_gold_211"),
         ("v2_data/s3_high_ink_bundles", 0.15, 0.90, "s3_high_ink"),
     ],
+    # AtlasLarge-v2-1545 clean GT-only mix (heavy PHerc1545 ATLAS-15k GT + multi-scroll anchor; NO 211 bootstrap!)
+    # Pair with `--exclude-val-dir <datasets_root>/v2_data/val_pherc1545 --exclude-val-guard 256` in atlas_large.train
+    # to guarantee zero spatial leakage from atlas_large_windows/train and v2_data/atlas_twins_noholdout.
+    "v2_1545": [
+        ("v2_data/pherc1545_atlas_all685", 0.40, 1.00, "atlas15k_1545_all685"),
+        ("atlas_large_windows/train", 0.18, 1.00, "atlas15k_r1_base"),
+        ("v2_data/atlas_twins_noholdout", 0.18, 1.00, "atlas15k_twins_noholdout"),
+        ("v2_data/s3_high_ink_bundles", 0.10, 0.95, "s3_high_ink"),
+        ("v2_data/pherc0211_atlas_all103", 0.08, 1.00, "atlas15k_211_all103"),
+        ("v2_data/pherc0211_coh_gold", 0.06, 0.95, "coh_gold_211"),
+    ],
 }
 
 

@@ -1,0 +1,1283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Fast Ink Gallery · Studio Ink Preview</title>
+<style>
+  :root {
+    --bg: #080b11;
+    --panel: #10151f;
+    --panel-2: #161e2c;
+    --border: #243146;
+    --text: #e2eaf6;
+    --muted: #8295b0;
+    --accent: #38bdf8;
+    --ink: #f97316;
+    --ok: #22c55e;
+    --star: #facc15;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    font-size: 12.5px; overflow: hidden;
+  }
+  #app {
+    display: flex; flex-direction: column;
+    width: 100vw; height: 100vh;
+  }
+
+  /* Top Header */
+  #topbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap; z-index: 5;
+  }
+  .brand {
+    font-weight: 800; font-size: 14px; letter-spacing: 0.2px;
+    color: #f8fafc; white-space: nowrap; display: flex; align-items: center; gap: 6px;
+  }
+  .brand .bolt { color: var(--ink); }
+  select, input[type="text"], input[type="number"] {
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 9px; font-size: 12px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  .top-lbl {
+    color: var(--muted); font-size: 10.5px; text-transform: uppercase;
+    letter-spacing: 0.4px; font-weight: 700; white-space: nowrap;
+  }
+  #scroll-select { min-width: 148px; max-width: 210px; font-weight: 700; color: #bae6fd; border-color: #2b4568; }
+  #track-select { max-width: 470px; min-width: 260px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 11.5px;
+    background: #142236; border: 1px solid #264266; color: #bae6fd;
+    white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .pill.ink { background: #3b1708; border-color: #9a3412; color: #fed7aa; font-weight: 600; }
+  .spacer { flex: 1; }
+  a.nav-link, button {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; cursor: pointer;
+    text-decoration: none; white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, transform 0.08s;
+  }
+  a.nav-link:hover, button:hover { background: #1e293d; border-color: #466085; }
+  a.nav-3d {
+    background: linear-gradient(135deg, #0c3554, #12486b);
+    border: 1px solid #38bdf8; color: #e0f2fe; font-weight: 700;
+    box-shadow: 0 0 0 1px rgba(56,189,248,0.18);
+  }
+  a.nav-3d:hover { background: linear-gradient(135deg, #10446b, #175d8a); color: #fff; }
+  button.active { background: #1d4ed8; border-color: #60a5fa; color: #fff; font-weight: 600; }
+  button.star-active { background: #713f12; border-color: var(--star); color: #fef08a; font-weight: 700; }
+  .btn-group { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .btn-group button { border: none; border-right: 1px solid var(--border); border-radius: 0; padding: 5px 9px; }
+  .btn-group button:last-child { border-right: none; }
+
+  /* Controls Toolbar */
+  #controls {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 7px 14px; background: #0d121c;
+    border-bottom: 1px solid var(--border);
+  }
+  .ctrl-label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+  .ctrl-group { display: inline-flex; align-items: center; gap: 6px; }
+  #search-input { width: 150px; }
+  #min-ink-input { width: 78px; }
+  #prefetch-status { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: auto; }
+
+  /* Scrollable High-Density Grid */
+  #grid-scroll {
+    flex: 1; overflow-y: auto; padding: 12px 14px 36px;
+    scroll-behavior: auto;
+  }
+  #grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, var(--card-px, 360px)), 1fr));
+    gap: 12px;
+    align-items: start;
+  }
+  .size-knob {
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  #card-size-slider {
+    width: 112px; accent-color: var(--accent); cursor: pointer;
+  }
+  #card-size-val {
+    min-width: 44px; text-align: right; font-size: 11.5px;
+    color: #bae6fd; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 8px; overflow: hidden; cursor: pointer;
+    display: flex; flex-direction: column;
+    transition: border-color 0.12s, transform 0.1s, box-shadow 0.12s;
+  }
+  .card:hover {
+    border-color: var(--ink);
+    transform: translateY(-1px);
+    box-shadow: 0 8px 22px rgba(0,0,0,0.45);
+  }
+  .card.starred { border-color: var(--star); box-shadow: 0 0 0 1px rgba(250,204,21,0.35); }
+  .thumb-box {
+    position: relative; width: 100%; aspect-ratio: 16 / 10;
+    background: #04060a; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .thumb-box img {
+    width: 100%; height: 100%; object-fit: contain; display: block;
+    image-rendering: auto;
+  }
+  .thumb-sbs {
+    display: grid; grid-template-columns: 1fr 1fr; gap: 2px;
+    width: 100%; height: 100%; background: #1e293b;
+  }
+  .thumb-sbs img { width: 100%; height: 100%; object-fit: contain; background: #04060a; }
+  .star-btn {
+    position: absolute; top: 6px; right: 6px; z-index: 2;
+    width: 26px; height: 26px; padding: 0; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(8, 11, 17, 0.78); border: 1px solid rgba(148, 163, 184, 0.35);
+    color: #94a3b8; font-size: 14px;
+  }
+  .star-btn:hover { background: rgba(30, 41, 59, 0.95); color: var(--star); border-color: var(--star); }
+  .star-btn.on { background: rgba(113, 63, 18, 0.92); color: var(--star); border-color: var(--star); }
+  .rank-tag {
+    position: absolute; top: 6px; left: 6px;
+    background: rgba(8, 11, 17, 0.78); border: 1px solid rgba(51, 65, 85, 0.7);
+    color: #cbd5e1; font-size: 10px; padding: 1px 6px; border-radius: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .card-meta {
+    padding: 7px 9px 8px; display: flex; flex-direction: column; gap: 4px;
+    background: var(--panel);
+  }
+  .card-row {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+  }
+  .fid { font-weight: 700; font-size: 12px; color: #f1f5f9; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ink-badge {
+    font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 4px;
+    background: #1e293b; color: #cbd5e1; font-variant-numeric: tabular-nums; white-space: nowrap;
+  }
+  .ink-badge.mid { background: #431407; border: 1px solid #9a3412; color: #fdba74; }
+  .ink-badge.hi { background: #7c2d12; border: 1px solid #f97316; color: #fff7ed; }
+  .sub-stats {
+    display: flex; justify-content: space-between; gap: 6px;
+    font-size: 10.5px; color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .empty-state {
+    text-align: center; padding: 64px 20px; color: var(--muted); font-size: 14px;
+  }
+  #load-more-wrap {
+    display: flex; justify-content: center; gap: 10px; padding: 18px 0 8px;
+  }
+
+  /* Fullscreen High-Res Lightbox Modal */
+  #lightbox {
+    position: fixed; inset: 0; z-index: 100;
+    background: rgba(4, 6, 10, 0.96);
+    display: none; flex-direction: column;
+  }
+  #lightbox.open { display: flex; }
+  #lb-bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  #lb-title { font-weight: 800; font-size: 14px; color: #f8fafc; }
+  #lb-metrics { font-size: 12px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
+  #lb-stage {
+    flex: 1; position: relative; overflow: hidden;
+    background: #030508; cursor: grab; user-select: none; touch-action: none;
+  }
+  #lb-stage:active { cursor: grabbing; }
+  #lb-canvas { width: 100%; height: 100%; display: block; }
+  #lb-loading {
+    position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    background: rgba(16, 21, 31, 0.9); border: 1px solid var(--border);
+    padding: 10px 18px; border-radius: 8px; color: #bae6fd; font-size: 13px;
+    pointer-events: none; display: none;
+  }
+  #lb-loading.show { display: block; }
+  #lb-footer {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 6px 14px; background: #0c1018; border-top: 1px solid var(--border);
+    font-size: 11.5px; color: var(--muted); flex-wrap: wrap;
+  }
+  .slider-grp { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: #cbd5e1; }
+  .slider-grp input[type="range"] { width: 92px; accent-color: var(--ink); }
+  .kbd {
+    display: inline-block; padding: 1px 5px; border-radius: 3px;
+    background: #1e293b; border: 1px solid #334155; color: #e2e8f0;
+    font-family: ui-monospace, SFMono-Regular, monospace; font-size: 10.5px;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <!-- Top Bar -->
+  <div id="topbar">
+    <div class="brand"><span class="bolt">⚡</span> Fast Ink Gallery</div>
+    <span class="top-lbl">Scroll</span>
+    <select id="scroll-select" title="Select Scroll"></select>
+    <span class="top-lbl">Fit</span>
+    <select id="track-select" title="Select Fit (Sorted Newest to Oldest)"></select>
+    <button id="btn-refresh-tracks" title="Refresh scrolls, fits & Studio Ink counts">↻ Refresh</button>
+    <span id="track-pill" class="pill">Loading…</span>
+    <span id="ink-pill" class="pill ink" style="display:none"></span>
+    <div class="spacer"></div>
+    <a id="link-3d-dashboard" class="nav-link nav-3d" href="#">🧊 Full 3D Dashboard (:8910)</a>
+  </div>
+
+  <!-- Fast Controls Toolbar -->
+  <div id="controls">
+    <div class="ctrl-group">
+      <span class="ctrl-label">View</span>
+      <div class="btn-group" id="mode-group">
+        <button data-mode="overlay" class="active">Submission Turbo (48%)</button>
+        <button data-mode="ct">CT Only</button>
+        <button data-mode="ink">Ink Heatmap</button>
+        <button data-mode="sbs">Side-by-Side</button>
+      </div>
+    </div>
+
+    <div class="ctrl-group size-knob">
+      <span class="ctrl-label">Card Size</span>
+      <div class="btn-group" id="size-presets">
+        <button data-size="240" title="Small cards (240px)">S</button>
+        <button data-size="360" class="active" title="Medium cards (360px)">M</button>
+        <button data-size="560" title="Large cards (560px)">L</button>
+        <button data-size="860" title="Extra-large full-res cards (860px)">XL</button>
+      </div>
+      <input id="card-size-slider" type="range" min="220" max="1050" step="10" value="360" title="Zoom card width (220px–1050px)" />
+      <span id="card-size-val">360px</span>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">Sort</span>
+      <select id="sort-select">
+        <option value="ink_mm2">Ink &gt;0.5 mm² ↓</option>
+        <option value="ink_pct">Ink % ↓</option>
+        <option value="p99">p99 Prob ↓</option>
+        <option value="area_cm2">Area cm² ↓</option>
+        <option value="name">Sheet ID ↑</option>
+      </select>
+    </div>
+
+    <div class="ctrl-group">
+      <span class="ctrl-label">Min Ink</span>
+      <select id="min-ink-preset">
+        <option value="0">All</option>
+        <option value="0.5">&gt;0.5 mm²</option>
+        <option value="5">&gt;5 mm²</option>
+        <option value="20">&gt;20 mm²</option>
+        <option value="50">&gt;50 mm²</option>
+      </select>
+      <input id="min-ink-input" type="number" min="0" step="0.5" value="0" title="Custom min Ink >0.5 mm²" />
+    </div>
+
+    <input id="search-input" type="text" placeholder="Search feuille ID…" />
+    <button id="btn-starred-only" title="Show only starred sheets">★ Starred (<span id="star-count">0</span>)</button>
+    <span id="prefetch-status">Ready</span>
+  </div>
+
+  <!-- Pre-loaded Multi-Column Grid -->
+  <div id="grid-scroll">
+    <div id="grid"></div>
+    <div id="load-more-wrap" style="display:none">
+      <button id="btn-load-more">Load +60 More</button>
+      <button id="btn-load-all">Load All Filtered</button>
+    </div>
+  </div>
+</div>
+
+<!-- Fullscreen High-Res Detail Lightbox -->
+<div id="lightbox">
+  <div id="lb-bar">
+    <button id="lb-prev" title="Previous sheet (← or k)">← Prev</button>
+    <button id="lb-next" title="Next sheet (→ or j)">Next →</button>
+    <span id="lb-title">feuille_001</span>
+    <span id="lb-metrics"></span>
+    <div class="spacer"></div>
+    <div class="btn-group" id="lb-mode-group">
+      <button data-mode="overlay" class="active">Submission Turbo</button>
+      <button data-mode="ct">CT</button>
+      <button data-mode="ink">Ink</button>
+      <button data-mode="sbs">Side-by-Side</button>
+    </div>
+    <div class="slider-grp">
+      <span>Turbo</span>
+      <input id="lb-opacity" type="range" min="0" max="100" value="48" />
+      <span id="lb-opacity-val">48%</span>
+      <button id="lb-opacity-reset" title="Reset to exact 48% Submission Turbo default" style="padding:2px 6px;font-size:10.5px;">48%</button>
+    </div>
+    <button id="lb-fit" title="Fit to window">Fit</button>
+    <button id="lb-1to1" title="Native 1:1 pixels">1:1</button>
+    <button id="lb-star" title="Star/flag sheet (f)">★ Star</button>
+    <a id="lb-open-3d" class="nav-link nav-3d" href="#">🧊 Open in 3D (:8910)</a>
+    <button id="lb-close" title="Close (Esc)">✕ Close</button>
+  </div>
+  <div id="lb-stage">
+    <canvas id="lb-canvas"></canvas>
+    <div id="lb-loading">Loading full-res unwrap…</div>
+  </div>
+  <div id="lb-footer">
+    <div>
+      <span class="kbd">←</span>/<span class="kbd">→</span> or <span class="kbd">j</span>/<span class="kbd">k</span> step &nbsp;·&nbsp;
+      <span class="kbd">Wheel</span> zoom &nbsp;·&nbsp;
+      <span class="kbd">Drag</span> pan &nbsp;·&nbsp;
+      <span class="kbd">f</span> star &nbsp;·&nbsp;
+      <span class="kbd">1</span>-<span class="kbd">4</span> mode &nbsp;·&nbsp;
+      <span class="kbd">Esc</span> back to grid
+    </div>
+    <div id="lb-zoom-readout">100%</div>
+  </div>
+</div>
+
+<script>
+// Exact Google Anton Mikhailov Turbo 256-entry RGB LUT (matches turbo_render.py byte-for-byte)
+const TURBO_LUT = (() => {
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const t = i / 255.0;
+    const r = Math.min(1, Math.max(0, 0.13572138 + t * (4.61539260 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))))));
+    const g = Math.min(1, Math.max(0, 0.09140261 + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))))));
+    const b = Math.min(1, Math.max(0, 0.10667330 + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))))));
+    lut[i * 3] = Math.floor(r * 255.0 + 0.5);
+    lut[i * 3 + 1] = Math.floor(g * 255.0 + 0.5);
+    lut[i * 3 + 2] = Math.floor(b * 255.0 + 0.5);
+  }
+  return lut;
+})();
+
+const CARD_PX_STORAGE_KEY = 'fast_gallery_card_px';
+const FULL_RES_CARD_THRESHOLD = 680;
+
+function loadSavedCardPx() {
+  try {
+    const raw = Number(window.localStorage.getItem(CARD_PX_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= 220 && raw <= 1050) return Math.round(raw);
+  } catch (_) {}
+  return 360;
+}
+
+const state = {
+  tracks: [],
+  scrollGroups: new Map(), // scrollName -> sorted Track[] (newest -> oldest)
+  scrollOrder: [],         // scrollName[] sorted by newest fit_ts desc
+  currentScroll: null,
+  currentTrack: null,
+  trackMeta: null,
+  thumbVersion: 'subturbo_v2',
+  sheets: [],
+  filtered: [],
+  renderedCount: 0,
+  batchSize: 60,
+  mode: 'overlay',     // overlay | ct | ink | sbs
+  cardPx: loadSavedCardPx(),
+  useFullCards: false,
+  sort: 'ink_mm2',
+  minInk: 0,
+  search: '',
+  starredOnly: false,
+  prefetchedUrls: new Set(),
+  // Lightbox state
+  lbOpen: false,
+  lbIndex: -1,
+  lbMode: 'overlay',
+  lbOpacity: 0.48,
+  lbWindow: [0.0, 1.0],
+  lbZoom: 1,
+  lbPanX: 0,
+  lbPanY: 0,
+  lbDragging: false,
+  lbDragX: 0,
+  lbDragY: 0,
+  lbCurCt: null,
+  lbCurSt: null,
+  lbCompCanvas: null,
+  lbCompKey: '',
+  lbImgCache: new Map(), // key -> {ctImg, stImg, promise}
+};
+state.useFullCards = state.cardPx >= FULL_RES_CARD_THRESHOLD;
+
+function dashboard3DUrl(trackId, feuilleId) {
+  const host = window.location.hostname || 'localhost';
+  const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
+  const params = new URLSearchParams();
+  if (trackId) params.set('track', trackId);
+  if (feuilleId) params.set('feuille', feuilleId);
+  const q = params.toString();
+  return `${proto}//${host}:8910/${q ? '?' + q : ''}`;
+}
+
+function updateTopLinks() {
+  document.getElementById('link-3d-dashboard').href = dashboard3DUrl(state.currentTrack, null);
+  if (state.lbOpen && state.lbIndex >= 0 && state.lbIndex < state.filtered.length) {
+    const s = state.filtered[state.lbIndex];
+    document.getElementById('lb-open-3d').href = dashboard3DUrl(state.currentTrack, s.name);
+  }
+}
+
+function thumbUrl(tid, fid, mode) {
+  const v = encodeURIComponent(state.thumbVersion || 'subturbo_v2');
+  return `/api/track/${encodeURIComponent(tid)}/thumb/${encodeURIComponent(fid)}/${mode}?v=${v}`;
+}
+function fullUrl(tid, fid, mode) {
+  const v = encodeURIComponent(state.thumbVersion || 'subturbo_v2');
+  return `/api/track/${encodeURIComponent(tid)}/full/${encodeURIComponent(fid)}/${mode}?v=${v}`;
+}
+function cardImgUrl(tid, fid, mode) {
+  return state.useFullCards ? fullUrl(tid, fid, mode) : thumbUrl(tid, fid, mode);
+}
+
+function shortFitLabel(t) {
+  const lbl = String(t.label || t.id || '').trim();
+  return lbl;
+}
+
+function formatFitOption(t) {
+  const dt = t.fit_date || '—';
+  const scored = t.n_studio_scored || 0;
+  const total = t.n_feuilles || 0;
+  const ink = (t.total_ink_mm2_gt05 || 0).toFixed(0);
+  const tag = scored > 0
+    ? `[${scored}/${total} scored · ${ink} mm²]`
+    : `[0/${total} · pending Studio]`;
+  return `${dt} — ${shortFitLabel(t)} ${tag}`;
+}
+
+function rebuildScrollGroups() {
+  const groups = new Map();
+  for (const t of state.tracks) {
+    const sc = (t.scroll || 'Scroll').trim() || 'Scroll';
+    if (!groups.has(sc)) groups.set(sc, []);
+    groups.get(sc).push(t);
+  }
+  for (const [, arr] of groups.entries()) {
+    arr.sort((a, b) =>
+      ((b.fit_ts || 0) - (a.fit_ts || 0)) ||
+      ((b.n_studio_scored || 0) - (a.n_studio_scored || 0)) ||
+      String(a.id).localeCompare(String(b.id))
+    );
+  }
+  const order = Array.from(groups.keys()).sort((sa, sb) => {
+    const aArr = groups.get(sa);
+    const bArr = groups.get(sb);
+    const aMaxTs = aArr.length ? (aArr[0].fit_ts || 0) : 0;
+    const bMaxTs = bArr.length ? (bArr[0].fit_ts || 0) : 0;
+    if (bMaxTs !== aMaxTs) return bMaxTs - aMaxTs;
+    const aScored = aArr.reduce((acc, x) => acc + (x.n_studio_scored || 0), 0);
+    const bScored = bArr.reduce((acc, x) => acc + (x.n_studio_scored || 0), 0);
+    return (bScored - aScored) || sa.localeCompare(sb);
+  });
+  state.scrollGroups = groups;
+  state.scrollOrder = order;
+}
+
+function populateScrollSelector(selectedScroll) {
+  const scSel = document.getElementById('scroll-select');
+  scSel.innerHTML = '';
+  for (const sc of state.scrollOrder) {
+    const fits = state.scrollGroups.get(sc) || [];
+    const nScoredFits = fits.filter(f => (f.n_studio_scored || 0) > 0).length;
+    const opt = document.createElement('option');
+    opt.value = sc;
+    opt.textContent = nScoredFits > 0
+      ? `${sc} (${fits.length} fits · ${nScoredFits} inked)`
+      : `${sc} (${fits.length} fits)`;
+    scSel.appendChild(opt);
+  }
+  if (selectedScroll && state.scrollGroups.has(selectedScroll)) {
+    scSel.value = selectedScroll;
+    state.currentScroll = selectedScroll;
+  } else if (state.scrollOrder.length > 0) {
+    scSel.value = state.scrollOrder[0];
+    state.currentScroll = state.scrollOrder[0];
+  }
+}
+
+function populateFitSelector(scrollName, selectedTrackId) {
+  const trSel = document.getElementById('track-select');
+  trSel.innerHTML = '';
+  const fits = state.scrollGroups.get(scrollName) || [];
+  for (const t of fits) {
+    const opt = document.createElement('option');
+    opt.value = t.id;
+    opt.textContent = formatFitOption(t);
+    trSel.appendChild(opt);
+  }
+  if (selectedTrackId && fits.some(t => t.id === selectedTrackId)) {
+    trSel.value = selectedTrackId;
+  } else if (fits.length > 0) {
+    const best = fits.find(t => (t.n_studio_scored || 0) > 0) || fits[0];
+    trSel.value = best.id;
+  }
+}
+
+function pickDefaultTrackForScroll(scrollName) {
+  const fits = state.scrollGroups.get(scrollName) || [];
+  return fits.find(t => (t.n_studio_scored || 0) > 0) || fits[0] || null;
+}
+
+async function refreshTracks(preserveSelection = true) {
+  const res = await fetch('/api/tracks');
+  const data = await res.json();
+  state.tracks = data.tracks || [];
+  if (data.thumb_version) state.thumbVersion = data.thumb_version;
+  rebuildScrollGroups();
+
+  const prevTrack = preserveSelection ? (state.currentTrack || document.getElementById('track-select').value) : null;
+  let targetScroll = state.currentScroll;
+  if (prevTrack) {
+    const hit = state.tracks.find(t => t.id === prevTrack);
+    if (hit) targetScroll = hit.scroll;
+  }
+  populateScrollSelector(targetScroll);
+  populateFitSelector(state.currentScroll, prevTrack);
+  return state.tracks;
+}
+
+async function loadTrack(tid) {
+  const metaHit = state.tracks.find(t => t.id === tid);
+  if (metaHit && metaHit.scroll) {
+    if (state.currentScroll !== metaHit.scroll) {
+      populateScrollSelector(metaHit.scroll);
+    }
+    populateFitSelector(metaHit.scroll, tid);
+  }
+  state.currentTrack = tid;
+  state.prefetchedUrls.clear();
+  state.lbImgCache.clear();
+  document.getElementById('track-select').value = tid;
+  updateTopLinks();
+  // Keep URL cleanly shareable
+  const u = new URL(window.location.href);
+  u.searchParams.set('track', tid);
+  window.history.replaceState(null, '', u.toString());
+
+  document.getElementById('track-pill').textContent = 'Loading sheets…';
+  const res = await fetch(`/api/track/${encodeURIComponent(tid)}/sheets?scored_only=1`);
+  const data = await res.json();
+  state.trackMeta = data.track || {};
+  if (state.trackMeta.thumb_version) state.thumbVersion = state.trackMeta.thumb_version;
+  state.sheets = data.sheets || [];
+
+  const nSc = state.trackMeta.n_studio_scored || state.sheets.length;
+  const nTot = state.trackMeta.n_feuilles || nSc;
+  const area = (state.trackMeta.total_area_cm2 || 0).toFixed(1);
+  const ink = (state.trackMeta.total_ink_mm2_gt05 || 0).toFixed(1);
+  const dtStr = state.trackMeta.fit_date ? ` · ${state.trackMeta.fit_date}` : '';
+  document.getElementById('track-pill').textContent = `${nSc}/${nTot} scored · ${area} cm²${dtStr}`;
+  const ip = document.getElementById('ink-pill');
+  ip.style.display = 'inline-flex';
+  ip.textContent = `Ink >0.5: ${ink} mm²`;
+
+  applyFiltersAndRender(true);
+}
+
+let cardResTimer = null;
+function applyCardSize(px, { persist = true, scheduleUpgrade = true } = {}) {
+  const clamped = Math.max(220, Math.min(1050, Math.round(px)));
+  state.cardPx = clamped;
+  document.getElementById('grid').style.setProperty('--card-px', `${clamped}px`);
+  document.getElementById('card-size-slider').value = String(clamped);
+  document.getElementById('card-size-val').textContent = `${clamped}px`;
+  document.querySelectorAll('#size-presets button').forEach(b => {
+    const preset = Number(b.dataset.size);
+    b.classList.toggle('active', Math.abs(preset - clamped) <= 25);
+  });
+  if (persist) {
+    try { window.localStorage.setItem(CARD_PX_STORAGE_KEY, String(clamped)); } catch (_) {}
+  }
+  const wantFull = clamped >= FULL_RES_CARD_THRESHOLD;
+  if (wantFull !== state.useFullCards) {
+    state.useFullCards = wantFull;
+    if (scheduleUpgrade) {
+      if (cardResTimer) clearTimeout(cardResTimer);
+      cardResTimer = setTimeout(refreshRenderedCardSources, 180);
+    }
+  }
+}
+
+function refreshRenderedCardSources() {
+  const tid = state.currentTrack;
+  if (!tid) return;
+  document.querySelectorAll('#grid img[data-fid]').forEach(img => {
+    const fid = img.dataset.fid;
+    const mode = img.dataset.mode;
+    const target = cardImgUrl(tid, fid, mode);
+    if (img.getAttribute('src') !== target) {
+      img.src = target;
+    }
+  });
+}
+
+function updateStarCount() {
+  const cnt = state.sheets.reduce((acc, s) => acc + (s.starred ? 1 : 0), 0);
+  document.getElementById('star-count').textContent = String(cnt);
+}
+
+function applyFiltersAndRender(resetScroll = false) {
+  updateStarCount();
+  const q = state.search.trim().toLowerCase();
+  const minInk = Number(state.minInk) || 0;
+  let arr = state.sheets.filter(s => {
+    if (state.starredOnly && !s.starred) return false;
+    if (minInk > 0 && (s.ink_mm2_gt05 || 0) < minInk) return false;
+    if (q && !s.name.toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  switch (state.sort) {
+    case 'ink_mm2': arr.sort((a, b) => (b.ink_mm2_gt05 - a.ink_mm2_gt05) || (b.p99 - a.p99)); break;
+    case 'ink_pct': arr.sort((a, b) => (b.ink_pct - a.ink_pct) || (b.ink_mm2_gt05 - a.ink_mm2_gt05)); break;
+    case 'p99': arr.sort((a, b) => (b.p99 - a.p99) || (b.ink_mm2_gt05 - a.ink_mm2_gt05)); break;
+    case 'area_cm2': arr.sort((a, b) => (b.area_cm2 - a.area_cm2) || (b.ink_mm2_gt05 - a.ink_mm2_gt05)); break;
+    case 'name': arr.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true })); break;
+  }
+
+  state.filtered = arr;
+  state.renderedCount = 0;
+  const grid = document.getElementById('grid');
+  grid.innerHTML = '';
+  if (resetScroll) document.getElementById('grid-scroll').scrollTop = 0;
+
+  if (arr.length === 0) {
+    grid.innerHTML = `<div class="empty-state" style="grid-column:1/-1">No Studio-scored sheets match the current filter (${state.sheets.length} total scored in track).</div>`;
+    document.getElementById('load-more-wrap').style.display = 'none';
+    document.getElementById('prefetch-status').textContent = '0 shown';
+    return;
+  }
+
+  appendBatch(state.batchSize);
+  eagerPrefetchAhead(0, Math.min(arr.length, state.batchSize + 96));
+}
+
+function makeCardEl(s, idx) {
+  const card = document.createElement('div');
+  card.className = 'card' + (s.starred ? ' starred' : '');
+  card.dataset.idx = String(idx);
+
+  const tid = state.currentTrack;
+  const thumbBox = document.createElement('div');
+  thumbBox.className = 'thumb-box';
+
+  if (state.mode === 'sbs') {
+    const sbs = document.createElement('div');
+    sbs.className = 'thumb-sbs';
+    const img1 = document.createElement('img');
+    img1.decoding = 'async';
+    img1.loading = 'eager';
+    img1.dataset.fid = s.name;
+    img1.dataset.mode = 'ct';
+    img1.src = cardImgUrl(tid, s.name, 'ct');
+    img1.alt = s.name + ' CT';
+    const img2 = document.createElement('img');
+    img2.decoding = 'async';
+    img2.loading = 'eager';
+    img2.dataset.fid = s.name;
+    img2.dataset.mode = 'ink';
+    img2.src = cardImgUrl(tid, s.name, 'ink');
+    img2.alt = s.name + ' Ink';
+    sbs.append(img1, img2);
+    thumbBox.appendChild(sbs);
+  } else {
+    const img = document.createElement('img');
+    img.decoding = 'async';
+    img.loading = 'eager';
+    img.dataset.fid = s.name;
+    img.dataset.mode = state.mode;
+    img.src = cardImgUrl(tid, s.name, state.mode);
+    img.alt = s.name;
+    thumbBox.appendChild(img);
+  }
+
+  const rank = document.createElement('span');
+  rank.className = 'rank-tag';
+  rank.textContent = `#${idx + 1}`;
+  thumbBox.appendChild(rank);
+
+  const starBtn = document.createElement('button');
+  starBtn.className = 'star-btn' + (s.starred ? ' on' : '');
+  starBtn.title = 'Star / flag sheet';
+  starBtn.textContent = '★';
+  starBtn.addEventListener('click', ev => {
+    ev.stopPropagation();
+    toggleStar(s, card, starBtn);
+  });
+  thumbBox.appendChild(starBtn);
+
+  const inkVal = s.ink_mm2_gt05 || 0;
+  const badgeCls = inkVal >= 50 ? 'ink-badge hi' : (inkVal >= 5 ? 'ink-badge mid' : 'ink-badge');
+  const zStr = (s.z_min != null && s.z_max != null) ? `Z ${s.z_min}–${s.z_max}` : 'Z —';
+
+  const meta = document.createElement('div');
+  meta.className = 'card-meta';
+  meta.innerHTML = `
+    <div class="card-row">
+      <span class="fid" title="${s.name}">${s.name}</span>
+      <span class="${badgeCls}">${inkVal.toFixed(1)} mm²</span>
+    </div>
+    <div class="sub-stats">
+      <span>Ink ${s.ink_pct.toFixed(1)}% · p99 ${s.p99.toFixed(2)}</span>
+      <span>${s.area_cm2.toFixed(1)} cm² · ${zStr}</span>
+    </div>
+  `;
+
+  card.append(thumbBox, meta);
+  card.addEventListener('click', () => openLightbox(idx));
+  return card;
+}
+
+function appendBatch(n) {
+  const grid = document.getElementById('grid');
+  const start = state.renderedCount;
+  const end = Math.min(state.filtered.length, start + n);
+  if (end <= start) return;
+
+  const frag = document.createDocumentFragment();
+  for (let i = start; i < end; i++) {
+    frag.appendChild(makeCardEl(state.filtered[i], i));
+  }
+  grid.appendChild(frag);
+  state.renderedCount = end;
+
+  const moreWrap = document.getElementById('load-more-wrap');
+  moreWrap.style.display = end < state.filtered.length ? 'flex' : 'none';
+  document.getElementById('prefetch-status').textContent =
+    `Showing ${end} / ${state.filtered.length} sheets`;
+
+  // Eagerly prefetch thumbnails ahead of viewport so scrolling feels 100% instant
+  eagerPrefetchAhead(end, Math.min(state.filtered.length, end + 96));
+}
+
+function eagerPrefetchAhead(fromIdx, toIdx) {
+  const tid = state.currentTrack;
+  if (!tid) return;
+  const modes = state.mode === 'sbs' ? ['ct', 'ink'] : [state.mode];
+  const queue = [];
+  for (let i = fromIdx; i < toIdx; i++) {
+    const s = state.filtered[i];
+    if (!s) continue;
+    for (const m of modes) {
+      const url = thumbUrl(tid, s.name, m);
+      if (!state.prefetchedUrls.has(url)) {
+        state.prefetchedUrls.add(url);
+        queue.push(url);
+      }
+    }
+  }
+  // Controlled parallel prefetch (8 concurrent Image() loaders) so browser stays silky smooth
+  let cursor = 0;
+  const pump = () => {
+    while (cursor < queue.length && active < 8) {
+      const url = queue[cursor++];
+      active++;
+      const im = new Image();
+      im.decoding = 'async';
+      im.onload = im.onerror = () => { active--; pump(); };
+      im.src = url;
+    }
+  };
+  let active = 0;
+  pump();
+}
+
+async function toggleStar(sheet, cardEl, starBtn) {
+  const tid = state.currentTrack;
+  const res = await fetch('/api/stars/toggle', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ track: tid, feuille: sheet.name }),
+  });
+  const data = await res.json();
+  sheet.starred = !!data.starred;
+  if (cardEl) cardEl.classList.toggle('starred', sheet.starred);
+  if (starBtn) starBtn.classList.toggle('on', sheet.starred);
+  updateStarCount();
+  if (state.lbOpen && state.filtered[state.lbIndex] === sheet) {
+    document.getElementById('lb-star').classList.toggle('star-active', sheet.starred);
+  }
+}
+
+// Infinite auto-append on scroll (generous 900px lookahead)
+document.getElementById('grid-scroll').addEventListener('scroll', e => {
+  const el = e.target;
+  if (el.scrollHeight - el.scrollTop - el.clientHeight < 900) {
+    if (state.renderedCount < state.filtered.length) {
+      appendBatch(state.batchSize);
+    }
+  }
+});
+
+// =========================================================================
+// High-Res Detail Lightbox (Client-Side 60fps Overlay + Zoom/Pan + Prefetch)
+// =========================================================================
+function loadImageEl(url) {
+  return new Promise((resolve) => {
+    const im = new Image();
+    im.crossOrigin = 'anonymous';
+    im.decoding = 'async';
+    im.onload = () => resolve(im);
+    im.onerror = () => resolve(null);
+    im.src = url;
+  });
+}
+
+function fetchFullPair(tid, fid) {
+  const key = `${tid}:${fid}`;
+  const hit = state.lbImgCache.get(key);
+  if (hit) return hit.promise;
+  const promise = Promise.all([
+    loadImageEl(fullUrl(tid, fid, 'ct')),
+    loadImageEl(fullUrl(tid, fid, 'studio')),
+  ]).then(([ctImg, stImg]) => {
+    const entry = { ctImg, stImg, promise };
+    state.lbImgCache.set(key, entry);
+    // Keep last 12 full-res sheets cached in memory
+    if (state.lbImgCache.size > 12) {
+      const firstKey = state.lbImgCache.keys().next().value;
+      state.lbImgCache.delete(firstKey);
+    }
+    return { ctImg, stImg };
+  });
+  state.lbImgCache.set(key, { ctImg: null, stImg: null, promise });
+  return promise;
+}
+
+function quantileFromHist256(hist, total, q) {
+  if (total <= 0) return 0.0;
+  const pos = q * (total - 1);
+  const loIdx = Math.floor(pos);
+  const hiIdx = Math.ceil(pos);
+  const frac = pos - loIdx;
+  let acc = 0;
+  let vLo = 0;
+  let vHi = 255;
+  let foundLo = false;
+  for (let b = 0; b < 256; b++) {
+    acc += hist[b];
+    if (!foundLo && acc > loIdx) {
+      vLo = b;
+      foundLo = true;
+    }
+    if (acc > hiIdx) {
+      vHi = b;
+      break;
+    }
+  }
+  return (vLo + frac * (vHi - vLo)) / 255.0;
+}
+
+function buildCompositeCanvas(ctImg, stImg, mode, opacity) {
+  const ref = ctImg || stImg;
+  if (!ref) return null;
+  const W = ref.naturalWidth;
+  const H = ref.naturalHeight;
+
+  if (mode === 'ct' && ctImg) {
+    const c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    c.getContext('2d').drawImage(ctImg, 0, 0, W, H);
+    return c;
+  }
+
+  // Extract grayscale pixels once into ImageData
+  const outW = mode === 'sbs' ? W * 2 + 8 : W;
+  const c = document.createElement('canvas');
+  c.width = outW; c.height = H;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#080b11';
+  ctx.fillRect(0, 0, outW, H);
+
+  let ctData = null;
+  if (ctImg) {
+    const tc = document.createElement('canvas');
+    tc.width = W; tc.height = H;
+    const tctx = tc.getContext('2d');
+    tctx.drawImage(ctImg, 0, 0, W, H);
+    ctData = tctx.getImageData(0, 0, W, H).data;
+    if (mode === 'sbs') ctx.drawImage(tc, 0, 0);
+  }
+
+  let stData = null;
+  if (stImg) {
+    const sc = document.createElement('canvas');
+    sc.width = W; sc.height = H;
+    const sctx = sc.getContext('2d');
+    sctx.drawImage(stImg, 0, 0, W, H);
+    stData = sctx.getImageData(0, 0, W, H).data;
+  }
+
+  // Exact per-sheet [q01, q995] window over covered pixels (ct > 0 || st > 0)
+  const hist = new Uint32Array(256);
+  let covCount = 0;
+  const totalBytes = W * H * 4;
+  for (let p = 0; p < totalBytes; p += 4) {
+    const g = ctData ? ctData[p] : 0;
+    const sv = stData ? stData[p] : 0;
+    if (g > 0 || sv > 0) {
+      hist[sv]++;
+      covCount++;
+    }
+  }
+  let low = 0.0;
+  let high = 1.0;
+  if (covCount > 0) {
+    const q01 = quantileFromHist256(hist, covCount, 0.01);
+    const q995 = quantileFromHist256(hist, covCount, 0.995);
+    if (q995 > q01) {
+      low = q01;
+      high = q995;
+    }
+  }
+  state.lbWindow = [low, high];
+
+  // Precompute exact 16-bit quantized Turbo LUT index for every uint8 studio value 0..255
+  const idxMap = new Uint8Array(256);
+  const span = Math.max(1e-6, high - low);
+  for (let sv = 0; sv < 256; sv++) {
+    const q = Math.round((sv / 255.0) * 65535.0) / 65535.0;
+    const norm = Math.min(1.0, Math.max(0.0, (q - low) / span));
+    idxMap[sv] = Math.floor(255.0 * norm + 0.5);
+  }
+
+  const outImg = ctx.createImageData(W, H);
+  const dst = outImg.data;
+  const op = Math.min(1.0, Math.max(0.0, Number(opacity)));
+  const iop = 1.0 - op;
+
+  if (mode === 'overlay') {
+    for (let p = 0; p < totalBytes; p += 4) {
+      const g = ctData ? ctData[p] : 0;
+      const sv = stData ? stData[p] : 0;
+      if ((g > 0 || sv > 0) && op > 0) {
+        const li = idxMap[sv] * 3;
+        dst[p] = Math.floor(iop * g + op * TURBO_LUT[li] + 0.5);
+        dst[p + 1] = Math.floor(iop * g + op * TURBO_LUT[li + 1] + 0.5);
+        dst[p + 2] = Math.floor(iop * g + op * TURBO_LUT[li + 2] + 0.5);
+      } else {
+        dst[p] = dst[p + 1] = dst[p + 2] = g;
+      }
+      dst[p + 3] = 255;
+    }
+    ctx.putImageData(outImg, 0, 0);
+  } else {
+    // 'ink' or right-half of 'sbs': exact [q01, q995] Google Turbo heatmap inside covered sheet
+    for (let p = 0; p < totalBytes; p += 4) {
+      const g = ctData ? ctData[p] : 0;
+      const sv = stData ? stData[p] : 0;
+      if (g > 0 || sv > 0) {
+        const li = idxMap[sv] * 3;
+        dst[p] = TURBO_LUT[li];
+        dst[p + 1] = TURBO_LUT[li + 1];
+        dst[p + 2] = TURBO_LUT[li + 2];
+      } else {
+        dst[p] = dst[p + 1] = dst[p + 2] = 0;
+      }
+      dst[p + 3] = 255;
+    }
+    ctx.putImageData(outImg, mode === 'sbs' ? W + 8 : 0, 0);
+  }
+  return c;
+}
+
+function ensureLbComposite() {
+  if (!state.lbCurCt && !state.lbCurSt) return null;
+  const key = `${state.lbIndex}|${state.lbMode}|${Math.round(state.lbOpacity*100)}`;
+  if (state.lbCompCanvas && state.lbCompKey === key) return state.lbCompCanvas;
+  state.lbCompCanvas = buildCompositeCanvas(
+    state.lbCurCt, state.lbCurSt, state.lbMode, state.lbOpacity
+  );
+  state.lbCompKey = key;
+  return state.lbCompCanvas;
+}
+
+function drawLightbox() {
+  const stage = document.getElementById('lb-stage');
+  const canvas = document.getElementById('lb-canvas');
+  const dpr = window.devicePixelRatio || 1;
+  const cw = stage.clientWidth;
+  const ch = stage.clientHeight;
+  if (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr)) {
+    canvas.width = Math.round(cw * dpr);
+    canvas.height = Math.round(ch * dpr);
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = '#030508';
+  ctx.fillRect(0, 0, cw, ch);
+
+  const comp = ensureLbComposite();
+  if (!comp) return;
+  ctx.imageSmoothingEnabled = state.lbZoom < 2.0;
+  const drawW = comp.width * state.lbZoom;
+  const drawH = comp.height * state.lbZoom;
+  const x = (cw - drawW) * 0.5 + state.lbPanX;
+  const y = (ch - drawH) * 0.5 + state.lbPanY;
+  ctx.drawImage(comp, x, y, drawW, drawH);
+  const wStr = state.lbMode !== 'ct'
+    ? ` · q01–q995=[${state.lbWindow[0].toFixed(3)}, ${state.lbWindow[1].toFixed(3)}]`
+    : '';
+  document.getElementById('lb-zoom-readout').textContent =
+    `${Math.round(state.lbZoom * 100)}% · ${comp.width}×${comp.height}px${wStr}`;
+}
+
+function fitLightbox() {
+  const comp = ensureLbComposite();
+  const stage = document.getElementById('lb-stage');
+  if (!comp || !stage.clientWidth || !stage.clientHeight) return;
+  const sx = (stage.clientWidth - 24) / comp.width;
+  const sy = (stage.clientHeight - 24) / comp.height;
+  state.lbZoom = Math.min(sx, sy, 4.0);
+  state.lbPanX = 0;
+  state.lbPanY = 0;
+  drawLightbox();
+}
+
+async function openLightbox(idx) {
+  if (idx < 0 || idx >= state.filtered.length) return;
+  state.lbOpen = true;
+  state.lbIndex = idx;
+  state.lbMode = state.mode;
+  syncLbModeButtons();
+  document.getElementById('lightbox').classList.add('open');
+  await showLightboxSheet(idx);
+}
+
+function closeLightbox() {
+  state.lbOpen = false;
+  document.getElementById('lightbox').classList.remove('open');
+}
+
+function syncLbModeButtons() {
+  document.querySelectorAll('#lb-mode-group button').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === state.lbMode);
+  });
+}
+
+async function showLightboxSheet(idx) {
+  if (idx < 0 || idx >= state.filtered.length) return;
+  state.lbIndex = idx;
+  const s = state.filtered[idx];
+  const tid = state.currentTrack;
+
+  document.getElementById('lb-title').textContent = `${s.name} (#${idx + 1}/${state.filtered.length})`;
+  const zStr = (s.z_min != null && s.z_max != null) ? `Z=${s.z_min}..${s.z_max}` : '';
+  document.getElementById('lb-metrics').textContent =
+    `Ink >0.5: ${s.ink_mm2_gt05.toFixed(1)} mm² (${s.ink_pct.toFixed(1)}%) · p99=${s.p99.toFixed(3)} · Area=${s.area_cm2.toFixed(2)} cm² ${zStr}`;
+  document.getElementById('lb-star').classList.toggle('star-active', !!s.starred);
+  updateTopLinks();
+
+  // Immediately paint cached thumb while full-res loads (feels zero-latency!)
+  const loadingEl = document.getElementById('lb-loading');
+  loadingEl.classList.add('show');
+  state.lbCompCanvas = null;
+  state.lbCompKey = '';
+
+  const targetIdx = idx;
+  const { ctImg, stImg } = await fetchFullPair(tid, s.name);
+  if (!state.lbOpen || state.lbIndex !== targetIdx) return;
+
+  loadingEl.classList.remove('show');
+  state.lbCurCt = ctImg;
+  state.lbCurSt = stImg;
+  state.lbCompCanvas = null;
+  fitLightbox();
+
+  // Automatic background prefetch of prev and next full-res images!
+  if (idx + 1 < state.filtered.length) fetchFullPair(tid, state.filtered[idx + 1].name);
+  if (idx - 1 >= 0) fetchFullPair(tid, state.filtered[idx - 1].name);
+  if (idx + 2 < state.filtered.length) fetchFullPair(tid, state.filtered[idx + 2].name);
+}
+
+// Lightbox Zoom & Pan
+const lbStage = document.getElementById('lb-stage');
+lbStage.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = lbStage.getBoundingClientRect();
+  const mx = e.clientX - rect.left - rect.width * 0.5;
+  const my = e.clientY - rect.top - rect.height * 0.5;
+  const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+  const newZoom = Math.min(12.0, Math.max(0.05, state.lbZoom * factor));
+  const ratio = newZoom / state.lbZoom;
+  state.lbPanX = mx - (mx - state.lbPanX) * ratio;
+  state.lbPanY = my - (my - state.lbPanY) * ratio;
+  state.lbZoom = newZoom;
+  drawLightbox();
+}, { passive: false });
+
+lbStage.addEventListener('mousedown', e => {
+  state.lbDragging = true;
+  state.lbDragX = e.clientX - state.lbPanX;
+  state.lbDragY = e.clientY - state.lbPanY;
+});
+window.addEventListener('mousemove', e => {
+  if (!state.lbDragging) return;
+  state.lbPanX = e.clientX - state.lbDragX;
+  state.lbPanY = e.clientY - state.lbDragY;
+  drawLightbox();
+});
+window.addEventListener('mouseup', () => { state.lbDragging = false; });
+window.addEventListener('resize', () => { if (state.lbOpen) drawLightbox(); });
+
+// =========================================================================
+// Event Wiring & Keyboard Shortcuts
+// =========================================================================
+document.getElementById('scroll-select').addEventListener('change', e => {
+  const sc = e.target.value;
+  state.currentScroll = sc;
+  const best = pickDefaultTrackForScroll(sc);
+  populateFitSelector(sc, best ? best.id : null);
+  if (best) loadTrack(best.id);
+});
+document.getElementById('track-select').addEventListener('change', e => loadTrack(e.target.value));
+document.getElementById('btn-refresh-tracks').addEventListener('click', async () => {
+  await refreshTracks(true);
+  if (state.currentTrack) await loadTrack(state.currentTrack);
+});
+
+document.querySelectorAll('#mode-group button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.mode = btn.dataset.mode;
+    document.querySelectorAll('#mode-group button').forEach(b => b.classList.toggle('active', b === btn));
+    applyFiltersAndRender(false);
+  });
+});
+
+document.getElementById('card-size-slider').addEventListener('input', e => {
+  applyCardSize(Number(e.target.value));
+});
+document.querySelectorAll('#size-presets button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    applyCardSize(Number(btn.dataset.size));
+  });
+});
+
+document.getElementById('sort-select').addEventListener('change', e => {
+  state.sort = e.target.value;
+  applyFiltersAndRender(true);
+});
+
+document.getElementById('min-ink-preset').addEventListener('change', e => {
+  state.minInk = Number(e.target.value) || 0;
+  document.getElementById('min-ink-input').value = String(state.minInk);
+  applyFiltersAndRender(true);
+});
+document.getElementById('min-ink-input').addEventListener('input', e => {
+  state.minInk = Number(e.target.value) || 0;
+  applyFiltersAndRender(true);
+});
+document.getElementById('search-input').addEventListener('input', e => {
+  state.search = e.target.value;
+  applyFiltersAndRender(true);
+});
+document.getElementById('btn-starred-only').addEventListener('click', () => {
+  state.starredOnly = !state.starredOnly;
+  document.getElementById('btn-starred-only').classList.toggle('star-active', state.starredOnly);
+  applyFiltersAndRender(true);
+});
+document.getElementById('btn-load-more').addEventListener('click', () => appendBatch(60));
+document.getElementById('btn-load-all').addEventListener('click', () => appendBatch(state.filtered.length));
+
+// Lightbox controls
+document.getElementById('lb-prev').addEventListener('click', () => {
+  if (state.lbIndex > 0) showLightboxSheet(state.lbIndex - 1);
+});
+document.getElementById('lb-next').addEventListener('click', () => {
+  if (state.lbIndex + 1 < state.filtered.length) showLightboxSheet(state.lbIndex + 1);
+});
+document.getElementById('lb-close').addEventListener('click', closeLightbox);
+document.getElementById('lb-fit').addEventListener('click', fitLightbox);
+document.getElementById('lb-1to1').addEventListener('click', () => {
+  state.lbZoom = 1.0; state.lbPanX = 0; state.lbPanY = 0; drawLightbox();
+});
+document.getElementById('lb-star').addEventListener('click', () => {
+  const s = state.filtered[state.lbIndex];
+  if (!s) return;
+  const card = document.querySelector(`.card[data-idx="${state.lbIndex}"]`);
+  const sb = card ? card.querySelector('.star-btn') : null;
+  toggleStar(s, card, sb);
+});
+document.querySelectorAll('#lb-mode-group button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.lbMode = btn.dataset.mode;
+    syncLbModeButtons();
+    state.lbCompCanvas = null;
+    fitLightbox();
+  });
+});
+document.getElementById('lb-opacity').addEventListener('input', e => {
+  state.lbOpacity = Number(e.target.value) / 100.0;
+  document.getElementById('lb-opacity-val').textContent = `${e.target.value}%`;
+  drawLightbox();
+});
+document.getElementById('lb-opacity-reset').addEventListener('click', () => {
+  state.lbOpacity = 0.48;
+  document.getElementById('lb-opacity').value = '48';
+  document.getElementById('lb-opacity-val').textContent = '48%';
+  drawLightbox();
+});
+
+window.addEventListener('keydown', e => {
+  if (!state.lbOpen) return;
+  if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
+  if (e.key === 'Escape') { closeLightbox(); }
+  else if (e.key === 'ArrowRight' || e.key === 'j') {
+    if (state.lbIndex + 1 < state.filtered.length) showLightboxSheet(state.lbIndex + 1);
+  } else if (e.key === 'ArrowLeft' || e.key === 'k') {
+    if (state.lbIndex > 0) showLightboxSheet(state.lbIndex - 1);
+  } else if (e.key === 'f' || e.key === 'F') {
+    document.getElementById('lb-star').click();
+  } else if (e.key === '1') { state.lbMode = 'overlay'; syncLbModeButtons(); drawLightbox(); }
+  else if (e.key === '2') { state.lbMode = 'ct'; syncLbModeButtons(); drawLightbox(); }
+  else if (e.key === '3') { state.lbMode = 'ink'; syncLbModeButtons(); drawLightbox(); }
+  else if (e.key === '4') { state.lbMode = 'sbs'; syncLbModeButtons(); fitLightbox(); }
+});
+
+// Auto-poll track list every 30s so newly offloaded `pherc1545_v2` appears live!
+setInterval(() => { refreshTracks(true).catch(() => {}); }, 30000);
+
+// Boot
+async function boot() {
+  applyCardSize(state.cardPx, { persist: false, scheduleUpgrade: false });
+  const tracks = await refreshTracks(false);
+  if (tracks.length === 0) {
+    document.getElementById('grid').innerHTML = '<div class="empty-state" style="grid-column:1/-1">No tracks found under --runs-dir yet.</div>';
+    return;
+  }
+  const params = new URLSearchParams(window.location.search);
+  const reqTrack = params.get('track');
+  let init = null;
+  if (reqTrack && tracks.some(t => t.id === reqTrack)) {
+    init = tracks.find(t => t.id === reqTrack);
+  } else {
+    // Pick the scroll with the newest fit (PHerc0211 / PHerc1545) and its newest Studio-scored fit
+    for (const sc of state.scrollOrder) {
+      const fits = state.scrollGroups.get(sc) || [];
+      const scored = fits.find(t => (t.n_studio_scored || 0) > 0);
+      if (scored) {
+        init = scored;
+        break;
+      }
+    }
+    if (!init) init = pickDefaultTrackForScroll(state.scrollOrder[0]) || tracks[0];
+  }
+  await loadTrack(init.id);
+}
+boot().catch(err => {
+  document.getElementById('grid').innerHTML = `<div class="empty-state" style="grid-column:1/-1">Error: ${err}</div>`;
+});
+</script>
+</body>
+</html>

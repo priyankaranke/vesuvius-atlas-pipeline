@@ -11,5 +11,6 @@ __all__ = [
     "cache_ct_slab",
     "micro_finetune",
     "fast_studio",
+    "run_fast_studio_sharded",
     "run_zband_loop",
 ]
