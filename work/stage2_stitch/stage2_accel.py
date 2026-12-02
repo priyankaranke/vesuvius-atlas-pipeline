@@ -158,6 +158,18 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.detect_self_stacking.restype = None
 
+    lib.detect_self_stacking_flagged.argtypes = [
+        c_i32p, c_u64p,
+        ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int64,
+        c_f32p, c_f32p, c_i32p, c_i32p,
+        ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, c_u8p,
+        ctypes.c_int32, c_i32p,
+    ]
+    lib.detect_self_stacking_flagged.restype = None
+
     lib.conflict_aware_uf.argtypes = [
         ctypes.c_int32,
         c_i32p, c_i32p, c_f32p, ctypes.c_int64,
@@ -317,6 +329,23 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32, ctypes.c_int64, c_i32p, c_i32p, c_i32p,
     ]
     lib.uf_connected_components_native.restype = None
+
+    lib.smooth_normals_from_knn_native.argtypes = [
+        ctypes.c_int32, ctypes.c_int32, c_f32p, c_f32p, c_f64p, c_i64p,
+        ctypes.c_double, ctypes.c_double,
+        c_f32p, c_i32p, c_i64p,
+    ]
+    lib.smooth_normals_from_knn_native.restype = c_voidp
+
+    lib.cluster_oriented_points_native.argtypes = [
+        ctypes.c_int64, c_f32p, c_f32p, c_i32p, ctypes.c_double, c_i64p,
+    ]
+    lib.cluster_oriented_points_native.restype = c_voidp
+
+    lib.copy_and_free_cluster_oriented.argtypes = [
+        c_voidp, c_f32p, c_f32p, c_i32p,
+    ]
+    lib.copy_and_free_cluster_oriented.restype = None
 
     lib.copy_and_free_graph_edges.argtypes = [c_voidp, c_i32p, c_i32p]
     lib.copy_and_free_graph_edges.restype = None
@@ -533,6 +562,51 @@ def detect_self_stacking_cpp(
         _ptr(comp_counts, ctypes.c_int32),
         n_comp, int(min_voxels),
         float(t_min), float(t_max), float(lat_max), float(min_cos),
+        int(n_threads),
+        _ptr(out_hits, ctypes.c_int32),
+    )
+    return out_hits
+
+
+def detect_self_stacking_flagged_cpp(
+    ridge_idx: np.ndarray,
+    occ_bits: np.ndarray,
+    pos_xyz: np.ndarray,
+    nrm_xyz: np.ndarray,
+    comp_id: np.ndarray,
+    comp_counts: np.ndarray,
+    min_voxels: int,
+    early_stop_hits: int,
+    check_mask: Optional[np.ndarray] = None,
+    t_min: float = 2.5,
+    t_max: float = 10.0,
+    lat_max: float = 2.0,
+    min_cos: float = 0.70,
+    n_threads: int = 0,
+) -> np.ndarray:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    D, H, W = ridge_idx.shape
+    W_words = occ_bits.shape[2]
+    N = pos_xyz.shape[0]
+    n_comp = comp_counts.shape[0]
+    out_hits = np.empty(n_comp, dtype=np.int32)
+    if check_mask is not None:
+        cm_c = np.ascontiguousarray(check_mask, dtype=np.uint8)
+        cm_ptr = _ptr(cm_c, ctypes.c_uint8)
+    else:
+        cm_ptr = ctypes.POINTER(ctypes.c_uint8)()
+    lib.detect_self_stacking_flagged(
+        _ptr(ridge_idx, ctypes.c_int32),
+        _ptr(occ_bits, ctypes.c_uint64),
+        D, H, W, W_words, N,
+        _ptr(pos_xyz, ctypes.c_float),
+        _ptr(nrm_xyz, ctypes.c_float),
+        _ptr(comp_id, ctypes.c_int32),
+        _ptr(comp_counts, ctypes.c_int32),
+        n_comp, int(min_voxels),
+        float(t_min), float(t_max), float(lat_max), float(min_cos),
+        int(early_stop_hits), cm_ptr,
         int(n_threads),
         _ptr(out_hits, ctypes.c_int32),
     )
@@ -1334,6 +1408,67 @@ def uf_connected_components_cpp(
         _ptr(roots, ctypes.c_int32),
     )
     return roots
+
+
+def smooth_normals_from_knn_cpp(
+    pts: np.ndarray,
+    nrm: np.ndarray,
+    dists: np.ndarray,
+    nbrs: np.ndarray,
+    s_graph: float,
+    grid_step: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    K = len(pts)
+    k_query = dists.shape[1] if dists.ndim == 2 else 1
+    pts_c = np.ascontiguousarray(pts, dtype=np.float32)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float32)
+    d_c = np.ascontiguousarray(dists, dtype=np.float64)
+    n_c = np.ascontiguousarray(nbrs, dtype=np.int64)
+    out_nrm = np.empty((K, 3), dtype=np.float32)
+    out_roots = np.empty(K, dtype=np.int32)
+    n_edges_c = ctypes.c_int64(0)
+    handle = lib.smooth_normals_from_knn_native(
+        int(K), int(k_query),
+        _ptr(pts_c, ctypes.c_float), _ptr(nrm_c, ctypes.c_float),
+        _ptr(d_c, ctypes.c_double), _ptr(n_c, ctypes.c_int64),
+        float(s_graph), float(grid_step),
+        _ptr(out_nrm, ctypes.c_float), _ptr(out_roots, ctypes.c_int32),
+        ctypes.byref(n_edges_c),
+    )
+    n_edges = int(n_edges_c.value)
+    eu = np.empty(n_edges, dtype=np.int32)
+    ev = np.empty(n_edges, dtype=np.int32)
+    lib.copy_and_free_graph_edges(handle, _ptr(eu, ctypes.c_int32), _ptr(ev, ctypes.c_int32))
+    return out_nrm, eu, ev, out_roots
+
+
+def cluster_oriented_points_cpp(
+    pts: np.ndarray,
+    nrm: np.ndarray,
+    frag_uids: np.ndarray,
+    step: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    M = len(pts)
+    pts_c = np.ascontiguousarray(pts, dtype=np.float32)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float32)
+    f_c = np.ascontiguousarray(frag_uids, dtype=np.int32)
+    out_K_c = ctypes.c_int64(0)
+    handle = lib.cluster_oriented_points_native(
+        int(M), _ptr(pts_c, ctypes.c_float), _ptr(nrm_c, ctypes.c_float),
+        _ptr(f_c, ctypes.c_int32), float(step), ctypes.byref(out_K_c),
+    )
+    K = int(out_K_c.value)
+    out_pts = np.empty((K, 3), dtype=np.float32)
+    out_nrm = np.empty((K, 3), dtype=np.float32)
+    out_fuid = np.empty(K, dtype=np.int32)
+    lib.copy_and_free_cluster_oriented(
+        handle, _ptr(out_pts, ctypes.c_float), _ptr(out_nrm, ctypes.c_float), _ptr(out_fuid, ctypes.c_int32),
+    )
+    return out_pts, out_nrm, out_fuid
 
 
 def write_feuilles_manifest_cpp(

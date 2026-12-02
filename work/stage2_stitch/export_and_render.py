@@ -31,12 +31,14 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import io
 import json
 import math
 import os
 import struct
 import time
 import uuid as uuid_lib
+import zlib
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
@@ -301,7 +303,10 @@ def _cluster_oriented_points(
     ijk -= mn
     span = ijk.max(axis=0) + 1
     keys = (ijk[:, 0] * span[1] + ijk[:, 1]) * span[2] + ijk[:, 2]
-    order = np.argsort(keys, kind="mergesort")
+    if _cpp_accel.is_available() and len(keys) >= 64:
+        order = _cpp_accel.radix_argsort_u64_cpp(keys)
+    else:
+        order = np.argsort(keys, kind="mergesort")
     ks = keys[order]
     uniq = np.empty(len(ks), dtype=bool)
     uniq[0] = True
@@ -343,39 +348,39 @@ def _smooth_normals_and_build_graph(
         dists = dists[:, None]
         nbrs = nbrs[:, None]
 
-    # Smooth normals within radius = grid_step using oriented dot >= 0.5
-    smooth_nrm = nrm.copy()
-    valid = (nbrs < K) & (dists > 0.0) & (dists <= max(grid_step * 1.1, r_nbr))
-    src_i, col_j = np.nonzero(valid)
-    dst_j = nbrs[src_i, col_j]
-    d_ij = dists[src_i, col_j]
-
-    dots = np.sum(nrm[src_i] * nrm[dst_j], axis=1)
-    diff = pts[dst_j] - pts[src_i]
-    proj_i = np.abs(np.sum(diff * nrm[src_i], axis=1))
-    proj_j = np.abs(np.sum(diff * nrm[dst_j], axis=1))
-
-    # Accumulate Gaussian-weighted normals from coplanar oriented neighbors
-    sm_ok = (dots >= 0.55) & (proj_i <= 0.45 * d_ij + 1.0)
-    if np.any(sm_ok):
-        w_sm = np.exp(-0.5 * (d_ij[sm_ok] / max(grid_step * 0.6, 2.0)) ** 2).astype(np.float32)
-        np.add.at(smooth_nrm, src_i[sm_ok], nrm[dst_j[sm_ok]] * w_sm[:, None])
-        smooth_nrm /= np.maximum(np.linalg.norm(smooth_nrm, axis=1, keepdims=True), 1e-6)
-
-    # Undirected coplanar surface graph edges (src < dst)
-    e_ok = (
-        (src_i < dst_j)
-        & (dots >= 0.65)
-        & (proj_i <= 0.45 * d_ij + 0.75)
-        & (proj_j <= 0.45 * d_ij + 0.75)
-    )
-    eu = src_i[e_ok].astype(np.int32)
-    ev = dst_j[e_ok].astype(np.int32)
-
-    # Fast C++17 (or Numba fallback) connected components; bridge tiny seam gaps up to max(5*s_graph, 16 vx)
     if _cpp_accel.is_available():
-        roots = _cpp_accel.uf_connected_components_cpp(K, eu, ev)
+        smooth_nrm, eu, ev, roots = _cpp_accel.smooth_normals_from_knn_cpp(
+            pts, nrm, dists, nbrs, s_graph=s_graph, grid_step=grid_step
+        )
     else:
+        # Smooth normals within radius = grid_step using oriented dot >= 0.5
+        smooth_nrm = nrm.copy()
+        valid = (nbrs < K) & (dists > 0.0) & (dists <= max(grid_step * 1.1, r_nbr))
+        src_i, col_j = np.nonzero(valid)
+        dst_j = nbrs[src_i, col_j]
+        d_ij = dists[src_i, col_j]
+
+        dots = np.sum(nrm[src_i] * nrm[dst_j], axis=1)
+        diff = pts[dst_j] - pts[src_i]
+        proj_i = np.abs(np.sum(diff * nrm[src_i], axis=1))
+        proj_j = np.abs(np.sum(diff * nrm[dst_j], axis=1))
+
+        # Accumulate Gaussian-weighted normals from coplanar oriented neighbors
+        sm_ok = (dots >= 0.55) & (proj_i <= 0.45 * d_ij + 1.0)
+        if np.any(sm_ok):
+            w_sm = np.exp(-0.5 * (d_ij[sm_ok] / max(grid_step * 0.6, 2.0)) ** 2).astype(np.float32)
+            np.add.at(smooth_nrm, src_i[sm_ok], nrm[dst_j[sm_ok]] * w_sm[:, None])
+            smooth_nrm /= np.maximum(np.linalg.norm(smooth_nrm, axis=1, keepdims=True), 1e-6)
+
+        # Undirected coplanar surface graph edges (src < dst)
+        e_ok = (
+            (src_i < dst_j)
+            & (dots >= 0.65)
+            & (proj_i <= 0.45 * d_ij + 0.75)
+            & (proj_j <= 0.45 * d_ij + 0.75)
+        )
+        eu = src_i[e_ok].astype(np.int32)
+        ev = dst_j[e_ok].astype(np.int32)
         roots = _uf_connected_components_nb(K, eu, ev)
     uniq_roots, inv_r, counts_r = np.unique(roots, return_inverse=True, return_counts=True)
 
@@ -2271,6 +2276,146 @@ _WORKER_NPZ_CACHE: "OrderedDict[str, Any]" = OrderedDict()
 _WORKER_NPZ_CACHE_PID: int = -1
 _WORKER_NPZ_CACHE_MAX = 1500
 
+# Zero-copy fork-shared ZIP Central Directory TOC: path -> {entry_name: (local_hdr_off, comp_size, method)}
+# Built once in parent across unique referenced cubes before ProcessPoolExecutor fork,
+# eliminating 64x redundant zipfile._RealGetContents (640M ZipInfo objects!) in workers.
+_FORK_NPZ_TOC: Dict[str, Dict[str, Tuple[int, int, int]]] = {}
+_WORKER_FD_CACHE: "OrderedDict[str, int]" = OrderedDict()
+_WORKER_FD_CACHE_PID: int = -1
+_WORKER_FD_CACHE_MAX = 512
+
+
+def _parse_zip_toc_fast(path_str: str) -> Optional[Dict[str, Tuple[int, int, int]]]:
+    """Parse ZIP/ZIP64 Central Directory into {entry_name: (lhoff, comp_size, method)}."""
+    try:
+        sz = os.path.getsize(path_str)
+        if sz < 22:
+            return None
+        with open(path_str, "rb") as f:
+            tail_sz = min(sz, 65557)
+            f.seek(sz - tail_sz)
+            tail = f.read(tail_sz)
+            eocd = tail.rfind(b"PK\x05\x06")
+            if eocd < 0 or eocd + 22 > len(tail):
+                return None
+            cd_size, cd_off = struct.unpack_from("<II", tail, eocd + 12)
+            if cd_off == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+                loc = eocd - 20
+                if loc >= 0 and tail[loc : loc + 4] == b"PK\x06\x07":
+                    z64_off = struct.unpack_from("<Q", tail, loc + 8)[0]
+                    f.seek(z64_off)
+                    z64 = f.read(56)
+                    if len(z64) < 56 or z64[:4] != b"PK\x06\x06":
+                        return None
+                    cd_size, cd_off = struct.unpack_from("<QQ", z64, 40)
+                else:
+                    return None
+            f.seek(cd_off)
+            cd = f.read(cd_size)
+    except Exception:
+        return None
+
+    toc: Dict[str, Tuple[int, int, int]] = {}
+    pos = 0
+    n = len(cd)
+    while pos + 46 <= n:
+        if cd[pos : pos + 4] != b"PK\x01\x02":
+            break
+        method, _, _, _, comp_sz, uncomp_sz, fn_len, ex_len, cm_len, _, _, _, lhoff = struct.unpack_from(
+            "<HHHIIIHHHHHII", cd, pos + 10
+        )
+        name_end = pos + 46 + fn_len
+        if name_end > n:
+            break
+        # Only keep _core_pos.npy and _core_nrm.npy entries (6x smaller TOC RAM & faster dict lookup!)
+        name_b = cd[pos + 46 : name_end]
+        if name_b.endswith(b"_core_pos.npy") or name_b.endswith(b"_core_nrm.npy"):
+            if lhoff == 0xFFFFFFFF or comp_sz == 0xFFFFFFFF:
+                ep = name_end
+                ee = min(n, ep + ex_len)
+                while ep + 4 <= ee:
+                    hid, hsz = struct.unpack_from("<HH", cd, ep)
+                    ep += 4
+                    if hid == 1:
+                        off_e = ep
+                        if uncomp_sz == 0xFFFFFFFF:
+                            off_e += 8
+                        if comp_sz == 0xFFFFFFFF and off_e + 8 <= ee:
+                            comp_sz = struct.unpack_from("<Q", cd, off_e)[0]
+                            off_e += 8
+                        if lhoff == 0xFFFFFFFF and off_e + 8 <= ee:
+                            lhoff = struct.unpack_from("<Q", cd, off_e)[0]
+                            off_e += 8
+                        break
+                    ep += hsz
+            toc[name_b.decode("ascii", "ignore")] = (int(lhoff), int(comp_sz), int(method))
+        pos = name_end + ex_len + cm_len
+    return toc
+
+
+def _build_fast_npz_tocs_parallel(paths: List[str], max_workers: int = 16) -> Dict[str, Dict[str, Tuple[int, int, int]]]:
+    """Pre-parse ZIP Central Directories once in parallel before ProcessPoolExecutor fork."""
+    if not paths:
+        return {}
+    out: Dict[str, Dict[str, Tuple[int, int, int]]] = {}
+    if len(paths) <= 4 or max_workers <= 1:
+        for p in paths:
+            t = _parse_zip_toc_fast(p)
+            if t is not None:
+                out[p] = t
+        return out
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(paths))) as ex:
+        for p, t in zip(paths, ex.map(_parse_zip_toc_fast, paths)):
+            if t is not None:
+                out[p] = t
+    return out
+
+
+def _get_cached_fd(path_str: str) -> int:
+    global _WORKER_FD_CACHE_PID
+    pid = os.getpid()
+    if pid != _WORKER_FD_CACHE_PID:
+        # Never close inherited parent FDs; just reset worker map
+        _WORKER_FD_CACHE.clear()
+        _WORKER_FD_CACHE_PID = pid
+    fd = _WORKER_FD_CACHE.get(path_str)
+    if fd is not None:
+        _WORKER_FD_CACHE.move_to_end(path_str)
+        return fd
+    fd = os.open(path_str, os.O_RDONLY)
+    _WORKER_FD_CACHE[path_str] = fd
+    if len(_WORKER_FD_CACHE) > _WORKER_FD_CACHE_MAX:
+        _, old_fd = _WORKER_FD_CACHE.popitem(last=False)
+        try:
+            os.close(old_fd)
+        except OSError:
+            pass
+    return fd
+
+
+def _read_npy_from_toc(path_str: str, toc: Dict[str, Tuple[int, int, int]], key: str) -> Optional[np.ndarray]:
+    entry = toc.get(key)
+    if entry is None:
+        return None
+    lhoff, comp_sz, method = entry
+    if method not in (0, 8):
+        return None
+    try:
+        fd = _get_cached_fd(path_str)
+        lh = os.pread(fd, 30, lhoff)
+        if len(lh) < 30 or lh[:4] != b"PK\x03\x04":
+            return None
+        fn_l, ex_l = struct.unpack_from("<HH", lh, 26)
+        data_off = lhoff + 30 + fn_l + ex_l
+        raw = os.pread(fd, comp_sz, data_off)
+        if len(raw) != comp_sz:
+            return None
+        if method == 8:
+            raw = zlib.decompress(raw, -15)
+        return np.lib.format.read_array(io.BytesIO(raw), allow_pickle=False)
+    except Exception:
+        return None
+
 
 def _get_cached_npz(path_str: str) -> Any:
     global _WORKER_NPZ_CACHE_PID
@@ -2333,13 +2478,24 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     nrm_list = []
     fuid_list = []
     for rel_file, frefs in by_file.items():
-        d = _get_cached_npz(str(ext_p / rel_file))
+        full_p = str(ext_p / rel_file)
+        toc = _FORK_NPZ_TOC.get(full_p)
+        d = None
         for fref in frefs:
             fid = int(fref["frag_id"])
-            pos = d[f"f{fid}_core_pos"]
+            pos = _read_npy_from_toc(full_p, toc, f"f{fid}_core_pos.npy") if toc is not None else None
+            if pos is None:
+                if d is None:
+                    d = _get_cached_npz(full_p)
+                pos = d[f"f{fid}_core_pos"]
             if len(pos) == 0:
                 continue
-            nrm = d[f"f{fid}_core_nrm"].astype(np.float32) / 127.0
+            nrm_i8 = _read_npy_from_toc(full_p, toc, f"f{fid}_core_nrm.npy") if toc is not None else None
+            if nrm_i8 is None:
+                if d is None:
+                    d = _get_cached_npz(full_p)
+                nrm_i8 = d[f"f{fid}_core_nrm"]
+            nrm = nrm_i8.astype(np.float32) / 127.0
             nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
             if int(fref["normal_sign"]) < 0:
                 nrm = -nrm
@@ -2651,6 +2807,13 @@ def export_and_render_feuilles(
 
     if workers > 1 and len(jobs) > 1:
         _cpp_accel.is_available()
+        # Pre-parse ZIP Central Directories once in parallel before fork() so all
+        # workers share the compact TOC zero-copy (eliminates 64x zipfile overhead!).
+        uniq_cube_paths = sorted(
+            {str(ext_p / fref["cube_file"]) for fd in feuilles for fref in fd["fragments"]}
+        )
+        _FORK_NPZ_TOC.clear()
+        _FORK_NPZ_TOC.update(_build_fast_npz_tocs_parallel(uniq_cube_paths, max_workers=min(16, workers)))
         # Keep top `workers` largest sheets at front (chunksize=1 so giant sheets start immediately
         # on dedicated workers while remaining workers sweep spatially Z-sorted tail sheets for
         # high Zarr+NPZ LRU cache locality!).

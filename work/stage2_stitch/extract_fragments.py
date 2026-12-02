@@ -1719,12 +1719,14 @@ def extract_cube_from_arrays(
     #    to conflict with BOTH sheets across a micro-block boundary!
     micro_min_split = 30
     n_splits = 0
+    check_mask: Optional[np.ndarray] = None
     for split_pass in range(2):
         if use_cpp:
             assert occ_bits is not None
-            self_hits = _cpp_accel.detect_self_stacking_cpp(
+            self_hits = _cpp_accel.detect_self_stacking_flagged_cpp(
                 ridge_idx, occ_bits, pos_xyz, nrm_xyz, patch_id, patch_counts,
-                micro_min_split, n_threads=n_threads,
+                micro_min_split, early_stop_hits=self_stack_min_hits,
+                check_mask=check_mask, n_threads=n_threads,
             )
         else:
             self_hits = _detect_self_stacking(
@@ -1738,7 +1740,8 @@ def extract_cube_from_arrays(
 
         p_cos = cos_thr if split_pass == 0 else min(0.975, cos_thr + 0.025)
         p_cop = coplanar_thr if split_pass == 0 else max(0.50, coplanar_thr - 0.15)
-        next_pid = int(patch_counts.shape[0])
+        prev_n_pid = int(patch_counts.shape[0])
+        next_pid = prev_n_pid
         if use_cpp:
             splits_this_pass, next_pid = _cpp_accel.split_flagged_micro_components_cpp(
                 zyx, pos_xyz, nrm_xyz, bval, patch_id, next_pid,
@@ -1747,6 +1750,11 @@ def extract_cube_from_arrays(
                 aff_min_cc=aff_min_cc, n_threads=n_threads,
             )
             n_splits += splits_this_pass
+            # Only patches flagged on pass 0 (and newly created child patches) can self-stack on pass 1!
+            check_mask = np.zeros(next_pid, dtype=np.uint8)
+            check_mask[flagged] = 1
+            if next_pid > prev_n_pid:
+                check_mask[prev_n_pid:next_pid] = 1
         else:
             # Group voxel indices by patch_id ONCE in O(N) (skip discarded -1 voxels)
             valid_vox = np.flatnonzero(patch_id >= 0)

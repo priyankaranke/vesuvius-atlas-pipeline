@@ -3,7 +3,7 @@
 > **Single Source of Truth** maintained by `@trace-profiler`.  
 > Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
 
-Last updated: `2026-12-02 07:09 UTC`
+Last updated: `2026-12-02 08:29 UTC`
 
 ---
 
@@ -13,7 +13,7 @@ Last updated: `2026-12-02 07:09 UTC`
 |---|---|---|
 | GPU | NVIDIA GH200 480GB (97.9 GiB HBM3) | NVIDIA GH200 480GB (97.9 GiB HBM3) |
 | Peak Compute | 989 TFLOPS BF16 / 1,979 TFLOPS FP8 | 989 TFLOPS BF16 / 1,979 TFLOPS FP8 |
-| Peak HBM3 BW | 4.0 TB/s (ridge: 247 FLOP/B BF16, 495 FP8) | 4.0 TB/s |
+| Peak HBM3 / C2C BW | 4.0 TB/s HBM3 + 900 GB/s NVLink-C2C (`215.6 GiB` `/dev/shm`) | Same |
 | CPU / RAM / Free Disk | 64 Grace cores / 525 GiB / 3.1 TB free | 64 Grace cores / 525 GiB / 3.0 TB free |
 | **Inter-Host VPC Link** | **`0.31-0.36 ms` RTT, `6.24 GB/s (49.94 Gbps)` TCP** (bidirectional passwordless SSH LIVE via `gh200-a`/`gh200-b`) | Same |
 
@@ -27,13 +27,15 @@ Last updated: `2026-12-02 07:09 UTC`
 |---|---:|---:|---:|---:|---:|---|
 | `stage1_plus_1b_fused` | **522.82m** (`31,369s`) | **277.02m** (`16,621s`) | 522.8m / 277.0m | 522.8m / 277.0m | `<30-40m` | 51% = 6x `128^3` Conv3ds (esp. misaligned `in_ch=97->48` = `154ms`!), FP32w casts, TTA 2x, 494G Zarr |
 | `extract_stream_tail` | **9.87m** (`592s`) | **3.56m** (`214s`) | 9.9m / 3.6m | 9.9m / 3.6m | `<3-5m` | Overlapped w/ Stage 1; exposes once Stage 1 shrinks |
-| `stitch_raccords_pass1` | **17.71m** (`1,062s`) | **18.00m** (`1,080s`) | 17.7m / 18.0m | 17.7m / 18.0m | `<2m` | 17M curved-AABB false-overlap pairs in Python `cKDTree` + `2.6GB` JSON dump |
-| `score_seams_embed` | **35.10m** (`2,106s`) | **35.31m** (`2,119s`) | 35.1m / 35.3m | 35.1m / 35.3m | `<2-3m` | 7.4% cache misses burn `32.8m` (59% outside `±16vx` slab, 32% outside single 128-tile, 8% `<min4`) |
-| `stitch_raccords` (p2) | **13.67m** (`820s`) | **13.20m** (`792s`) | 13.7m / 13.2m | 13.7m / 13.2m | `<1-2m` | Redundant recompute of 3.4k-3.6k face matches |
-| `export_and_render` | **16.04m** (`962s`) | **14.01m** (`841s`) | 16.0m / 14.0m | 16.0m / 14.0m | `<2-3m` | 32GB OBJ/PLY writes + single-threaded giant-sheet remesh straggler |
-| `verify_tifxyz` | **0.64m** (`38s`) | **0.59m** (`35s`) | 0.6m / 0.6m | 0.6m / 0.6m | `<0.2m` | Disk I/O verification |
+| `stitch_raccords_pass1` | **17.71m** (`1,062s`) | **18.00m** (`1,080s`) | **2.20m / 2.24m** (`8.0x`, `2a09a72`) | **2.20m / 2.24m** | `<2m` | **CRUSHED** (C++17 cell-grouped matcher + binary IPC + face cache) |
+| `score_seams_embed` | **35.10m** (`2,106s`) | **35.31m** (`2,119s`) | **1.09m / 1.10m** (`~32x`, `2a09a72`*) | **1.09m / 1.10m** | `<2-3m` | **CRUSHED** (C++17 `.femb` 5.9s + `hw=32` cache + `HopperFast` fallback) |
+| `stitch_raccords` (p2) | **13.67m** (`820s`) | **13.20m** (`792s`) | **0.68m / 0.66m** (`20.0x`, `2a09a72`) | **0.68m / 0.66m** | `<1-2m` | **CRUSHED** (`--load-face-cache` 0.66s + C++17 Global UF) |
+| `export_and_render` | **16.04m** (`962s`) | **14.01m** (`841s`) | **5.84m / 5.10m** (`2.74x`, `2a09a72`) | **5.84m / 5.10m** | `<2-3m` | C++17 remesh + opt-in OBJ/PLY (`32.6G->2.7G`); further `5.1m->1.5m` upside |
+| `verify_tifxyz` | **0.64m** (`38s`) | **0.59m** (`35s`) | **0.05m / 0.04m** (`13.3x`, `2a09a72`) | **0.05m / 0.04m** | `<0.2m` | **CRUSHED** (`--jobs 32`, `2.66s`) |
 | `studio_infer` (100% 2400) | **181.42m** (`10,885s`) | **178.86m** (`10,732s`) | 181.4m / 178.9m | 181.4m / 178.9m | `<18-25m` | `inf` = 95% (`69.4%` SM90 cuDNN conv + `26%` Triton), `sign=both` 2x, stride=64, 1x GH200 |
-| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **13.29h / 9.01h (1.00x)** | **13.29h / 9.01h (1.00x)** | **`<54-80m` (10x+)** | |
+| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **12.07h / 7.81h (`1.10x / 1.15x`)** | **12.07h / 7.81h** | **`<54-80m` (10x+)** | Stage 2 `81.1m -> 9.15m` (`8.87x`) verified! Stage 1 + Studio gates pending |
+
+*\*`score_seams_embed` `~1.1m` reflects Stage 1 writing `hw=32` `face_embed_cache` (`5.9s` C++17 `.femb` CPU scorer + tiny fallback).*
 
 ### B. AtlasLarge Training (`78.68M` params)
 
@@ -53,6 +55,8 @@ Last updated: `2026-12-02 07:09 UTC`
 | 1 | `972fac7` | Studio / Clarity | `@studio-kernel-eng` | `text_clarity.py` (`4.5s`/2400 sheets) + byte-identical inline `subturbo_v2` WebP thumbs | Inline (`0m` separate thumb pass) | PASS (visual Top-20 Greek clarity PASS on `0211` & `1545`, 100% byte-identical thumbs) | `13.29h / 9.01h` (1x) |
 | 2 | `513afb2` | Pipeline / UI | `@cluster-orchestrator` | Turnkey scroll-agnostic `work/pipeline/*`, `Text Clarity ↓` default sort on `:8910`/`:8911`, docs | Enabler (`0.4s` auto-config, dual-GH200 orchestration) | PASS (17/17 tests, `:8910`/`:8911` 200 OK, 14/14 repo gate) | `13.29h / 9.01h` (1x) |
 | 3 | `128dee0` | Stage 0 Mining | `@train-speed-eng` | 64-core scroll-agnostic `mine_scroll_pool.py` (SharedMemory Z-band arena + async S3 + fast `targets.py`) | **`1.8–3.27x`** (`10.2m -> 2.96m` 1x GH200, `<1.5–2.7m` 2x) | PASS (bit-exact `draw_patch_in_box`/`targets.py`; 4/4 + 3/3 tests, 4/4 repo gate) | `13.29h / 9.01h` (infer) |
+| 4 | `77ea963` | HW Profile / E2E | `@cluster-orchestrator` | `hw_profile.py` (GH200/H100/generic/CPU auto-detect) + Stage 0 wiring in `run_scroll_e2e.py` + docs | Enabler (safe GH200 SM90/C2C/FP8 with portable fallback) | PASS (10/10 unit+E2E tests, 8/8 repo gate) | `13.29h / 9.01h` (1x) |
+| 5 | `2a09a72` | Stage 2 Full | `@stage2-cpp-eng` + `@cluster-orchestrator` | C++17+OpenMP stitch/seam/remesh/UF + binary IPC + Pass1->Pass2 face cache + opt-in OBJ/PLY + parallel verify | **`8.87x`** (`81.1m -> 9.15m` on `1545`: p1 `8.0x`, seam `~32x`, p2 `20.0x`, export `2.74x`, verify `13.3x`) | PASS `--mode strict` (`0.0%` diff, `seam_iou=100%`, `min_mask_iou=1.0`, `max_xyz=0.00024 vx`) | **`12.07h / 7.81h`** (1x, saves `1.2h`) |
 
 *(Updated promptly upon each `@verifier` sign-off + pushed `origin/main` SHA.)*
 

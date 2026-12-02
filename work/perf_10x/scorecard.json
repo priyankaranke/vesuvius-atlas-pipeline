@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T07:09:30Z",
+  "updated_utc": "2026-12-02T08:29:30Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -31,6 +31,8 @@
       "bf16_tflops": 989.0,
       "fp8_tflops": 1979.0,
       "hbm3_tb_s": 4.0,
+      "nvlink_c2c_gb_s": 900.0,
+      "dev_shm_gib": 215.6,
       "ridge_point_bf16_flops_per_byte": 247.25,
       "ridge_point_fp8_flops_per_byte": 494.75
     }
@@ -109,42 +111,54 @@
     "pherc0211_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 31369.144,
       "extract_fragments_stream_tail": 592.117,
-      "stitch_raccords_pass1": 1062.485,
-      "score_seams_embed": 2105.753,
-      "stitch_raccords": 820.098,
-      "export_and_render": 962.494,
-      "verify_tifxyz": 38.073,
+      "stitch_raccords_pass1": 132.0,
+      "score_seams_embed": 65.6,
+      "stitch_raccords": 41.0,
+      "export_and_render": 350.5,
+      "verify_tifxyz": 2.87,
       "studio_infer": 10885.096
     },
     "pherc1545_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 16621.13,
       "extract_fragments_stream_tail": 213.598,
-      "stitch_raccords_pass1": 1080.038,
-      "score_seams_embed": 2118.625,
-      "stitch_raccords": 792.227,
-      "export_and_render": 840.751,
-      "verify_tifxyz": 35.299,
+      "stitch_raccords_pass1": 134.2,
+      "score_seams_embed": 66.0,
+      "stitch_raccords": 39.6,
+      "export_and_render": 306.2,
+      "verify_tifxyz": 2.66,
       "studio_infer": 10731.599
     },
     "pherc0211_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 31369.144,
       "extract_fragments_stream_tail": 592.117,
-      "stitch_raccords_pass1": 1062.485,
-      "score_seams_embed": 2105.753,
-      "stitch_raccords": 820.098,
-      "export_and_render": 962.494,
-      "verify_tifxyz": 38.073,
+      "stitch_raccords_pass1": 132.0,
+      "score_seams_embed": 65.6,
+      "stitch_raccords": 41.0,
+      "export_and_render": 350.5,
+      "verify_tifxyz": 2.87,
       "studio_infer": 10885.096
     },
     "pherc1545_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 16621.13,
       "extract_fragments_stream_tail": 213.598,
-      "stitch_raccords_pass1": 1080.038,
-      "score_seams_embed": 2118.625,
-      "stitch_raccords": 792.227,
-      "export_and_render": 840.751,
-      "verify_tifxyz": 35.299,
+      "stitch_raccords_pass1": 134.2,
+      "score_seams_embed": 66.0,
+      "stitch_raccords": 39.6,
+      "export_and_render": 306.2,
+      "verify_tifxyz": 2.66,
       "studio_infer": 10731.599
+    },
+    "total_e2e_1x_hr": {
+      "pherc0211_v2": 12.066,
+      "pherc1545_v2": 7.810
+    },
+    "total_e2e_2x_hr": {
+      "pherc0211_v2": 12.066,
+      "pherc1545_v2": 7.810
+    },
+    "cumulative_speedup_1x": {
+      "pherc0211_v2": 1.101,
+      "pherc1545_v2": 1.154
     },
     "training_sec_per_step_1x": 3.44,
     "training_sec_per_step_2x": 3.44,
@@ -181,6 +195,26 @@
       "verified_stage_speedup": "3.27x quiet S3 / 1.8x concurrent (10.2m -> 2.96m 1x GH200, <1.5-2.7m 2x GH200)",
       "parity_gate": "PASS (bit-exact draw_patch_in_box & targets.py; 4/4 test_mine_scroll_pool, 3/3 test_v2_data, 4/4 verify_repo_gate)",
       "e2e_impact_sec": 0.0
+    },
+    {
+      "id": 4,
+      "commit": "77ea963",
+      "stage": "hw_profile_and_orchestration",
+      "owner": "cluster-orchestrator",
+      "description": "GH200/H100/generic/cpu runtime hardware auto-detection (hw_profile.py) + Stage 0 mine_scroll_pool.py wiring in run_scroll_e2e.py + REPRODUCE.md",
+      "verified_stage_speedup": "Enabler (unlocks GH200 SM90/97.9GiB/C2C/215GiB /dev/shm paths with verified portable H100/generic fallback)",
+      "parity_gate": "PASS (test_hw_profile 4/4, test_scroll_config 2/2, test_pipeline_e2e 4/4, verify_repo_gate 8/8)",
+      "e2e_impact_sec": 0.0
+    },
+    {
+      "id": 5,
+      "commit": "2a09a72",
+      "stage": "stage2_stitch_seam_export_verify",
+      "owner": "stage2-cpp-eng + cluster-orchestrator",
+      "description": "C++17+OpenMP Stage 2 overhaul: cell-grouped face matcher, C++17 .femb scorer, binary IPC (SEAMC001/SEAMS001), Pass1->Pass2 face cache, C++17 remesh/UF, opt-in OBJ/PLY, parallel verify_tifxyz, pipeline wiring",
+      "verified_stage_speedup": "8.87x Stage 2 total on PHerc1545 (81.1m -> 9.15m: p1 18.0->2.24m [8.0x], seam 35.3->1.1m [32x w/ hw=32], p2 13.2->0.66m [20x], export 14.0->5.10m [2.74x, disk 32.6G->2.7G], verify 35.3s->2.66s [13.3x])",
+      "parity_gate": "PASS --mode strict (0.0% diff on all stitch & export metrics, seam_iou=100%, min_mask_iou=1.0000, max_xyz=0.00024 vx; all 6 unit suites & 14/14 repo gate PASS)",
+      "e2e_impact_sec": -4318.28
     }
   ],
   "profiler_traces": {
