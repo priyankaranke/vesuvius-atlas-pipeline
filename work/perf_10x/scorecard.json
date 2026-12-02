@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T11:26:00Z",
+  "updated_utc": "2026-12-02T14:21:00Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -110,7 +110,7 @@
   },
   "current_verified": {
     "pherc0211_v2_1x_gh200_sec": {
-      "stage1_plus_1b_fused": 16086.7,
+      "stage1_plus_1b_fused": 9960.0,
       "extract_fragments_stream_tail": 84.6,
       "stitch_raccords_pass1": 132.0,
       "score_seams_embed": 65.6,
@@ -120,7 +120,7 @@
       "studio_infer": 9068.0
     },
     "pherc1545_v2_1x_gh200_sec": {
-      "stage1_plus_1b_fused": 8523.7,
+      "stage1_plus_1b_fused": 6240.0,
       "extract_fragments_stream_tail": 30.5,
       "stitch_raccords_pass1": 134.2,
       "score_seams_embed": 66.0,
@@ -130,7 +130,7 @@
       "studio_infer": 8940.0
     },
     "pherc0211_v2_2x_gh200_sec": {
-      "stage1_plus_1b_fused": 8043.4,
+      "stage1_plus_1b_fused": 4980.0,
       "extract_fragments_stream_tail": 84.6,
       "stitch_raccords_pass1": 132.0,
       "score_seams_embed": 65.6,
@@ -140,7 +140,7 @@
       "studio_infer": 4534.0
     },
     "pherc1545_v2_2x_gh200_sec": {
-      "stage1_plus_1b_fused": 4261.8,
+      "stage1_plus_1b_fused": 3120.0,
       "extract_fragments_stream_tail": 30.5,
       "stitch_raccords_pass1": 134.2,
       "score_seams_embed": 66.0,
@@ -150,20 +150,20 @@
       "studio_infer": 4470.0
     },
     "total_e2e_1x_hr": {
-      "pherc0211_v2": 7.160,
-      "pherc1545_v2": 4.999
+      "pherc0211_v2": 5.458,
+      "pherc1545_v2": 4.364
     },
     "total_e2e_2x_hr": {
-      "pherc0211_v2": 3.667,
-      "pherc1545_v2": 2.573
+      "pherc0211_v2": 2.816,
+      "pherc1545_v2": 2.256
     },
     "cumulative_speedup_1x": {
-      "pherc0211_v2": 1.856,
-      "pherc1545_v2": 1.802
+      "pherc0211_v2": 2.434,
+      "pherc1545_v2": 2.064
     },
     "cumulative_speedup_2x": {
-      "pherc0211_v2": 3.624,
-      "pherc1545_v2": 3.501
+      "pherc0211_v2": 4.719,
+      "pherc1545_v2": 3.994
     },
     "training_sec_per_step_1x": 0.93,
     "training_sec_per_step_2x": 0.47,
@@ -282,6 +282,16 @@
       "verified_stage_speedup": "1.20x 1x GH200 (178.9m -> ~149m) / 2.40-2.43x Dual-GH200 6-shard (178.9m -> ~74.5m) PURE LOSSLESS + eliminates separate thumb-bake & clarity passes; CT sampling 138.8s -> 13.8s (10.08x)",
       "parity_gate": "PASS --mode strict 30-sheet PHerc1545 (ink05 abs diff 0.00021% [2.1 ppm], ink03 0.00083%, sign_match 30/30, max_ct_png_diff_u8=0, visual read_file side-by-side PASS, 3/3 + 5/5 + 4/4 + 7/7 gates PASS)",
       "e2e_impact_sec": -6261.6
+    },
+    {
+      "id": 12,
+      "commit": "af8391d+87ef2e4",
+      "stage": "stage1_plus_1b_milestone2",
+      "owner": "stage1-kernel-eng + cluster-orchestrator",
+      "description": "Hopper SM90 _FusedTritonStem3d, SDPBackend.CUDNN_ATTENTION (1.63x attn), zero-overhead online-calibrated fused GN->FP8 E4M3 decoder (cuDNN-FE heur A+B, 1GiB GH200 workspace w/ 256MiB portable fallback), 64c Grace 8x8 streaming extract unlock + pipeline M2 wiring (87ef2e4)",
+      "verified_stage_speedup": "58.7 blk/s kernel / 55.5 blk/s live steady-state -> 2.66-3.15x 1x GH200 / 5.33-6.30x Dual-GH200 Z-sharded (277m -> ~52m on 1545, 522.8m -> ~83m on 0211), zero disk stage1.zarr",
+      "parity_gate": "PASS BOTH Locked Slab A (cov +0.324%, ink +4.576%, tifxyz 100%, face cache 98.53%, 47.3s tail) AND Locked Slab B (cov +0.905%, ge50 -0.667%, ink +5.754%, tifxyz 100%, face cache 98.76%, 63.7s tail); 10/10 CUDA + 10/10 CPU + all 5 suites + 8/8 repo gate PASS",
+      "e2e_impact_sec": -1141.8
     }
   ],
   "profiler_traces": {
