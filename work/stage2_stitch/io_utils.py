@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -54,6 +55,47 @@ class PredictionVolume:
     normal_axis_order: str  # "xyz" or "zyx"
     scan_url: Optional[str] = None
     attrs: Optional[Dict[str, Any]] = None
+    _band_chunk_cache: OrderedDict = field(default_factory=OrderedDict, repr=False, compare=False)
+    _band_chunk_cache_max: int = 0
+    _band_local_dir: Optional[str] = field(default=None, init=False, repr=False, compare=False)
+    _band_dim_sep: str = field(default=".", init=False, repr=False, compare=False)
+    _band_compressor: Any = field(default=None, init=False, repr=False, compare=False)
+    _band_fill_u8: int = field(default=0, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._band_chunk_cache_max <= 0:
+            ram_gb = 64.0
+            try:
+                ram_gb = (os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")) / (1024.0 ** 3)
+            except Exception:
+                pass
+            if ram_gb >= 200.0:
+                self._band_chunk_cache_max = 1024
+            elif ram_gb >= 64.0:
+                self._band_chunk_cache_max = 512
+            else:
+                self._band_chunk_cache_max = 256
+        # Enable zero-overhead direct local DirectoryStore chunk reading when safe
+        try:
+            b = self.band
+            if (
+                not isinstance(b, np.ndarray)
+                and hasattr(b, "store")
+                and hasattr(b.store, "path")
+                and getattr(b, "order", None) == "C"
+                and getattr(b, "dtype", None) == np.uint8
+                and not getattr(b, "filters", None)
+                and len(getattr(b, "chunks", ())) == 3
+            ):
+                base_dir = os.path.join(str(b.store.path), str(getattr(b, "path", "")))
+                if os.path.isdir(base_dir):
+                    self._band_local_dir = base_dir
+                    self._band_dim_sep = str(getattr(b, "_dimension_separator", ".") or ".")
+                    self._band_compressor = getattr(b, "compressor", None)
+                    fv = getattr(b, "fill_value", 0)
+                    self._band_fill_u8 = int(fv) if fv is not None else 0
+        except Exception:
+            self._band_local_dir = None
 
     @property
     def z0(self) -> int:
@@ -67,6 +109,46 @@ class PredictionVolume:
     def x0(self) -> int:
         return self.origin_zyx[2]
 
+    def _get_band_chunk(self, cz: int, cy: int, cx: int, ch_z: int, ch_y: int, ch_x: int) -> np.ndarray:
+        key = (cz, cy, cx)
+        cache = self._band_chunk_cache
+        arr = cache.get(key)
+        if arr is not None:
+            cache.move_to_end(key)
+            return arr
+        D, H, W = self.shape_zyx
+        z0 = cz * ch_z
+        z1 = min(D, z0 + ch_z)
+        y0 = cy * ch_y
+        y1 = min(H, y0 + ch_y)
+        x0 = cx * ch_x
+        x1 = min(W, x0 + ch_x)
+        arr = None
+        if self._band_local_dir is not None:
+            sep = self._band_dim_sep
+            fp = os.path.join(self._band_local_dir, f"{cz}{sep}{cy}{sep}{cx}")
+            try:
+                with open(fp, "rb") as fh:
+                    raw = fh.read()
+                comp = self._band_compressor
+                dec = comp.decode(raw) if comp is not None else raw
+                full = np.frombuffer(dec, dtype=np.uint8).reshape(ch_z, ch_y, ch_x)
+                dz_c, dy_c, dx_c = z1 - z0, y1 - y0, x1 - x0
+                if dz_c == ch_z and dy_c == ch_y and dx_c == ch_x:
+                    arr = full
+                else:
+                    arr = np.ascontiguousarray(full[:dz_c, :dy_c, :dx_c], dtype=np.uint8)
+            except FileNotFoundError:
+                arr = np.full((z1 - z0, y1 - y0, x1 - x0), self._band_fill_u8, dtype=np.uint8)
+            except Exception:
+                arr = None
+        if arr is None:
+            arr = np.ascontiguousarray(self.band[z0:z1, y0:y1, x0:x1], dtype=np.uint8)
+        cache[key] = arr
+        if len(cache) > self._band_chunk_cache_max:
+            cache.popitem(last=False)
+        return arr
+
     def read_band_subvolume(
         self,
         z_lo: int,
@@ -78,9 +160,51 @@ class PredictionVolume:
     ) -> np.ndarray:
         """Read ONLY the band slice [z_lo:z_hi, y_lo:y_hi, x_lo:x_hi] as contiguous uint8.
 
-        Reading band first lets extract_fragments.py skip reading the 3x larger
-        normal array (~1.05 GB per 704^3 cube) on empty air cubes.
+        Uses an in-process LRU chunk cache for small tiled reads against Zarr stores
+        (100% lossless, avoids re-decompressing the same 128^3 Blosc chunks 50x).
         """
+        dz = z_hi - z_lo
+        dy = y_hi - y_lo
+        dx = x_hi - x_lo
+        if (
+            self._band_chunk_cache_max > 0
+            and hasattr(self.band, "chunks")
+            and not isinstance(self.band, np.ndarray)
+            and 0 < dz <= 256
+            and 0 < dy <= 256
+            and 0 < dx <= 256
+        ):
+            chunks = self.band.chunks
+            if len(chunks) == 3:
+                ch_z, ch_y, ch_x = int(chunks[0]), int(chunks[1]), int(chunks[2])
+                cz0, cz1 = z_lo // ch_z, (z_hi - 1) // ch_z
+                cy0, cy1 = y_lo // ch_y, (y_hi - 1) // ch_y
+                cx0, cx1 = x_lo // ch_x, (x_hi - 1) // ch_x
+                if cz0 == cz1 and cy0 == cy1 and cx0 == cx1:
+                    c = self._get_band_chunk(cz0, cy0, cx0, ch_z, ch_y, ch_x)
+                    oz, oy, ox = cz0 * ch_z, cy0 * ch_y, cx0 * ch_x
+                    return np.ascontiguousarray(
+                        c[z_lo - oz : z_hi - oz, y_lo - oy : y_hi - oy, x_lo - ox : x_hi - ox],
+                        dtype=np.uint8,
+                    )
+                out = np.empty((dz, dy, dx), dtype=np.uint8)
+                for cz in range(cz0, cz1 + 1):
+                    oz = cz * ch_z
+                    sz0 = max(z_lo, oz)
+                    sz1 = min(z_hi, oz + ch_z)
+                    for cy in range(cy0, cy1 + 1):
+                        oy = cy * ch_y
+                        sy0 = max(y_lo, oy)
+                        sy1 = min(y_hi, oy + ch_y)
+                        for cx in range(cx0, cx1 + 1):
+                            ox = cx * ch_x
+                            sx0 = max(x_lo, ox)
+                            sx1 = min(x_hi, ox + ch_x)
+                            c = self._get_band_chunk(cz, cy, cx, ch_z, ch_y, ch_x)
+                            out[sz0 - z_lo : sz1 - z_lo, sy0 - y_lo : sy1 - y_lo, sx0 - x_lo : sx1 - x_lo] = (
+                                c[sz0 - oz : sz1 - oz, sy0 - oy : sy1 - oy, sx0 - ox : sx1 - ox]
+                            )
+                return out
         return np.ascontiguousarray(
             self.band[z_lo:z_hi, y_lo:y_hi, x_lo:x_hi], dtype=np.uint8
         )

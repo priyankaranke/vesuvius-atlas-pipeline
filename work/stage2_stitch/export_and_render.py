@@ -37,6 +37,7 @@ import os
 import struct
 import time
 import uuid as uuid_lib
+from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -70,6 +71,32 @@ def _init_single_thread_blas() -> None:
         from threadpoolctl import threadpool_limits
 
         threadpool_limits(limits=1)
+    except Exception:
+        pass
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_fd = min(4096, hard) if hard > 0 else 4096
+        if soft < target_fd:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_fd, hard))
+    except Exception:
+        pass
+
+
+def _init_omp_threads_worker(n_threads: int) -> None:
+    """Worker initializer for giant sheets using explicit OpenMP inside C++17 PCG."""
+    os.environ["OMP_NUM_THREADS"] = str(max(1, int(n_threads)))
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["NUMEXPR_NUM_THREADS"] = "1"
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target_fd = min(4096, hard) if hard > 0 else 4096
+        if soft < target_fd:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_fd, hard))
     except Exception:
         pass
 
@@ -308,9 +335,9 @@ def _smooth_normals_and_build_graph(
       comp_keep  : int32 (K_main,) indices of nodes in main connected component
     """
     K = len(pts)
-    tree = cKDTree(pts, compact_nodes=False, balanced_tree=False)
     r_nbr = max(2.6 * s_graph, 6.0)
     k_query = min(18, K)
+    tree = cKDTree(pts, compact_nodes=False, balanced_tree=False)
     dists, nbrs = tree.query(pts, k=k_query, distance_upper_bound=r_nbr)
     if k_query == 1:
         dists = dists[:, None]
@@ -345,8 +372,11 @@ def _smooth_normals_and_build_graph(
     eu = src_i[e_ok].astype(np.int32)
     ev = dst_j[e_ok].astype(np.int32)
 
-    # Fast Numba connected components; bridge tiny seam gaps up to max(5*s_graph, 16 vx)
-    roots = _uf_connected_components_nb(K, eu, ev)
+    # Fast C++17 (or Numba fallback) connected components; bridge tiny seam gaps up to max(5*s_graph, 16 vx)
+    if _cpp_accel.is_available():
+        roots = _cpp_accel.uf_connected_components_cpp(K, eu, ev)
+    else:
+        roots = _uf_connected_components_nb(K, eu, ev)
     uniq_roots, inv_r, counts_r = np.unique(roots, return_inverse=True, return_counts=True)
 
     if len(uniq_roots) > 1:
@@ -453,12 +483,17 @@ def _parameterize_sheet_uv(
     good_tu = (tu_len[:, 0] >= 0.15)
     t_u[good_tu] /= tu_len[good_tu]
 
-    # Build flat CSR adjacency once (zero Python tuple/list overhead even at 3M+ nodes!)
+    # Build flat CSR adjacency once (C++17 zero-Numba when available!)
+    use_cpp = _cpp_accel.is_available()
     empty_w = np.zeros(0, dtype=np.float64)
     if not np.all(good_tu) and np.any(good_tu):
         dummy_d = np.zeros(len(eu), dtype=np.float64)
-        indptr, nbrs, _, _, _, deg = _build_undirected_csr_nb(K, eu, ev, dummy_d, dummy_d, empty_w)
-        _propagate_tu_nb(indptr, nbrs, nrm, t_u, good_tu)
+        if use_cpp:
+            indptr, nbrs, _, _, _, deg = _cpp_accel.build_undirected_csr_cpp(K, eu, ev, dummy_d, dummy_d, empty_w)
+            _cpp_accel.propagate_tu_cpp(indptr, nbrs, nrm, t_u, good_tu)
+        else:
+            indptr, nbrs, _, _, _, deg = _build_undirected_csr_nb(K, eu, ev, dummy_d, dummy_d, empty_w)
+            _propagate_tu_nb(indptr, nbrs, nrm, t_u, good_tu)
 
     # Local v-tangent orthogonal to both nrm and t_u: t_v = normalize(t_u x n)
     t_v = np.cross(t_u, nrm.astype(np.float64))
@@ -478,13 +513,19 @@ def _parameterize_sheet_uv(
     w_e = 1.0 / elen2
 
     # Build final CSR with edge differentials & weights once
-    indptr, nbrs, out_du, out_dv, out_w, deg = _build_undirected_csr_nb(K, eu, ev, du_e, dv_e, w_e)
+    if use_cpp:
+        indptr, nbrs, out_du, out_dv, out_w, deg = _cpp_accel.build_undirected_csr_cpp(K, eu, ev, du_e, dv_e, w_e)
+    else:
+        indptr, nbrs, out_du, out_dv, out_w, deg = _build_undirected_csr_nb(K, eu, ev, du_e, dv_e, w_e)
 
     # Pick central highest-degree node as anchor
     root = int(np.argmax(deg))
 
-    # Fast Numba CSR BFS spanning-tree initialization
-    u0, v0 = _bfs_init_uv_nb(indptr, nbrs, out_du, out_dv, root)
+    # Fast CSR BFS spanning-tree initialization
+    if use_cpp:
+        u0, v0 = _cpp_accel.bfs_init_uv_cpp(indptr, nbrs, out_du, out_dv, root)
+    else:
+        u0, v0 = _bfs_init_uv_nb(indptr, nbrs, out_du, out_dv, root)
 
     # Check if linear Z-projection applies BEFORE running CG on v (skips half of CG solves!)
     abs_nv = np.abs(nrm @ e_v)
@@ -688,9 +729,15 @@ def _fill_enclosed_grid_holes(
 
     n_holes_filled = 0
     n_cells_filled = 0
+    obj_slices = ndimage.find_objects(labels)
 
     for cid in cand_ids:
-        hr, hc = np.nonzero(labels == cid)
+        sl = obj_slices[cid - 1]
+        if sl is None:
+            continue
+        hr_l, hc_l = np.nonzero(labels[sl] == cid)
+        hr = hr_l + sl[0].start
+        hc = hc_l + sl[1].start
         m = len(hr)
         r_lo, r_hi = int(hr.min()), int(hr.max())
         c_lo, c_hi = int(hc.min()), int(hc.max())
@@ -971,15 +1018,26 @@ def _parabolic_lock_points_to_band_ridge(
         sub = np.ascontiguousarray(pred_vol.read_band_subvolume(lz0, lz1, ly0, ly1, lx0, lx1), dtype=np.uint8)
         loc = np.stack([sx - lx0, sy - ly0, sz - lz0], axis=1).astype(np.float32)
         nrm_seg = np.ascontiguousarray(nrm_xyz[seg], dtype=np.float32)
-        deltas = _parabolic_snap_batch_nb(
-            sub,
-            loc,
-            nrm_seg,
-            float(max_shift_vx),
-            float(step_vx),
-            float(min_band_u8),
-            bool(valley_guard),
-        )
+        if _cpp_accel.is_available():
+            deltas = _cpp_accel.parabolic_snap_batch_cpp(
+                sub,
+                loc,
+                nrm_seg,
+                float(max_shift_vx),
+                float(step_vx),
+                float(min_band_u8),
+                bool(valley_guard),
+            )
+        else:
+            deltas = _parabolic_snap_batch_nb(
+                sub,
+                loc,
+                nrm_seg,
+                float(max_shift_vx),
+                float(step_vx),
+                float(min_band_u8),
+                bool(valley_guard),
+            )
         moved = np.abs(deltas) > 1e-4
         if np.any(moved):
             m_seg = seg[moved]
@@ -1083,12 +1141,18 @@ def _close_thin_bend_cracks(
     counts = np.bincount(labels.ravel())
     n_closed = 0
     n_cells = 0
+    obj_slices = ndimage.find_objects(labels)
 
     for cid in range(1, n_comp + 1):
         m = int(counts[cid])
         if m <= 0 or m > max_crack_cells:
             continue
-        hr, hc = np.nonzero(labels == cid)
+        sl = obj_slices[cid - 1]
+        if sl is None:
+            continue
+        hr_l, hc_l = np.nonzero(labels[sl] == cid)
+        hr = hr_l + sl[0].start
+        hc = hc_l + sl[1].start
         r_lo, r_hi = int(hr.min()), int(hr.max())
         c_lo, c_hi = int(hc.min()), int(hc.max())
 
@@ -1371,20 +1435,36 @@ def _smooth_cube_seam_ripples(
             active = (band_weight > 0.0) & valid_mask
             ar, ac = np.nonzero(active)
             if len(ar) > 0:
-                work_xyz = _smooth_seam_band_iters_nb(
-                    work_xyz,
-                    orig_xyz,
-                    nrm_grid,
-                    valid_mask,
-                    band_weight,
-                    ar.astype(np.int32),
-                    ac.astype(np.int32),
-                    max(1, int(n_iters)),
-                    float(2.0 * grid_step),
-                    float(lambda_tan),
-                    float(lambda_nrm),
-                    float(max_normal_shift_vx),
-                )
+                if _cpp_accel.is_available():
+                    work_xyz = _cpp_accel.smooth_seam_band_iters_cpp(
+                        work_xyz,
+                        orig_xyz,
+                        nrm_grid,
+                        valid_mask,
+                        band_weight,
+                        ar.astype(np.int32),
+                        ac.astype(np.int32),
+                        max(1, int(n_iters)),
+                        float(2.0 * grid_step),
+                        float(lambda_tan),
+                        float(lambda_nrm),
+                        float(max_normal_shift_vx),
+                    )
+                else:
+                    work_xyz = _smooth_seam_band_iters_nb(
+                        work_xyz,
+                        orig_xyz,
+                        nrm_grid,
+                        valid_mask,
+                        band_weight,
+                        ar.astype(np.int32),
+                        ac.astype(np.int32),
+                        max(1, int(n_iters)),
+                        float(2.0 * grid_step),
+                        float(lambda_tan),
+                        float(lambda_nrm),
+                        float(max_normal_shift_vx),
+                    )
 
     if pred_vol is not None and ridge_lock_max_vx > 0.0:
         lock_mask = valid_mask if lock_all_vertices else ((band_weight > 0.0) & valid_mask)
@@ -2050,7 +2130,10 @@ def render_mesh_view(
     tri_rgb = np.clip(base_c * shade[:, None], 0, 255).astype(np.uint8)
 
     zbuf = np.full((height, width), 1e30, dtype=np.float32)
-    _rasterize_triangles(sx, sy, sz, all_faces, tri_rgb, img, zbuf)
+    if _cpp_accel.is_available():
+        _cpp_accel.rasterize_triangles_cpp(sx, sy, sz, all_faces, tri_rgb, img, zbuf)
+    else:
+        _rasterize_triangles(sx, sy, sz, all_faces, tri_rgb, img, zbuf)
 
     # Faint bounding-box wireframe matching Timeline_1.mp4
     corners = np.array(
@@ -2184,6 +2267,32 @@ def render_ct_unwrap(
 # ---------------------------------------------------------------------------
 
 
+_WORKER_NPZ_CACHE: "OrderedDict[str, Any]" = OrderedDict()
+_WORKER_NPZ_CACHE_PID: int = -1
+_WORKER_NPZ_CACHE_MAX = 1500
+
+
+def _get_cached_npz(path_str: str) -> Any:
+    global _WORKER_NPZ_CACHE_PID
+    pid = os.getpid()
+    if pid != _WORKER_NPZ_CACHE_PID:
+        _WORKER_NPZ_CACHE.clear()
+        _WORKER_NPZ_CACHE_PID = pid
+    d = _WORKER_NPZ_CACHE.get(path_str)
+    if d is not None:
+        _WORKER_NPZ_CACHE.move_to_end(path_str)
+        return d
+    d = np.load(path_str, allow_pickle=False)
+    _WORKER_NPZ_CACHE[path_str] = d
+    if len(_WORKER_NPZ_CACHE) > _WORKER_NPZ_CACHE_MAX:
+        _, old_d = _WORKER_NPZ_CACHE.popitem(last=False)
+        try:
+            old_d.close()
+        except Exception:
+            pass
+    return d
+
+
 def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Worker function: lazily loads only the needed core_pos/core_nrm arrays for
     one feuille, remeshes to a fold-free tifxyz grid, writes `tifxyz/<name>.tifxyz/`
@@ -2224,19 +2333,19 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     nrm_list = []
     fuid_list = []
     for rel_file, frefs in by_file.items():
-        with np.load(ext_p / rel_file, allow_pickle=False) as d:
-            for fref in frefs:
-                fid = int(fref["frag_id"])
-                pos = d[f"f{fid}_core_pos"]
-                if len(pos) == 0:
-                    continue
-                nrm = d[f"f{fid}_core_nrm"].astype(np.float32) / 127.0
-                nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
-                if int(fref["normal_sign"]) < 0:
-                    nrm = -nrm
-                pts_list.append(pos)
-                nrm_list.append(nrm)
-                fuid_list.append(np.full(len(pos), int(fref["uid"]), dtype=np.int32))
+        d = _get_cached_npz(str(ext_p / rel_file))
+        for fref in frefs:
+            fid = int(fref["frag_id"])
+            pos = d[f"f{fid}_core_pos"]
+            if len(pos) == 0:
+                continue
+            nrm = d[f"f{fid}_core_nrm"].astype(np.float32) / 127.0
+            nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+            if int(fref["normal_sign"]) < 0:
+                nrm = -nrm
+            pts_list.append(pos)
+            nrm_list.append(nrm)
+            fuid_list.append(np.full(len(pos), int(fref["uid"]), dtype=np.int32))
 
     if not pts_list:
         return None
@@ -2272,13 +2381,16 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         voxel_um=voxel_um,
         area_vx2=rem["mesh_area_vx2"],
     )
-    write_single_obj(
-        meshes_dir / f"{name}.obj",
-        rem["verts"],
-        rem["v_nrms"],
-        rem["faces"],
-        color_rgb=color_rgb,
-    )
+    export_single_obj = bool(job.get("export_single_obj", False))
+    export_bundled_mesh = bool(job.get("export_bundled_mesh", False))
+    if export_single_obj:
+        write_single_obj(
+            meshes_dir / f"{name}.obj",
+            rem["verts"],
+            rem["v_nrms"],
+            rem["faces"],
+            color_rgb=color_rgb,
+        )
 
     mesh_area_mm2 = rem["mesh_area_vx2"] * ((voxel_um * 1e-3) ** 2)
     v_per_mm2 = rem["n_verts"] / max(mesh_area_mm2, 1e-6)
@@ -2301,15 +2413,63 @@ def _export_one_feuille_worker(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "color_rgb": list(color_rgb),
         "unwrap": None,
     }
-    out: Dict[str, Any] = {
-        "name": name,
-        "color_rgb": color_rgb,
-        "verts": rem["verts"],
-        "v_nrms": rem["v_nrms"],
-        "v_fuids": rem["v_fuids"],
-        "faces": rem["faces"],
-        "record": record,
-    }
+    if export_bundled_mesh:
+        out: Dict[str, Any] = {
+            "name": name,
+            "color_rgb": color_rgb,
+            "verts": rem["verts"],
+            "v_nrms": rem["v_nrms"],
+            "v_fuids": rem["v_fuids"],
+            "faces": rem["faces"],
+            "record": record,
+        }
+    else:
+        # Lightweight 4x4 strided preview mesh for 1600x1080 renders (16x less IPC & render time!)
+        xyz_g = rem["xyz_grid"]
+        val_g = rem["valid_mask"]
+        fuid_g = rem["fuid_grid"]
+        stride_p = 4 if min(xyz_g.shape[0], xyz_g.shape[1]) >= 24 else 1
+        if stride_p > 1:
+            sub_xyz = xyz_g[::stride_p, ::stride_p]
+            sub_val = val_g[::stride_p, ::stride_p]
+            sub_fuid = fuid_g[::stride_p, ::stride_p]
+            sq = sub_val[:-1, :-1] & sub_val[1:, :-1] & sub_val[:-1, 1:] & sub_val[1:, 1:]
+            if np.any(sq):
+                p00 = sub_xyz[:-1, :-1]
+                p10 = sub_xyz[1:, :-1]
+                p01 = sub_xyz[:-1, 1:]
+                max_e = 2.8 * grid_step * stride_p
+                sq &= (np.linalg.norm(p10 - p00, axis=-1) <= max_e) & (np.linalg.norm(p01 - p00, axis=-1) <= max_e)
+            if np.any(sq):
+                sH, sW = sub_val.shape
+                vi_map = np.full((sH, sW), -1, dtype=np.int32)
+                vr, vc = np.nonzero(sub_val)
+                vi_map[vr, vc] = np.arange(len(vr), dtype=np.int32)
+                p_verts = np.ascontiguousarray(sub_xyz[vr, vc], dtype=np.float32)
+                p_fuids = np.ascontiguousarray(sub_fuid[vr, vc], dtype=np.int32)
+                qr, qc = np.nonzero(sq)
+                tl = vi_map[qr, qc]
+                tr = vi_map[qr, qc + 1]
+                bl = vi_map[qr + 1, qc]
+                br = vi_map[qr + 1, qc + 1]
+                p_faces = np.concatenate([np.stack([bl, tl, tr], axis=1), np.stack([bl, tr, br], axis=1)], axis=0).astype(np.int32)
+            else:
+                p_verts = rem["verts"]
+                p_fuids = rem["v_fuids"]
+                p_faces = rem["faces"]
+        else:
+            p_verts = rem["verts"]
+            p_fuids = rem["v_fuids"]
+            p_faces = rem["faces"]
+        out = {
+            "name": name,
+            "color_rgb": color_rgb,
+            "verts": p_verts,
+            "v_nrms": None,
+            "v_fuids": p_fuids,
+            "faces": p_faces,
+            "record": record,
+        }
     if want_grid:
         out["xyz_grid"] = rem["xyz_grid"]
         out["valid_mask"] = rem["valid_mask"]
@@ -2335,10 +2495,12 @@ def export_and_render_feuilles(
     max_crack_cells: int = 512,
     smooth_seam_ripples: bool = False,
     parabolic_ridge_lock: bool = False,
+    export_bundled_mesh: bool = False,
+    export_single_obj: bool = False,
     workers: int = 1,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """Remesh all stitched `feuilles`, export VC3D `tifxyz` + `.obj`/`.ply` + renders + CT unwraps."""
+    """Remesh all stitched `feuilles`, export VC3D `tifxyz` + renders + CT unwraps (+ optional bundled `.obj`/`.ply`)."""
     t0 = time.perf_counter()
     st_p = Path(stitch_dir)
     out_p = Path(out_dir)
@@ -2350,8 +2512,13 @@ def export_and_render_feuilles(
     for d in (tifxyz_dir, meshes_dir, renders_dir, unwraps_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    with open(st_p / "feuilles_manifest.json", "r", encoding="utf-8") as f:
-        manifest = json.load(f)
+    ge20_path = st_p / "feuilles_manifest_ge20.json"
+    if min_area_mm2 >= 20.0 and ge20_path.is_file():
+        with open(ge20_path, "r", encoding="utf-8") as f:
+            manifest = json.load(f)
+    else:
+        with open(st_p / "feuilles_manifest.json", "r", encoding="utf-8") as f:
+            manifest = json.load(f)
 
     ext_p = Path(manifest["extract_dir"])
     voxel_um = float(manifest["voxel_um"])
@@ -2392,6 +2559,8 @@ def export_and_render_feuilles(
             "max_crack_cells": max_crack_cells,
             "smooth_seam_ripples": smooth_seam_ripples,
             "parabolic_ridge_lock": parabolic_ridge_lock,
+            "export_bundled_mesh": export_bundled_mesh,
+            "export_single_obj": export_single_obj,
             "cube_size": cube_size,
             "origin_zyx": origin_zyx,
             "phase_zyx": phase_zyx,
@@ -2401,7 +2570,8 @@ def export_and_render_feuilles(
 
     if verbose:
         print(
-            f"[export] exporting {len(jobs)} feuilles (grid_step={grid_step}, workers={workers})",
+            f"[export] exporting {len(jobs)} feuilles (grid_step={grid_step}, workers={workers}, "
+            f"bundled_mesh={export_bundled_mesh}, single_obj={export_single_obj})",
             flush=True,
         )
 
@@ -2413,9 +2583,11 @@ def export_and_render_feuilles(
     bundle_colors_frag: List[np.ndarray] = []
     bundle_faces: List[np.ndarray] = []
     v_offset = 0
+    total_full_verts = 0
+    total_full_faces = 0
 
     def _consume_result(res: Optional[Dict[str, Any]]) -> None:
-        nonlocal v_offset
+        nonlocal v_offset, total_full_verts, total_full_faces
         if res is None:
             return
         name = res["name"]
@@ -2425,29 +2597,33 @@ def export_and_render_feuilles(
         v_fuids = res["v_fuids"]
         faces = res["faces"]
         rec = res["record"]
+        total_full_verts += int(rec["n_verts"])
+        total_full_faces += int(rec["n_faces"])
 
-        obj_bundle_items.append(
-            {
-                "name": name,
-                "verts": verts,
-                "v_nrms": v_nrms,
-                "faces": faces,
-                "color_rgb": color_rgb,
-            }
-        )
+        if export_bundled_mesh:
+            obj_bundle_items.append(
+                {
+                    "name": name,
+                    "verts": verts,
+                    "v_nrms": v_nrms,
+                    "faces": faces,
+                    "color_rgb": color_rgb,
+                }
+            )
+            bundle_nrms.append(v_nrms)
         nv = len(verts)
-        c_feu = np.tile(np.array(color_rgb, dtype=np.uint8), (nv, 1))
-        u_fuids = np.unique(v_fuids)
-        c_frg = np.empty((nv, 3), dtype=np.uint8)
-        for uf in u_fuids.tolist():
-            c_frg[v_fuids == uf] = _feuille_color_rgb(abs(uf) * 7 + 3)
+        if nv > 0 and len(faces) > 0:
+            c_feu = np.tile(np.array(color_rgb, dtype=np.uint8), (nv, 1))
+            u_fuids = np.unique(v_fuids)
+            c_frg = np.empty((nv, 3), dtype=np.uint8)
+            for uf in u_fuids.tolist():
+                c_frg[v_fuids == uf] = _feuille_color_rgb(abs(uf) * 7 + 3)
 
-        bundle_verts.append(verts)
-        bundle_nrms.append(v_nrms)
-        bundle_colors_feuille.append(c_feu)
-        bundle_colors_frag.append(c_frg)
-        bundle_faces.append(faces + v_offset)
-        v_offset += nv
+            bundle_verts.append(verts)
+            bundle_colors_feuille.append(c_feu)
+            bundle_colors_frag.append(c_frg)
+            bundle_faces.append(faces + v_offset)
+            v_offset += nv
 
         if ct_sampler is not None and len(exported_records) < n_unwraps and "xyz_grid" in res:
             rec["unwrap"] = render_ct_unwrap(
@@ -2464,7 +2640,7 @@ def export_and_render_feuilles(
             )
 
         exported_records.append(rec)
-        if verbose and (len(exported_records) <= 10 or len(exported_records) % 25 == 0 or len(exported_records) == len(jobs)):
+        if verbose and (len(exported_records) <= 10 or len(exported_records) % 50 == 0 or len(exported_records) == len(jobs)):
             print(
                 f"[export] [{len(exported_records)}/{len(jobs)}] {name}: grid={tuple(rec['grid_shape_hw'])}, "
                 f"verts={rec['n_verts']} ({rec['verts_per_mm2']:.1f}/mm^2), "
@@ -2475,29 +2651,59 @@ def export_and_render_feuilles(
 
     if workers > 1 and len(jobs) > 1:
         _cpp_accel.is_available()
+        # Keep top `workers` largest sheets at front (chunksize=1 so giant sheets start immediately
+        # on dedicated workers while remaining workers sweep spatially Z-sorted tail sheets for
+        # high Zarr+NPZ LRU cache locality!).
+        split_k = min(len(jobs), workers)
+        head_jobs = jobs[:split_k]
+        tail_jobs = jobs[split_k:]
+        if tail_jobs:
+            tail_jobs = sorted(
+                tail_jobs,
+                key=lambda j: (
+                    float(j["fd"]["bbox_xyz_min"][2]) + float(j["fd"]["bbox_xyz_max"][2]),
+                    float(j["fd"]["bbox_xyz_min"][1]),
+                    j["idx"],
+                ),
+            )
+
+        results_by_idx: Dict[int, Optional[Dict[str, Any]]] = {}
         with ProcessPoolExecutor(
             max_workers=workers, initializer=_init_single_thread_blas
         ) as ex:
-            for res in ex.map(_export_one_feuille_worker, jobs, chunksize=1):
-                _consume_result(res)
+            futs = [(j["idx"], ex.submit(_export_one_feuille_worker, j)) for j in head_jobs]
+            if tail_jobs:
+                t_iter = ex.map(
+                    _export_one_feuille_worker,
+                    tail_jobs,
+                    chunksize=max(1, min(12, len(tail_jobs) // (workers * 3) + 1)),
+                )
+                for j, res in zip(tail_jobs, t_iter):
+                    results_by_idx[j["idx"]] = res
+            for j_idx, fut in futs:
+                results_by_idx[j_idx] = fut.result()
+
+        for j in jobs:
+            _consume_result(results_by_idx.get(j["idx"]))
     else:
         for job in jobs:
             _consume_result(_export_one_feuille_worker(job))
 
-    # Write bundled colored .obj + .mtl and binary .ply files
+    # Write optional bundled colored .obj + .mtl and binary .ply files, and render preview views
     render_files: Dict[str, str] = {}
     if bundle_verts:
         all_v = np.concatenate(bundle_verts, axis=0)
-        all_n = np.concatenate(bundle_nrms, axis=0)
         all_cf = np.concatenate(bundle_colors_feuille, axis=0)
         all_cg = np.concatenate(bundle_colors_frag, axis=0)
         all_f = np.concatenate(bundle_faces, axis=0)
 
-        write_bundled_obj_and_mtl(out_p / "bundled_feuilles.obj", obj_bundle_items)
-        write_bundled_ply(out_p / "bundled_feuilles.ply", all_v, all_n, all_cf, all_f)
-        write_bundled_ply(out_p / "bundled_fragments.ply", all_v, all_n, all_cg, all_f)
+        if export_bundled_mesh:
+            all_n = np.concatenate(bundle_nrms, axis=0)
+            write_bundled_obj_and_mtl(out_p / "bundled_feuilles.obj", obj_bundle_items)
+            write_bundled_ply(out_p / "bundled_feuilles.ply", all_v, all_n, all_cf, all_f)
+            write_bundled_ply(out_p / "bundled_fragments.ply", all_v, all_n, all_cg, all_f)
 
-        # Render multi-angle 3D verification views in parallel (Numba nogil=True)!
+        # Render multi-angle 3D verification views in parallel!
         views = [
             ("view_frame068.png", (0.18, -0.15, -0.97), (0.0, -1.0, 0.0), -20.0, all_cf),
             ("view_frame066.png", (-0.12, 0.35, -0.93), (0.0, -1.0, 0.0), 15.0, all_cf),
@@ -2525,9 +2731,11 @@ def export_and_render_feuilles(
         "grid_step": float(grid_step),
         "voxel_um": voxel_um,
         "workers": int(workers),
+        "export_bundled_mesh": bool(export_bundled_mesh),
+        "export_single_obj": bool(export_single_obj),
         "n_exported": len(exported_records),
-        "total_verts": int(v_offset),
-        "total_faces": int(sum(len(f) for f in bundle_faces)),
+        "total_verts": int(total_full_verts),
+        "total_faces": int(total_full_faces),
         "renders": render_files,
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "feuilles": exported_records,
@@ -2538,7 +2746,7 @@ def export_and_render_feuilles(
     if verbose:
         print(
             f"[export] finished {len(exported_records)} feuilles "
-            f"({v_offset:,} verts, {summary['total_faces']:,} tris) in {summary['elapsed_s']:.2f}s",
+            f"({total_full_verts:,} verts, {total_full_faces:,} tris) in {summary['elapsed_s']:.2f}s",
             flush=True,
         )
     return summary
@@ -2564,6 +2772,8 @@ def main() -> None:
     ap.add_argument("--smooth-seam-ripples", action="store_true", help="v3.2: Damp cube/fragment seam-boundary ripples with ±0.5 vx parabolic band ridge lock (default: off)")
     ap.add_argument("--parabolic-ridge-lock", action="store_true", help="v3.2: Lock surface vertices within ±0.5 vx onto exact sub-voxel parabolic Stage 1 band ridge (default: off)")
     ap.add_argument("--v32-remesh", action="store_true", help="v3.2 preset: enables --close-thin-cracks and --smooth-seam-ripples (with ±0.5 vx parabolic band ridge lock on seam-smoothed & crack-filled vertices, keeping untouched interior vertices exact)")
+    ap.add_argument("--export-bundled-mesh", action="store_true", help="Opt-in: write multi-GB bundled_feuilles.obj/.ply & bundled_fragments.ply (default: off)")
+    ap.add_argument("--export-single-obj", action="store_true", help="Opt-in: write per-feuille meshes/<name>.obj ASCII files (default: off)")
     ap.add_argument("--jobs", "--workers", dest="workers", type=int, default=1, help="Parallel worker processes across feuilles (default: 1)")
     args = ap.parse_args()
 
@@ -2585,6 +2795,8 @@ def main() -> None:
         max_crack_cells=args.max_crack_cells,
         smooth_seam_ripples=bool(args.smooth_seam_ripples or args.v32_remesh),
         parabolic_ridge_lock=bool(args.parabolic_ridge_lock),
+        export_bundled_mesh=bool(args.export_bundled_mesh),
+        export_single_obj=bool(args.export_single_obj),
         workers=args.workers,
     )
 

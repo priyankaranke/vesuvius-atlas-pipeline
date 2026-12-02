@@ -321,6 +321,7 @@ def run_synthetic_test() -> None:
             render_width=800,
             render_height=600,
             workers=2,
+            export_bundled_mesh=True,
             verbose=True,
         )
         assert exp_manifest["n_exported"] == 4, exp_manifest
@@ -335,6 +336,7 @@ def run_synthetic_test() -> None:
             render_width=400,
             render_height=300,
             workers=1,
+            export_bundled_mesh=True,
             verbose=False,
         )
         assert exp_s1["total_verts"] == exp_manifest["total_verts"] and exp_s1["total_faces"] == exp_manifest["total_faces"]

@@ -992,8 +992,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.only_stage1:
         return 0
 
-    # Stage 2A: Stitch Pass 1
+    # Stage 2A: Stitch Pass 1 (with binary IPC + face-cache replay when supported)
     stitch_script = _CODE_ROOT / "stage2_stitch" / "stitch_raccords.py"
+    seam_script = _CODE_ROOT / "stage1b_embed" / "score_seams_embed.py"
+    use_bin_ipc = _supports_flag(py, stitch_script, "--save-face-cache")
+    cand_file = root / ("seam_candidates.bin" if use_bin_ipc else "seam_candidates.json")
+    scores_file = root / ("seam_embed_scores.bin" if use_bin_ipc else "seam_embed_scores.json")
+    face_cache_file = root / "face_cache.pkl"
+
     if should_run("stitch_raccords_pass1"):
         st1 = [
             py, str(stitch_script),
@@ -1003,22 +1009,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--strict-one-to-one",
             "--corner-min-voxels", "0",
             "--min-cannot-link-hits", "12",
-            "--dump-candidates", str(root / "seam_candidates.json"),
+            "--dump-candidates", str(cand_file),
             "--dump-min-feuille-area-mm2", "0.0",
             "--jobs", str(args.stitch_jobs),
             "--v33-stitch",
         ]
+        if use_bin_ipc:
+            st1 += ["--save-face-cache", str(face_cache_file)]
+        if _supports_flag(py, stitch_script, "--skip-manifest"):
+            st1.append("--skip-manifest")
         _run_cmd_logged(root, timings_path, timings, "stitch_raccords_pass1", st1, cpu_env, use_gpu=False)
 
-    # Stage 2B: Seam Embed Oracle
-    seam_script = _CODE_ROOT / "stage1b_embed" / "score_seams_embed.py"
+    # Stage 2B: Seam Embed Oracle (C++17 .femb reader + HopperFastAtlasLarge fallback)
     if should_run("score_seams_embed"):
         sc_cmd = [
             py, str(seam_script),
-            "--candidates", str(root / "seam_candidates.json"),
+            "--candidates", str(cand_file),
             "--atlas-large-checkpoint", active_ckpt,
             "--face-embed-cache", str(root / "face_embed_cache"),
-            "--output", str(root / "seam_embed_scores.json"),
+            "--output", str(scores_file),
             "--scan-url", str(cfg["ct_url"]),
             "--channels-last-3d",
             "--batch-size", str(args.infer_batch_size),
@@ -1028,9 +1037,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--compile",
             "--resume",
         ]
+        if _supports_flag(py, seam_script, "--face-cache-workers"):
+            sc_cmd += ["--face-cache-workers", str(min(16, max(1, prof.hw.cpu_cores // 4)))]
+        if not prof.use_hopper_sm90 and _supports_flag(py, seam_script, "--no-hopper-fast"):
+            sc_cmd.append("--no-hopper-fast")
         _run_cmd_logged(root, timings_path, timings, "score_seams_embed", sc_cmd, gpu_env, use_gpu=True)
 
-    # Stage 2C: Stitch Pass 2
+    # Stage 2C: Stitch Pass 2 (replaying face_cache.pkl when available)
     if should_run("stitch_raccords"):
         st2 = [
             py, str(stitch_script),
@@ -1040,13 +1053,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "--strict-one-to-one",
             "--corner-min-voxels", "0",
             "--min-cannot-link-hits", "12",
-            "--embed-seams", str(root / "seam_embed_scores.json"),
+            "--embed-seams", str(scores_file),
             "--max-embed-dist", "1.8",
             "--boost-embed-dist", "0.8",
             "--rescue-embed-dist", str(args.rescue_embed_dist),
             "--jobs", str(args.stitch_jobs),
             "--v33-stitch",
         ]
+        if use_bin_ipc and face_cache_file.is_file() and _supports_flag(py, stitch_script, "--load-face-cache"):
+            st2 += ["--load-face-cache", str(face_cache_file)]
         _run_cmd_logged(root, timings_path, timings, "stitch_raccords", st2, cpu_env, use_gpu=False)
 
     # Stage 2D: Export & Render

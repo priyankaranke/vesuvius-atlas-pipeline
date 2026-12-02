@@ -279,6 +279,109 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.radix_argsort_u64_native.argtypes = [c_u64p, ctypes.c_int64, c_i32p]
     lib.radix_argsort_u64_native.restype = None
 
+    lib.match_shared_face_native.argtypes = [
+        ctypes.c_int32, c_i32p, c_f32p, c_i8p, c_u16p,
+        ctypes.c_int32, c_i32p, c_f32p, c_i8p, c_u16p,
+        ctypes.c_double, ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_int32, ctypes.c_int32,
+        c_i32p, c_i32p, c_i32p,
+    ]
+    lib.match_shared_face_native.restype = c_voidp
+
+    lib.copy_and_free_face_matches.argtypes = [
+        c_voidp,
+        c_i32p, c_i32p, c_f64p, c_f32p, c_f32p, c_f32p, c_f32p,
+        c_i32p, c_f32p, c_i8p, c_u8p, c_i32p, c_i32p,
+        c_i32p, c_i32p, c_i32p, c_i32p,
+    ]
+    lib.copy_and_free_face_matches.restype = None
+
+    lib.stitch_global_uf_native.argtypes = [
+        ctypes.c_int32, c_i32p,
+        ctypes.c_int32, c_i32p, c_i32p, c_u8p,
+        c_i32p, c_i32p,
+        c_i32p, c_i32p,
+        c_i32p, c_i32p,
+        c_u8p, c_i32p,
+    ]
+    lib.stitch_global_uf_native.restype = None
+
+    lib.smooth_normals_and_build_graph_native.argtypes = [
+        ctypes.c_int32, c_f32p, c_f32p,
+        ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+        c_f32p, c_i32p, c_i64p,
+    ]
+    lib.smooth_normals_and_build_graph_native.restype = c_voidp
+
+    lib.uf_connected_components_native.argtypes = [
+        ctypes.c_int32, ctypes.c_int64, c_i32p, c_i32p, c_i32p,
+    ]
+    lib.uf_connected_components_native.restype = None
+
+    lib.copy_and_free_graph_edges.argtypes = [c_voidp, c_i32p, c_i32p]
+    lib.copy_and_free_graph_edges.restype = None
+
+    lib.build_undirected_csr_native.argtypes = [
+        ctypes.c_int32, ctypes.c_int64,
+        c_i32p, c_i32p, c_f64p, c_f64p, c_f64p, ctypes.c_int32,
+        c_i32p, c_i32p, c_f64p, c_f64p, c_f64p, c_i32p,
+    ]
+    lib.build_undirected_csr_native.restype = None
+
+    lib.propagate_tu_native.argtypes = [
+        ctypes.c_int32, c_i32p, c_i32p, c_f32p, c_f64p, c_u8p,
+    ]
+    lib.propagate_tu_native.restype = None
+
+    lib.bfs_init_uv_native.argtypes = [
+        ctypes.c_int32, c_i32p, c_i32p, c_f64p, c_f64p,
+        ctypes.c_int32, c_f64p, c_f64p,
+    ]
+    lib.bfs_init_uv_native.restype = None
+
+    lib.interp_uv_grid_native.argtypes = [
+        ctypes.c_int32, c_f32p, c_f32p, c_f32p, c_f32p, c_i32p,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ctypes.c_int32, ctypes.c_int32,
+        c_f32p, c_f32p, c_i32p,
+    ]
+    lib.interp_uv_grid_native.restype = ctypes.c_int32
+
+    lib.parabolic_snap_batch_native.argtypes = [
+        c_u8p, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_int32, c_f32p, c_f32p,
+        ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+        c_f32p,
+    ]
+    lib.parabolic_snap_batch_native.restype = None
+
+    lib.smooth_seam_band_iters_native.argtypes = [
+        ctypes.c_int32, ctypes.c_int32,
+        c_f32p, c_f32p, c_f32p, c_u8p, c_f32p,
+        ctypes.c_int32, c_i32p, c_i32p,
+        ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+    ]
+    lib.smooth_seam_band_iters_native.restype = None
+
+    lib.rasterize_triangles_native.argtypes = [
+        ctypes.c_int32, ctypes.c_int32,
+        c_f32p, c_f32p, c_f32p,
+        ctypes.c_int64, c_i32p, c_u8p, c_u8p, c_f32p,
+    ]
+    lib.rasterize_triangles_native.restype = None
+
+    lib.write_feuilles_manifest_native.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_int64,
+        ctypes.c_char_p, ctypes.c_int64,
+        ctypes.c_int32, c_u8p, c_i32p,
+        ctypes.c_char_p, c_i64p,
+        c_i32p, c_i32p, c_i32p,
+        ctypes.c_char_p, c_i32p,
+        c_i32p, c_i32p, c_f64p, c_f64p, c_f64p, c_f64p,
+    ]
+    lib.write_feuilles_manifest_native.restype = ctypes.c_int32
+
 
 def is_available() -> bool:
     return _compile_or_load_lib() is not None
@@ -858,3 +961,427 @@ def radix_argsort_u64_cpp(keys: np.ndarray) -> np.ndarray:
     out = np.empty(len(k_c), dtype=np.int32)
     lib.radix_argsort_u64_native(_ptr(k_c, ctypes.c_uint64), len(k_c), _ptr(out, ctypes.c_int32))
     return out
+
+
+def match_shared_face_cpp(
+    a_off: np.ndarray,
+    a_pos: np.ndarray,
+    a_nrm_i8: np.ndarray,
+    a_wt: np.ndarray,
+    b_off: np.ndarray,
+    b_pos: np.ndarray,
+    b_nrm_i8: np.ndarray,
+    b_wt: np.ndarray,
+    *,
+    tol_vx: float,
+    min_normal_dot: float,
+    min_matched_voxels: int,
+    min_overlap_recall: float,
+    search_gate: float,
+    corner_min_voxels: int = 50,
+    enable_low_recall: bool = False,
+    rescue_min_recall: float = 0.08,
+    enable_small_mv: bool = False,
+    small_mv_min_voxels: int = 35,
+):
+    """Exact C++17 batch shared-face matcher (exact NN + 2-level spatial grid)."""
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    na = int(len(a_off) - 1)
+    nb = int(len(b_off) - 1)
+    a_off_c = np.ascontiguousarray(a_off, dtype=np.int32)
+    a_pos_c = np.ascontiguousarray(a_pos, dtype=np.float32)
+    a_nrm_c = np.ascontiguousarray(a_nrm_i8, dtype=np.int8)
+    a_wt_c = np.ascontiguousarray(a_wt, dtype=np.uint16)
+    b_off_c = np.ascontiguousarray(b_off, dtype=np.int32)
+    b_pos_c = np.ascontiguousarray(b_pos, dtype=np.float32)
+    b_nrm_c = np.ascontiguousarray(b_nrm_i8, dtype=np.int8)
+    b_wt_c = np.ascontiguousarray(b_wt, dtype=np.uint16)
+
+    nm_c = ctypes.c_int32(0)
+    nim_c = ctypes.c_int32(0)
+    nc_c = ctypes.c_int32(0)
+    handle = lib.match_shared_face_native(
+        na, _ptr(a_off_c, ctypes.c_int32), _ptr(a_pos_c, ctypes.c_float),
+        _ptr(a_nrm_c, ctypes.c_int8), _ptr(a_wt_c, ctypes.c_uint16),
+        nb, _ptr(b_off_c, ctypes.c_int32), _ptr(b_pos_c, ctypes.c_float),
+        _ptr(b_nrm_c, ctypes.c_int8), _ptr(b_wt_c, ctypes.c_uint16),
+        float(tol_vx), float(min_normal_dot), int(min_matched_voxels),
+        float(min_overlap_recall), float(search_gate),
+        int(corner_min_voxels), 1 if enable_low_recall else 0, float(rescue_min_recall),
+        1 if enable_small_mv else 0, int(small_mv_min_voxels),
+        ctypes.byref(nm_c), ctypes.byref(nim_c), ctypes.byref(nc_c),
+    )
+    nm = int(nm_c.value)
+    nim = int(nim_c.value)
+    nc = int(nc_c.value)
+
+    out_idx_a = np.empty(nm, dtype=np.int32)
+    out_idx_b = np.empty(nm, dtype=np.int32)
+    out_score = np.empty(nm, dtype=np.float64)
+    out_med = np.empty(nm, dtype=np.float32)
+    out_p75 = np.empty(nm, dtype=np.float32)
+    out_dot = np.empty(nm, dtype=np.float32)
+    out_nd = np.empty(nm, dtype=np.float32)
+    out_mv = np.empty(nm, dtype=np.int32)
+    out_rec = np.empty(nm, dtype=np.float32)
+    out_sign = np.empty(nm, dtype=np.int8)
+    out_flags = np.empty(nm, dtype=np.uint8)
+    out_im_off = np.empty(nm, dtype=np.int32)
+    out_im_len = np.empty(nm, dtype=np.int32)
+    out_ia_m = np.empty(nim, dtype=np.int32)
+    out_ib_m = np.empty(nim, dtype=np.int32)
+    out_ca = np.empty(nc, dtype=np.int32)
+    out_cb = np.empty(nc, dtype=np.int32)
+
+    lib.copy_and_free_face_matches(
+        handle,
+        _ptr(out_idx_a, ctypes.c_int32), _ptr(out_idx_b, ctypes.c_int32),
+        _ptr(out_score, ctypes.c_double), _ptr(out_med, ctypes.c_float),
+        _ptr(out_p75, ctypes.c_float), _ptr(out_dot, ctypes.c_float),
+        _ptr(out_nd, ctypes.c_float), _ptr(out_mv, ctypes.c_int32),
+        _ptr(out_rec, ctypes.c_float), _ptr(out_sign, ctypes.c_int8),
+        _ptr(out_flags, ctypes.c_uint8), _ptr(out_im_off, ctypes.c_int32),
+        _ptr(out_im_len, ctypes.c_int32),
+        _ptr(out_ia_m, ctypes.c_int32), _ptr(out_ib_m, ctypes.c_int32),
+        _ptr(out_ca, ctypes.c_int32), _ptr(out_cb, ctypes.c_int32),
+    )
+    return (
+        out_idx_a, out_idx_b, out_score, out_med, out_p75, out_dot, out_nd,
+        out_mv, out_rec, out_sign, out_flags, out_im_off, out_im_len,
+        out_ia_m, out_ib_m, out_ca, out_cb,
+    )
+
+
+def stitch_global_uf_cpp(
+    n_uids: int,
+    frag_cube_flat: np.ndarray,
+    edge_u: np.ndarray,
+    edge_v: np.ndarray,
+    edge_skip_c: np.ndarray,
+    cl_indptr: np.ndarray,
+    cl_nbrs: np.ndarray,
+    fc_indptr: np.ndarray,
+    fc_nbrs: np.ndarray,
+    pt_indptr: np.ndarray,
+    pt_nbrs: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Run global Control-Loop Union-Find (Constraints A, B, C) in C++17."""
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    fc_c = np.ascontiguousarray(frag_cube_flat, dtype=np.int32)
+    eu_c = np.ascontiguousarray(edge_u, dtype=np.int32)
+    ev_c = np.ascontiguousarray(edge_v, dtype=np.int32)
+    esc_c = np.ascontiguousarray(edge_skip_c, dtype=np.uint8)
+    cl_ip = np.ascontiguousarray(cl_indptr, dtype=np.int32)
+    cl_nb = np.ascontiguousarray(cl_nbrs, dtype=np.int32)
+    fc_ip = np.ascontiguousarray(fc_indptr, dtype=np.int32)
+    fc_nb = np.ascontiguousarray(fc_nbrs, dtype=np.int32)
+    pt_ip = np.ascontiguousarray(pt_indptr, dtype=np.int32)
+    pt_nb = np.ascontiguousarray(pt_nbrs, dtype=np.int32)
+    out_status = np.empty(len(eu_c), dtype=np.uint8)
+    out_parent = np.empty(n_uids, dtype=np.int32)
+    lib.stitch_global_uf_native(
+        int(n_uids), _ptr(fc_c, ctypes.c_int32),
+        len(eu_c), _ptr(eu_c, ctypes.c_int32), _ptr(ev_c, ctypes.c_int32), _ptr(esc_c, ctypes.c_uint8),
+        _ptr(cl_ip, ctypes.c_int32), _ptr(cl_nb, ctypes.c_int32),
+        _ptr(fc_ip, ctypes.c_int32), _ptr(fc_nb, ctypes.c_int32),
+        _ptr(pt_ip, ctypes.c_int32), _ptr(pt_nb, ctypes.c_int32),
+        _ptr(out_status, ctypes.c_uint8), _ptr(out_parent, ctypes.c_int32),
+    )
+    return out_status, out_parent
+
+
+def smooth_normals_and_build_graph_cpp(
+    pts: np.ndarray,
+    nrm: np.ndarray,
+    s_graph: float,
+    grid_step: float,
+    k_query: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    K = len(pts)
+    pts_c = np.ascontiguousarray(pts, dtype=np.float32)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float32)
+    smooth_nrm = np.empty((K, 3), dtype=np.float32)
+    roots = np.empty(K, dtype=np.int32)
+    n_edges_c = ctypes.c_int64(0)
+    handle = lib.smooth_normals_and_build_graph_native(
+        int(K), _ptr(pts_c, ctypes.c_float), _ptr(nrm_c, ctypes.c_float),
+        float(s_graph), float(grid_step), int(k_query),
+        _ptr(smooth_nrm, ctypes.c_float), _ptr(roots, ctypes.c_int32),
+        ctypes.byref(n_edges_c),
+    )
+    ne = int(n_edges_c.value)
+    eu = np.empty(ne, dtype=np.int32)
+    ev = np.empty(ne, dtype=np.int32)
+    lib.copy_and_free_graph_edges(handle, _ptr(eu, ctypes.c_int32), _ptr(ev, ctypes.c_int32))
+    return smooth_nrm, eu, ev, roots
+
+
+def build_undirected_csr_cpp(
+    K: int,
+    eu: np.ndarray,
+    ev: np.ndarray,
+    du_e: np.ndarray,
+    dv_e: np.ndarray,
+    w_e: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    E = len(eu)
+    eu_c = np.ascontiguousarray(eu, dtype=np.int32)
+    ev_c = np.ascontiguousarray(ev, dtype=np.int32)
+    du_c = np.ascontiguousarray(du_e, dtype=np.float64)
+    dv_c = np.ascontiguousarray(dv_e, dtype=np.float64)
+    w_c = np.ascontiguousarray(w_e, dtype=np.float64)
+    has_w = 1 if len(w_c) == E else 0
+    indptr = np.empty(K + 1, dtype=np.int32)
+    deg = np.empty(K, dtype=np.int32)
+    nbrs = np.empty(2 * E, dtype=np.int32)
+    out_du = np.empty(2 * E, dtype=np.float64)
+    out_dv = np.empty(2 * E, dtype=np.float64)
+    out_w = np.empty(2 * E, dtype=np.float64)
+    lib.build_undirected_csr_native(
+        int(K), int(E),
+        _ptr(eu_c, ctypes.c_int32), _ptr(ev_c, ctypes.c_int32),
+        _ptr(du_c, ctypes.c_double), _ptr(dv_c, ctypes.c_double), _ptr(w_c, ctypes.c_double),
+        has_w,
+        _ptr(indptr, ctypes.c_int32), _ptr(nbrs, ctypes.c_int32),
+        _ptr(out_du, ctypes.c_double), _ptr(out_dv, ctypes.c_double), _ptr(out_w, ctypes.c_double),
+        _ptr(deg, ctypes.c_int32),
+    )
+    return indptr, nbrs, out_du, out_dv, out_w, deg
+
+
+def propagate_tu_cpp(
+    indptr: np.ndarray,
+    nbrs: np.ndarray,
+    nrm: np.ndarray,
+    t_u: np.ndarray,
+    good_tu: np.ndarray,
+) -> None:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    K = len(indptr) - 1
+    ip_c = np.ascontiguousarray(indptr, dtype=np.int32)
+    nb_c = np.ascontiguousarray(nbrs, dtype=np.int32)
+    nrm_c = np.ascontiguousarray(nrm, dtype=np.float32)
+    tu_c = np.ascontiguousarray(t_u, dtype=np.float64)
+    gt_c = np.ascontiguousarray(good_tu, dtype=np.uint8)
+    lib.propagate_tu_native(
+        int(K), _ptr(ip_c, ctypes.c_int32), _ptr(nb_c, ctypes.c_int32),
+        _ptr(nrm_c, ctypes.c_float), _ptr(tu_c, ctypes.c_double), _ptr(gt_c, ctypes.c_uint8),
+    )
+    if tu_c is not t_u:
+        t_u[:] = tu_c
+
+
+def bfs_init_uv_cpp(
+    indptr: np.ndarray,
+    nbrs: np.ndarray,
+    out_du: np.ndarray,
+    out_dv: np.ndarray,
+    root: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    K = len(indptr) - 1
+    ip_c = np.ascontiguousarray(indptr, dtype=np.int32)
+    nb_c = np.ascontiguousarray(nbrs, dtype=np.int32)
+    du_c = np.ascontiguousarray(out_du, dtype=np.float64)
+    dv_c = np.ascontiguousarray(out_dv, dtype=np.float64)
+    u0 = np.empty(K, dtype=np.float64)
+    v0 = np.empty(K, dtype=np.float64)
+    lib.bfs_init_uv_native(
+        int(K), _ptr(ip_c, ctypes.c_int32), _ptr(nb_c, ctypes.c_int32),
+        _ptr(du_c, ctypes.c_double), _ptr(dv_c, ctypes.c_double),
+        int(root), _ptr(u0, ctypes.c_double), _ptr(v0, ctypes.c_double),
+    )
+    return u0, v0
+
+
+def interp_uv_grid_cpp(
+    u: np.ndarray,
+    v: np.ndarray,
+    g_pts: np.ndarray,
+    g_nrm: np.ndarray,
+    g_fuid: np.ndarray,
+    u_min: float,
+    v_min: float,
+    grid_step: float,
+    H: int,
+    W: int,
+) -> Tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    K = len(u)
+    u_c = np.ascontiguousarray(u, dtype=np.float32)
+    v_c = np.ascontiguousarray(v, dtype=np.float32)
+    p_c = np.ascontiguousarray(g_pts, dtype=np.float32)
+    n_c = np.ascontiguousarray(g_nrm, dtype=np.float32)
+    f_c = np.ascontiguousarray(g_fuid, dtype=np.int32)
+    xyz_grid = np.full((H, W, 3), -1.0, dtype=np.float32)
+    nrm_grid = np.zeros((H, W, 3), dtype=np.float32)
+    fuid_grid = np.full((H, W), -1, dtype=np.int32)
+    n_val = lib.interp_uv_grid_native(
+        int(K), _ptr(u_c, ctypes.c_float), _ptr(v_c, ctypes.c_float),
+        _ptr(p_c, ctypes.c_float), _ptr(n_c, ctypes.c_float), _ptr(f_c, ctypes.c_int32),
+        float(u_min), float(v_min), float(grid_step), int(H), int(W),
+        _ptr(xyz_grid, ctypes.c_float), _ptr(nrm_grid, ctypes.c_float), _ptr(fuid_grid, ctypes.c_int32),
+    )
+    return int(n_val), xyz_grid, nrm_grid, fuid_grid
+
+
+def parabolic_snap_batch_cpp(
+    sub: np.ndarray,
+    local_pts_xyz: np.ndarray,
+    nrm_xyz: np.ndarray,
+    max_shift_vx: float,
+    step_vx: float,
+    min_band_u8: float,
+    valley_guard: bool,
+) -> np.ndarray:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    sub_c = np.ascontiguousarray(sub, dtype=np.uint8)
+    D, H, W = sub_c.shape
+    pts_c = np.ascontiguousarray(local_pts_xyz, dtype=np.float32)
+    nrm_c = np.ascontiguousarray(nrm_xyz, dtype=np.float32)
+    N = len(pts_c)
+    deltas = np.empty(N, dtype=np.float32)
+    lib.parabolic_snap_batch_native(
+        _ptr(sub_c, ctypes.c_uint8), int(D), int(H), int(W),
+        int(N), _ptr(pts_c, ctypes.c_float), _ptr(nrm_c, ctypes.c_float),
+        float(max_shift_vx), float(step_vx), float(min_band_u8), 1 if valley_guard else 0,
+        _ptr(deltas, ctypes.c_float),
+    )
+    return deltas
+
+
+def smooth_seam_band_iters_cpp(
+    work_xyz: np.ndarray,
+    orig_xyz: np.ndarray,
+    nrm_grid: np.ndarray,
+    valid_mask: np.ndarray,
+    band_weight: np.ndarray,
+    ar: np.ndarray,
+    ac: np.ndarray,
+    n_iters: int,
+    max_nbr_d: float,
+    lambda_tan: float,
+    lambda_nrm: float,
+    max_normal_shift_vx: float,
+) -> np.ndarray:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    H, W = valid_mask.shape
+    out = np.ascontiguousarray(work_xyz, dtype=np.float32).copy()
+    orig_c = np.ascontiguousarray(orig_xyz, dtype=np.float32)
+    nrm_c = np.ascontiguousarray(nrm_grid, dtype=np.float32)
+    val_c = np.ascontiguousarray(valid_mask, dtype=np.uint8)
+    bw_c = np.ascontiguousarray(band_weight, dtype=np.float32)
+    ar_c = np.ascontiguousarray(ar, dtype=np.int32)
+    ac_c = np.ascontiguousarray(ac, dtype=np.int32)
+    lib.smooth_seam_band_iters_native(
+        int(H), int(W),
+        _ptr(out, ctypes.c_float), _ptr(orig_c, ctypes.c_float),
+        _ptr(nrm_c, ctypes.c_float), _ptr(val_c, ctypes.c_uint8), _ptr(bw_c, ctypes.c_float),
+        len(ar_c), _ptr(ar_c, ctypes.c_int32), _ptr(ac_c, ctypes.c_int32),
+        int(n_iters), float(max_nbr_d), float(lambda_tan), float(lambda_nrm), float(max_normal_shift_vx),
+    )
+    return out
+
+
+def rasterize_triangles_cpp(
+    sx: np.ndarray,
+    sy: np.ndarray,
+    sz: np.ndarray,
+    faces: np.ndarray,
+    tri_rgb: np.ndarray,
+    img_rgb: np.ndarray,
+    zbuf: np.ndarray,
+) -> None:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    H, W, _ = img_rgb.shape
+    sx_c = np.ascontiguousarray(sx, dtype=np.float32)
+    sy_c = np.ascontiguousarray(sy, dtype=np.float32)
+    sz_c = np.ascontiguousarray(sz, dtype=np.float32)
+    f_c = np.ascontiguousarray(faces, dtype=np.int32)
+    rgb_c = np.ascontiguousarray(tri_rgb, dtype=np.uint8)
+    lib.rasterize_triangles_native(
+        int(H), int(W),
+        _ptr(sx_c, ctypes.c_float), _ptr(sy_c, ctypes.c_float), _ptr(sz_c, ctypes.c_float),
+        len(f_c), _ptr(f_c, ctypes.c_int32), _ptr(rgb_c, ctypes.c_uint8),
+        _ptr(img_rgb, ctypes.c_uint8), _ptr(zbuf, ctypes.c_float),
+    )
+
+
+def uf_connected_components_cpp(
+    K: int,
+    eu: np.ndarray,
+    ev: np.ndarray,
+) -> np.ndarray:
+    lib = _compile_or_load_lib()
+    assert lib is not None
+    eu_c = np.ascontiguousarray(eu, dtype=np.int32)
+    ev_c = np.ascontiguousarray(ev, dtype=np.int32)
+    roots = np.empty(int(K), dtype=np.int32)
+    lib.uf_connected_components_native(
+        int(K), len(eu_c), _ptr(eu_c, ctypes.c_int32), _ptr(ev_c, ctypes.c_int32),
+        _ptr(roots, ctypes.c_int32),
+    )
+    return roots
+
+
+def write_feuilles_manifest_cpp(
+    out_path: str | Path,
+    prefix_json: bytes,
+    suffix_json: bytes,
+    order_is_multi: np.ndarray,
+    order_idx: np.ndarray,
+    multi_blob: bytes,
+    multi_off: np.ndarray,
+    s_uid: np.ndarray,
+    s_cube_zyx: np.ndarray,
+    s_cfile_idx: np.ndarray,
+    cfiles_blob: bytes,
+    cfiles_off: np.ndarray,
+    s_frag_id: np.ndarray,
+    s_n_voxels: np.ndarray,
+    s_area_mm2: np.ndarray,
+    s_area_vx2: np.ndarray,
+    s_bmin: np.ndarray,
+    s_bmax: np.ndarray,
+) -> bool:
+    lib = _compile_or_load_lib()
+    if lib is None:
+        return False
+    o_multi = np.ascontiguousarray(order_is_multi, dtype=np.uint8)
+    o_idx = np.ascontiguousarray(order_idx, dtype=np.int32)
+    m_off = np.ascontiguousarray(multi_off, dtype=np.int64)
+    su = np.ascontiguousarray(s_uid, dtype=np.int32)
+    sc = np.ascontiguousarray(s_cube_zyx, dtype=np.int32)
+    scf = np.ascontiguousarray(s_cfile_idx, dtype=np.int32)
+    cfo = np.ascontiguousarray(cfiles_off, dtype=np.int32)
+    sf = np.ascontiguousarray(s_frag_id, dtype=np.int32)
+    snv = np.ascontiguousarray(s_n_voxels, dtype=np.int32)
+    sam = np.ascontiguousarray(s_area_mm2, dtype=np.float64)
+    sav = np.ascontiguousarray(s_area_vx2, dtype=np.float64)
+    sb0 = np.ascontiguousarray(s_bmin, dtype=np.float64)
+    sb1 = np.ascontiguousarray(s_bmax, dtype=np.float64)
+    rc = lib.write_feuilles_manifest_native(
+        str(out_path).encode("utf-8"),
+        prefix_json, len(prefix_json),
+        suffix_json, len(suffix_json),
+        len(o_idx), _ptr(o_multi, ctypes.c_uint8), _ptr(o_idx, ctypes.c_int32),
+        multi_blob if multi_blob else b"\x00", _ptr(m_off, ctypes.c_int64),
+        _ptr(su, ctypes.c_int32), _ptr(sc, ctypes.c_int32), _ptr(scf, ctypes.c_int32),
+        cfiles_blob if cfiles_blob else b"\x00", _ptr(cfo, ctypes.c_int32),
+        _ptr(sf, ctypes.c_int32), _ptr(snv, ctypes.c_int32),
+        _ptr(sam, ctypes.c_double), _ptr(sav, ctypes.c_double),
+        _ptr(sb0, ctypes.c_double), _ptr(sb1, ctypes.c_double),
+    )
+    return rc == 0
