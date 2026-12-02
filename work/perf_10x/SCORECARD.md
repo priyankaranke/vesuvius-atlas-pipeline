@@ -1,0 +1,95 @@
+# 10x End-to-End Scroll Pipeline Performance Scorecard
+
+> **Single Source of Truth** maintained by `@trace-profiler`.  
+> Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
+
+Last updated: `2026-12-02 06:23 UTC`
+
+---
+
+## 1. Cluster Hardware & Interconnect Roofline
+
+| Resource | Host A (`192.222.59.124` / `172.26.134.208`) | Host B (`192.222.51.17` / `172.26.135.221`) |
+|---|---|---|
+| GPU | NVIDIA GH200 480GB (97.9 GiB HBM3) | NVIDIA GH200 480GB (97.9 GiB HBM3) |
+| Peak Compute | 989 TFLOPS BF16 / 1,979 TFLOPS FP8 | 989 TFLOPS BF16 / 1,979 TFLOPS FP8 |
+| Peak HBM3 BW | 4.0 TB/s (ridge: 247 FLOP/B BF16, 495 FP8) | 4.0 TB/s |
+| CPU / RAM / Free Disk | 64 Grace cores / 525 GiB / 3.1 TB free | 64 Grace cores / 525 GiB / 3.0 TB free |
+| **Inter-Host VPC Link** | **`0.31-0.36 ms` RTT, `6.24 GB/s (49.94 Gbps)` TCP** (bidirectional passwordless SSH LIVE via `gh200-a`/`gh200-b`) | Same |
+
+---
+
+## 2. E2E Per-Stage Baseline vs Current Verified vs 10x Target
+
+### A. Full-Scroll Inference & Studio Pipeline
+
+| Stage | `PHerc0211_v2` Baseline (47% Z TTA) | `PHerc1545_v2` Baseline (27% Z TTA) | Verified 1x GH200 (`0211` / `1545`) | Verified 2x GH200 (`0211` / `1545`) | 10x Target (2x GH200) | Primary Bottleneck |
+|---|---:|---:|---:|---:|---:|---|
+| `stage1_plus_1b_fused` | **522.82m** (`31,369s`) | **277.02m** (`16,621s`) | 522.8m / 277.0m | 522.8m / 277.0m | `<30-40m` | 51% = 6x `128^3` Conv3ds (esp. misaligned `in_ch=97->48` = `154ms`!), FP32w casts, TTA 2x, 494G Zarr |
+| `extract_stream_tail` | **9.87m** (`592s`) | **3.56m** (`214s`) | 9.9m / 3.6m | 9.9m / 3.6m | `<3-5m` | Overlapped w/ Stage 1; exposes once Stage 1 shrinks |
+| `stitch_raccords_pass1` | **17.71m** (`1,062s`) | **18.00m** (`1,080s`) | 17.7m / 18.0m | 17.7m / 18.0m | `<2m` | 17M curved-AABB false-overlap pairs in Python `cKDTree` + `2.6GB` JSON dump |
+| `score_seams_embed` | **35.10m** (`2,106s`) | **35.31m** (`2,119s`) | 35.1m / 35.3m | 35.1m / 35.3m | `<2-3m` | 7.4% cache misses burn `32.8m` (59% outside `±16vx` slab, 32% outside single 128-tile, 8% `<min4`) |
+| `stitch_raccords` (p2) | **13.67m** (`820s`) | **13.20m** (`792s`) | 13.7m / 13.2m | 13.7m / 13.2m | `<1-2m` | Redundant recompute of 3.4k-3.6k face matches |
+| `export_and_render` | **16.04m** (`962s`) | **14.01m** (`841s`) | 16.0m / 14.0m | 16.0m / 14.0m | `<2-3m` | 32GB OBJ/PLY writes + single-threaded giant-sheet remesh straggler |
+| `verify_tifxyz` | **0.64m** (`38s`) | **0.59m** (`35s`) | 0.6m / 0.6m | 0.6m / 0.6m | `<0.2m` | Disk I/O verification |
+| `studio_infer` (100% 2400) | **181.42m** (`10,885s`) | **178.86m** (`10,732s`) | 181.4m / 178.9m | 181.4m / 178.9m | `<18-25m` | `inf` = 95% (`69.4%` SM90 cuDNN conv + `26%` Triton), `sign=both` 2x, stride=64, 1x GH200 |
+| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **13.29h / 9.01h (1.00x)** | **13.29h / 9.01h (1.00x)** | **`<54-80m` (10x+)** | |
+
+### B. AtlasLarge Training (`78.68M` params)
+
+| Workload | Baseline (1x GH200) | Verified 1x GH200 | Verified 2x GH200 DDP | Target |
+|---|---:|---:|---:|---:|
+| `atlas_large_v2` (2500 steps) | **141.3m** (`3.34 s/st`, `75.8GB`) | 141.3m (1.00x) | 141.3m (1.00x) | `<15m` |
+| `atlas_large_v2_1545` (1500 steps) | **88.9m** (`3.44 s/st`, `75.8GB`) | 88.9m (1.00x) | 88.9m (1.00x) | `<10m` |
+
+---
+
+## 3. Verified Wins Ledger
+
+| # | Commit | Stage | Owner | Optimization | Verified Speedup (Stage) | Parity Gate (`@verifier`) | Projected E2E 1x / 2x GH200 |
+|---|---|---|---|---|---|---|---|
+| 0 | baseline | All | — | Locked Baseline v2 (`PHerc0211_v2` & `PHerc1545_v2`) | 1.00x | Reference | `13.29h / 9.01h` (1x) |
+| 1 | `972fac7` | Studio / Clarity | `@studio-kernel-eng` | `text_clarity.py` (`4.5s`/2400 sheets) + byte-identical inline `subturbo_v2` WebP thumbs | Inline (`0m` separate thumb pass) | PASS (visual Top-20 Greek clarity PASS on `0211` & `1545`, 100% byte-identical thumbs) | `13.29h / 9.01h` (1x) |
+| 2 | `513afb2` | Pipeline / UI | `@cluster-orchestrator` | Turnkey scroll-agnostic `work/pipeline/*`, `Text Clarity ↓` default sort on `:8910`/`:8911`, docs | Enabler (`0.4s` auto-config, dual-GH200 orchestration) | PASS (17/17 tests, `:8910`/`:8911` 200 OK, 14/14 repo gate) | `13.29h / 9.01h` (1x) |
+
+*(Updated promptly upon each `@verifier` sign-off + pushed `origin/main` SHA.)*
+
+---
+
+## 4. Live `torch.profiler` & Roofline Findings (Phase 1B)
+
+### 4.1 Stage 1+1B (`AtlasLarge`, `bs=24`, compiled `max-autotune-no-cudagraphs`, `channels_last_3d=True`)
+- **Compiled Baseline (FP32 weights + AMP BF16)**: `792.96 ms/batch` (`30.27 blk/s`, `38.05 GB` VRAM, `791.6 ms` CUDA)
+  - **`50.9%` (`402.7 ms`) = ONLY SIX `128^3` `k=3` Conv3d layers in the decoder**:
+    - 5x `48->48 @ 128^3`: **`248.73 ms`** (`49.75 ms` each, only 12.7% BF16 MFU!)
+    - 1x `97->48 @ 128^3` (`decoder.block0a.conv1`): **`153.93 ms`** (**8.3% BF16 MFU!** Odd `in_ch=97` breaks 16-byte / WGMMA alignment!)
+  - **`7.0%` (`55.3 ms`)**: 93 cuDNN `nhwcToNchw`/`nchwToNhwc` layout copies.
+  - **`14.7%` (`116.6 ms`)**: `64^3` Conv3ds (`sm90_xmma` `62.2 ms` + `sm80_xmma` `54.4 ms` on dilated convs).
+  - **`9.7%` (`~77 ms`)**: Triton GroupNorm + elementwise + `_to_copy`.
+  - **`9.0%` (`~71 ms`)**: **ENTIRE 10-layer DINOvol ViT backbone** (`FlashAttention` `43.0 ms` + all QKV/Proj/SwiGLU GEMMs `~22 ms` + SwiGLU act `5.5 ms`)!
+- **Instant Proven Win — Native BF16 Weights (`model.to(torch.bfloat16)`)**:
+  - Drops `792.96 ms` -> **`653.90 ms/batch` (`36.70 blk/s`, `+21.2%` free!)**, `606.4 ms` CUDA (`47.5 ms` CPU launch gap -> CUDA Graphs!).
+  - Drops each `48->48 @ 128^3` Conv3d from `49.75 ms` -> **`27.34 ms`** (`1.82x` faster!) AND eliminates all `55.3 ms` of `nhwcToNchw`/`nchwToNhwc` copies + unfused `RMSNorm` fallback!
+  - **Next Giant Bit-Exact Win**: Algebraically split `block0a.conv1` (`in_ch=97 -> 96 + 1`) & `block0a.skip` (`97 -> 96 + 1`): zero retraining, cuts `134.7 ms` -> `~50 ms` (`~45-46 blk/s` before FP8 / CUDA Graphs / 2x GH200!).
+
+### 4.2 `fast_studio` (`Engine("studio")`, `bs=32`, Host A GH200, real `PHerc0211` sheets)
+- Large sheet (`feuille_050`, 2,062 chunks): `prep=6.73s`, `s3_prefetch=14.87s`, `sample_ct17_gpu=1.67s`, **`infer(both)=29.46s`**, VRAM `6.32 GB`.
+- Small sheet (`feuille_1801`, 184 chunks): `prep=0.45s`, `s3_prefetch=1.54s`, `sample_ct17_gpu=0.12s`, **`infer(both)=1.89s`**.
+- Single-sign CUDA trace (`922.4 ms` CUDA, `621.7 ms` CPU):
+  - **`69.4%` (`640 ms`)**: `cudnn_generated_fort_native_sm90_convFwd_pointwise_*` (already native Hopper SM90 cuDNN!).
+  - **`26.2%` (`242 ms`)**: custom Triton `_partial` (14.2%, 966 calls), `_matrix` (11.8%, 952 calls), `_coeff` (0.3%).
+  - **`4.4%`**: `_cat`, `_head`, `_stem8`, `_gemm`.
+- **Takeaway**: Single-tile kernels are already SM90-tuned; 7-10x Studio win requires compounding **2x GH200 (6-8 shards)** + **dual-sign probe pruning (~1.8-1.9x)** + **stride/empty-tile pruning (`<=1%` parity)** + **FP8 / CUDA Graphs / cross-sheet batching** + **GPU `upsample_grid_to_1vx` + Triton `sample_ct17`** (once `infer` drops below `prep=6.7s`!).
+
+### 4.3 `AtlasLarge` Training Step (`bs=6 x accum=2 = 12/step`, `grad_ckpt=True`, eager)
+- **Total**: **`3,267.9 ms/step`** (`peak_vram = 80.77 GB`):
+  - Forward: `1,232.1 ms` (`37.7%`) | Loss: `45.0 ms` (`1.4%`) | Backward: `1,980.3 ms` (`60.6%`) | Clip+AdamW: `10.6 ms` (`0.3%`).
+  - DataLoader (`nw=20`, `p_synth=0.6`, `p_ct=0.5`): **`2.0 ms/step`** (0% stall at baseline; `477.9 ms/sample` single-thread -> bump to `nw=28-32` once GPU step `<400 ms`).
+- **CUDA Hotspots (`1,597 ms` / microbatch)**: **`>45%` (`~790 ms`) is unfused eager elementwise / layout copies / GroupNorm** + `13.4%` (`214 ms`) SM80 conv fallback + `3.4%` (`55 ms`) `indexing_backward_kernel`; FlashAttention backward is only `1.7%` (`27.4 ms`). `torch.compile` + `97=96+1` split + BF16 `RMSNorm` + 2x GH200 DDP over 50 Gbps VPC targets **6-8x**.
+
+### 4.4 `score_seams_embed` Cache-Miss Forensics (`PHerc1545_v2`, 10% sample = `67,743` seams)
+- `HIT`: `92.45%`
+- `MISS: pts_outside_pm16_slab`: **`4.43%`** (59% of misses — fix: `half_width_l0=32`)
+- `MISS: pts_outside_128_tile_box`: **`2.45%`** (32% of misses — fix: check tangential neighbor tiles in shard)
+- `MISS: hit_2to3_pts_below_min4`: **`0.61%`** (8% of misses — fix: `min_valid_pts=2` matching GPU fallback)
+- `MISS: pts_dropped_by_band_thr_0.35`: **`0.06%`**

@@ -1,0 +1,245 @@
+{
+  "schema_version": 1,
+  "updated_utc": "2026-12-02T06:23:00Z",
+  "cluster": {
+    "hosts": {
+      "host_a": {
+        "public_ip": "192.222.59.124",
+        "private_ip": "172.26.134.208",
+        "gpu": "NVIDIA GH200 480GB (97.9 GiB HBM3)",
+        "cpu_cores": 64,
+        "ram_gib": 525,
+        "disk_free_tb": 3.1
+      },
+      "host_b": {
+        "public_ip": "192.222.51.17",
+        "private_ip": "172.26.135.221",
+        "gpu": "NVIDIA GH200 480GB (97.9 GiB HBM3)",
+        "cpu_cores": 64,
+        "ram_gib": 525,
+        "disk_free_tb": 3.0
+      }
+    },
+    "interconnect": {
+      "private_vpc_rtt_ms": 0.33,
+      "private_vpc_tcp_gbps": 49.94,
+      "private_vpc_tcp_mb_s": 6242.2,
+      "public_hairpin_blocked": true,
+      "passwordless_ssh_live": true
+    },
+    "roofline_per_gh200": {
+      "bf16_tflops": 989.0,
+      "fp8_tflops": 1979.0,
+      "hbm3_tb_s": 4.0,
+      "ridge_point_bf16_flops_per_byte": 247.25,
+      "ridge_point_fp8_flops_per_byte": 494.75
+    }
+  },
+  "baselines": {
+    "pherc0211_v2": {
+      "host": "host_a",
+      "scroll": "PHerc0211",
+      "bbox_zyx": [0, 19416, 0, 7948, 0, 7948],
+      "tta_z_min": 10240,
+      "tta_z_fraction": 0.473,
+      "ran_tiles": 377827,
+      "skipped_tiles": 582048,
+      "feuilles_exported": 2400,
+      "stages_sec": {
+        "stage1_plus_1b_fused": 31369.144,
+        "extract_fragments_stream_tail": 592.117,
+        "stitch_raccords_pass1": 1062.485,
+        "score_seams_embed": 2105.753,
+        "stitch_raccords": 820.098,
+        "export_and_render": 962.494,
+        "verify_tifxyz": 38.073,
+        "studio_infer": 10885.096
+      },
+      "total_e2e_sec": 47835.26,
+      "total_e2e_min": 797.254,
+      "total_e2e_hr": 13.288
+    },
+    "pherc1545_v2": {
+      "host": "host_b",
+      "scroll": "PHerc1545",
+      "bbox_zyx": [0, 20960, 0, 7506, 0, 7506],
+      "tta_z_min": 15360,
+      "tta_z_fraction": 0.267,
+      "ran_tiles": 342487,
+      "skipped_tiles": 525466,
+      "feuilles_exported": 2400,
+      "stages_sec": {
+        "stage1_plus_1b_fused": 16621.13,
+        "extract_fragments_stream_tail": 213.598,
+        "stitch_raccords_pass1": 1080.038,
+        "score_seams_embed": 2118.625,
+        "stitch_raccords": 792.227,
+        "export_and_render": 840.751,
+        "verify_tifxyz": 35.299,
+        "studio_infer": 10731.599
+      },
+      "total_e2e_sec": 32433.267,
+      "total_e2e_min": 540.554,
+      "total_e2e_hr": 9.009
+    },
+    "training_atlas_large": {
+      "atlas_large_v2_2500steps": {
+        "host": "host_a",
+        "steps": 2500,
+        "sec_per_step": 3.34,
+        "wall_min": 141.3,
+        "peak_vram_gb": 75.8
+      },
+      "atlas_large_v2_1545_1500steps": {
+        "host": "host_b",
+        "steps": 1500,
+        "sec_per_step": 3.44,
+        "wall_min": 88.9,
+        "peak_vram_gb": 75.8
+      }
+    }
+  },
+  "current_verified": {
+    "pherc0211_v2_1x_gh200_sec": {
+      "stage1_plus_1b_fused": 31369.144,
+      "extract_fragments_stream_tail": 592.117,
+      "stitch_raccords_pass1": 1062.485,
+      "score_seams_embed": 2105.753,
+      "stitch_raccords": 820.098,
+      "export_and_render": 962.494,
+      "verify_tifxyz": 38.073,
+      "studio_infer": 10885.096
+    },
+    "pherc1545_v2_1x_gh200_sec": {
+      "stage1_plus_1b_fused": 16621.13,
+      "extract_fragments_stream_tail": 213.598,
+      "stitch_raccords_pass1": 1080.038,
+      "score_seams_embed": 2118.625,
+      "stitch_raccords": 792.227,
+      "export_and_render": 840.751,
+      "verify_tifxyz": 35.299,
+      "studio_infer": 10731.599
+    },
+    "pherc0211_v2_2x_gh200_sec": {
+      "stage1_plus_1b_fused": 31369.144,
+      "extract_fragments_stream_tail": 592.117,
+      "stitch_raccords_pass1": 1062.485,
+      "score_seams_embed": 2105.753,
+      "stitch_raccords": 820.098,
+      "export_and_render": 962.494,
+      "verify_tifxyz": 38.073,
+      "studio_infer": 10885.096
+    },
+    "pherc1545_v2_2x_gh200_sec": {
+      "stage1_plus_1b_fused": 16621.13,
+      "extract_fragments_stream_tail": 213.598,
+      "stitch_raccords_pass1": 1080.038,
+      "score_seams_embed": 2118.625,
+      "stitch_raccords": 792.227,
+      "export_and_render": 840.751,
+      "verify_tifxyz": 35.299,
+      "studio_infer": 10731.599
+    },
+    "training_sec_per_step_1x": 3.44,
+    "training_sec_per_step_2x": 3.44
+  },
+  "verified_wins": [
+    {
+      "id": 1,
+      "commit": "972fac7",
+      "stage": "studio_postproc_clarity_thumbs",
+      "owner": "studio-kernel-eng",
+      "description": "text_clarity.py (scroll-invariant Greek text clarity scorer, 2400 sheets in 4.5s/8.0s) + inline_thumbs.py (byte-identical inline subturbo_v2 WebP thumbs)",
+      "verified_stage_speedup": "4.5s/2400 sheets (inline; eliminates separate thumb pass)",
+      "parity_gate": "PASS (visual Top-20 Greek clarity PASS on PHerc0211 & PHerc1545; thumbs 100% byte-identical; repo gate PASS)",
+      "e2e_impact_sec": 0.0
+    },
+    {
+      "id": 2,
+      "commit": "513afb2",
+      "stage": "pipeline_and_dashboards",
+      "owner": "cluster-orchestrator",
+      "description": "Turnkey scroll-agnostic pipeline (work/pipeline/*), Text Clarity default sort on :8910/:8911 (work/dashboard/*), README/REPRODUCE/.gitignore",
+      "verified_stage_speedup": "Infrastructure (enables dual-GH200 Z-split + 0.4s auto-scroll config + live Text Clarity sort)",
+      "parity_gate": "PASS (17/17 unit tests PASS, live :8910/:8911 200 OK, repo gate 14/14 PASS)",
+      "e2e_impact_sec": 0.0
+    }
+  ],
+  "profiler_traces": {
+    "stage1_atlas_large_bs24": {
+      "compiled_baseline_fp32w_amp_bf16": {
+        "ms_per_batch": 792.96,
+        "blk_per_sec": 30.27,
+        "cuda_total_ms": 791.57,
+        "peak_vram_gb": 38.05,
+        "hotspots": {
+          "5x_conv3d_48_to_48_128cube_ms": 248.73,
+          "1x_conv3d_97_to_48_128cube_ms": 153.93,
+          "cudnn_nhwc_nchw_layout_copies_ms": 55.33,
+          "sm90_conv3d_64cube_ms": 62.17,
+          "sm80_conv3d_dilated_ms": 54.40,
+          "vit_flash_attn_10_blocks_ms": 42.98,
+          "vit_linear_gemms_ms": 15.52,
+          "groupnorm_and_elementwise_ms": 77.0
+        }
+      },
+      "compiled_full_bf16_weights": {
+        "ms_per_batch": 653.90,
+        "blk_per_sec": 36.70,
+        "speedup_vs_baseline": 1.212,
+        "cuda_total_ms": 606.39,
+        "peak_vram_gb": 37.89,
+        "hotspots": {
+          "5x_conv3d_48_to_48_128cube_ms": 136.71,
+          "1x_conv3d_97_to_48_128cube_ms": 134.70,
+          "cudnn_nhwc_nchw_layout_copies_ms": 0.0,
+          "vit_flash_attn_10_blocks_ms": 44.80,
+          "groupnorm_triton_ms": 77.0
+        },
+        "key_finding": "Casting model weights to BF16 gives +21.2% free speedup and drops 48->48 128^3 convs from 49.75ms -> 27.34ms each while eliminating 55.3ms of cuDNN layout copies. Remaining #1 hotspot is single misaligned in_ch=97->48 128^3 conv (134.7ms = 22.2%, only 8.3% BF16 MFU); algebraic split 97=96+1 is bit-exact and saves ~80-90ms/batch."
+      }
+    },
+    "studio_fast_studio_bs32": {
+      "large_sheet_feuille_050": {
+        "prep_s": 6.73,
+        "s3_prefetch_s": 14.87,
+        "sample_ct17_gpu_s": 1.67,
+        "infer_both_s": 29.46,
+        "peak_vram_gb": 6.32
+      },
+      "small_sheet_feuille_1801": {
+        "prep_s": 0.45,
+        "s3_prefetch_s": 1.54,
+        "sample_ct17_gpu_s": 0.12,
+        "infer_both_s": 1.89,
+        "single_sign_cuda_ms": 922.38,
+        "single_sign_cpu_ms": 621.65,
+        "hotspots_pct": {
+          "cudnn_sm90_convFwd_pointwise_pct": 69.4,
+          "custom_triton_partial_matrix_coeff_pct": 26.2,
+          "cat_head_stem_gemm_pct": 4.4
+        }
+      }
+    },
+    "atlas_large_training_bs6_accum2": {
+      "total_step_ms": 3267.9,
+      "peak_vram_gb": 80.77,
+      "forward_ms": 1232.1,
+      "loss_ms": 45.0,
+      "backward_ms": 1980.3,
+      "clip_adamw_ms": 10.6,
+      "dataloader_nw20_ms": 2.0,
+      "dataloader_single_thread_ms_per_sample": 477.9,
+      "key_finding": "99.9% GPU-bound at baseline. >45% of microbatch CUDA time (790ms/1597ms) is unfused eager elementwise/copy/GroupNorm kernels + SM80 conv fallback (13.4%). FlashAttention bwd is only 1.71% (27.4ms)."
+    },
+    "score_seams_embed_cache_miss_forensics": {
+      "dataset": "pherc1545_v2 (10% uniform sample = 67,743 / 677,422 seams)",
+      "hit_pct": 92.45,
+      "miss_outside_pm16_slab_pct": 4.43,
+      "miss_outside_128_tile_box_pct": 2.45,
+      "miss_hit_2to3_pts_below_min4_pct": 0.61,
+      "miss_band_thr_035_pct": 0.06,
+      "key_finding": "59% of misses are pts outside +-16vx face slab (need half_width_l0=32), 32% are pts outside single canonical 128-tile box (check tangential neighbors), 8% are 2-3 pts below min_valid_pts=4."
+    }
+  }
+}
