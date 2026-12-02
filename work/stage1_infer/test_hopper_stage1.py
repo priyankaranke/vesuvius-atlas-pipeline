@@ -220,6 +220,153 @@ class TestHopperStage1Infra(unittest.TestCase):
                 self.assertEqual(meta["h3_bridge_stats"]["n_merges"], 0)
                 np.testing.assert_array_equal(d["f0_core_pos"], arr)
 
+    def test_resolve_macro_tile_stride_and_balanced_shard(self) -> None:
+        from infer_fused import compute_cost_balanced_z_shard, resolve_macro_tile_stride
+
+        # Clean macro-tile strictly below tta_z_min -> stride_clean=112
+        self.assertEqual(
+            resolve_macro_tile_stride((0, 640, 0, 1280, 0, 1280), stride=96, stride_clean=112, tta_z_min=10240),
+            112,
+        )
+        # Boundary macro-tile ending exactly at tta_z_min -> stride_clean=112
+        self.assertEqual(
+            resolve_macro_tile_stride((9600, 10240, 0, 1280, 0, 1280), stride=96, stride_clean=112, tta_z_min=10240),
+            112,
+        )
+        # Upper-Z macro-tile intersecting z >= tta_z_min -> full stride=96
+        self.assertEqual(
+            resolve_macro_tile_stride((10240, 10880, 0, 1280, 0, 1280), stride=96, stride_clean=112, tta_z_min=10240),
+            96,
+        )
+        # Disabled when stride_clean=0 or tta_z_min=-1
+        self.assertEqual(
+            resolve_macro_tile_stride((0, 640, 0, 1280, 0, 1280), stride=96, stride_clean=0, tta_z_min=10240),
+            96,
+        )
+        self.assertEqual(
+            resolve_macro_tile_stride((0, 640, 0, 1280, 0, 1280), stride=96, stride_clean=112, tta_z_min=-1),
+            96,
+        )
+
+        # Cost-balanced Z-shard cut shifts higher when lower Z uses stride_clean=112 (1.66x cheaper!)
+        bbox = (0, 19200, 0, 6400, 0, 6400)
+        core_uni, _ = compute_cost_balanced_z_shard(
+            bbox, shard_id=0, num_shards=2, cube_size=640, tta_z_min=10240, tta_n_views=2, stride=96, stride_clean=0
+        )
+        core_ada, _ = compute_cost_balanced_z_shard(
+            bbox, shard_id=0, num_shards=2, cube_size=640, tta_z_min=10240, tta_n_views=2, stride=96, stride_clean=112
+        )
+        core_ada_1, _ = compute_cost_balanced_z_shard(
+            bbox, shard_id=1, num_shards=2, cube_size=640, tta_z_min=10240, tta_n_views=2, stride=96, stride_clean=112
+        )
+        self.assertGreater(core_ada[1], core_uni[1])
+        self.assertEqual(core_ada[1], core_ada_1[0])
+        self.assertEqual(core_ada_1[1], 19200)
+
+    def test_face_embed_cache_dual_stride_roundtrip(self) -> None:
+        from face_embed_cache import FaceEmbedCacheReader, FaceEmbedCacheWriter, canonical_face_origin
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "fcache"
+            writer = FaceEmbedCacheWriter(
+                cdir,
+                bbox_origin_zyx=(0, 0, 0),
+                cube_size=640,
+                stride=96,
+                stride_clean=112,
+                half_width_l0=32,
+                band_thr=0.25,
+                quantize_int8=True,
+                embed_dim=16,
+                async_capture=False,
+            )
+            band = np.full((128, 128, 128), 0.9, dtype=np.float32)
+            emb = np.zeros((16, 64, 64, 64), dtype=np.float32)
+            emb[0, :32, :, :] = 1.0
+            emb[1, 32:, :, :] = 1.0
+
+            # Capture a stride=112 tile straddling Z face 640
+            tz_112 = canonical_face_origin(640, stride=112, tile_size=128)
+            ty_112 = canonical_face_origin(320, stride=112, tile_size=128)
+            tx_112 = canonical_face_origin(320, stride=112, tile_size=128)
+            n1 = writer.maybe_capture_tile(tz_112, ty_112, tx_112, band, emb, stride=112)
+            self.assertGreaterEqual(n1, 1)
+
+            # Capture a stride=96 tile straddling Z face 1280
+            tz_96 = canonical_face_origin(1280, stride=96, tile_size=128)
+            ty_96 = canonical_face_origin(320, stride=96, tile_size=128)
+            tx_96 = canonical_face_origin(320, stride=96, tile_size=128)
+            n2 = writer.maybe_capture_tile(tz_96, ty_96, tx_96, band, emb, stride=96)
+            self.assertGreaterEqual(n2, 1)
+            writer.close()
+
+            reader = FaceEmbedCacheReader(cdir)
+            self.assertEqual(reader.stride, 96)
+            self.assertEqual(reader.stride_clean, 112)
+
+            # Score seam on stride=112 face 640
+            pts_a1 = np.array([[320.0 + i * 2.0, 320.0, 636.0] for i in range(6)], dtype=np.float32)
+            pts_b1 = np.array([[320.0 + i * 2.0, 320.0, 644.0] for i in range(6)], dtype=np.float32)
+            res1 = reader.score_candidate(
+                {"cube_a": [0, 0, 0], "cube_b": [1, 0, 0], "midpoint_xyz": [324.0, 320.0, 640.0],
+                 "samples_a_xyz": pts_a1.tolist(), "samples_b_xyz": pts_b1.tolist()}
+            )
+            self.assertIsNotNone(res1)
+            self.assertEqual(res1["status"], "ok")
+
+            # Score seam on stride=96 face 1280
+            pts_a2 = np.array([[320.0 + i * 2.0, 320.0, 1276.0] for i in range(6)], dtype=np.float32)
+            pts_b2 = np.array([[320.0 + i * 2.0, 320.0, 1284.0] for i in range(6)], dtype=np.float32)
+            res2 = reader.score_candidate(
+                {"cube_a": [1, 0, 0], "cube_b": [2, 0, 0], "midpoint_xyz": [324.0, 320.0, 1280.0],
+                 "samples_a_xyz": pts_a2.tolist(), "samples_b_xyz": pts_b2.tolist()}
+            )
+            self.assertIsNotNone(res2)
+            self.assertEqual(res2["status"], "ok")
+
+    def test_fused_triton_stem_parity(self) -> None:
+        from hopper_fast_decoder import _FusedTritonStem3d, _HAS_TRITON
+
+        class _DummyLN(torch.nn.Module):
+            def __init__(self, c: int, eps: float = 1e-6) -> None:
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(c, dtype=torch.float32) + 0.1 * torch.randn(c))
+                self.bias = torch.nn.Parameter(0.05 * torch.randn(c, dtype=torch.float32))
+                self.eps = eps
+
+        class _DummyBlock(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv = torch.nn.Conv3d(1, 32, kernel_size=3, stride=1, padding=1, bias=True)
+                self.norm = _DummyLN(32, eps=1e-6)
+
+        torch.manual_seed(7)
+        blk = _DummyBlock().eval()
+
+        if not (torch.cuda.is_available() and _HAS_TRITON):
+            fused = _FusedTritonStem3d(blk)
+            self.assertEqual(tuple(fused.w_27x32.shape), (27, 32))
+            return
+
+        dev = torch.device("cuda")
+        blk = blk.to(dev).eval()
+        fused = _FusedTritonStem3d(blk).to(dev).eval()
+
+        x = torch.randn(2, 1, 32, 32, 32, device=dev, dtype=torch.float32)
+        with torch.inference_mode():
+            y = blk.conv(x).float()
+            mean = y.mean(dim=1, keepdim=True)
+            var = y.var(dim=1, unbiased=False, keepdim=True)
+            y_ref = torch.relu(
+                (y - mean) / torch.sqrt(var + blk.norm.eps) * blk.norm.weight.view(1, 32, 1, 1, 1)
+                + blk.norm.bias.view(1, 32, 1, 1, 1)
+            ).to(torch.bfloat16)
+            y_tri = fused(x)
+
+        diff = (y_ref.float() - y_tri.float()).abs()
+        rel_l2 = float(diff.pow(2).sum().sqrt() / y_ref.float().pow(2).sum().sqrt().clamp(min=1e-6))
+        self.assertLess(rel_l2, 0.01)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

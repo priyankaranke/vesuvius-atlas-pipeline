@@ -400,8 +400,9 @@ class SlabExtractStreamer:
             int(phase_zyx[2]) % self.cube_size,
         )
 
-        # Enforce hard CPU thread budget so GPU inference S3/Blosc threads never starve
-        self.max_cpu_threads = max(1, min(int(max_cpu_threads), 32))
+        # Enforce hard CPU thread budget bounded by host core count (allows 8x8=64 on 64-core Grace!)
+        host_cores = max(1, int(os.cpu_count() or 32))
+        self.max_cpu_threads = max(1, min(int(max_cpu_threads), host_cores))
         self.workers = max(1, min(int(workers), self.max_cpu_threads))
         self.numba_threads_per_worker = max(1, self.max_cpu_threads // self.workers)
         self.poll_sec = float(poll_sec)

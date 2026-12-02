@@ -214,6 +214,7 @@ def process_macro_tile_fused(
     tta_modes: Tuple[str, ...] = ("id",),
     tta_z_min: int = -1,
     tta_uncertain_thr: float = 0.0,
+    tta_band_normal_only: bool = False,
 ) -> dict:
     """Run fused single-pass tiled inference + GPU-resident rolling accumulators + async dual Zarr writes."""
     mz0, mz1, my0, my1, mx0, mx1 = macro_bbox
@@ -562,13 +563,15 @@ def process_macro_tile_fused(
         views_aff: List[Optional[torch.Tensor]] = []
         uncertain_flags: Optional[List[bool]] = None
 
+        can_skip_embed = bool(tta_band_normal_only and hasattr(model, "fast_decoder"))
         for v_idx, tta_mode in enumerate(views_now):
             t_view = t_in if tta_mode == "id" else _tta_apply(t_in, tta_mode)  # type: ignore[misc]
+            skip_emb_now = bool(can_skip_embed and tta_mode != "id")
             if use_bf16 and device.type == "cuda":
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                    band_logits, normal_xyz, emb = model(t_view)
+                    band_logits, normal_xyz, emb = model(t_view, skip_embed=True) if skip_emb_now else model(t_view)
             else:
-                band_logits, normal_xyz, emb = model(t_view)
+                band_logits, normal_xyz, emb = model(t_view, skip_embed=True) if skip_emb_now else model(t_view)
 
             if pad_to_batch_size and b < batch_size:
                 band_logits = band_logits[:b]
@@ -586,7 +589,7 @@ def process_macro_tile_fused(
             is_canon_face_view = (tta_mode == "id") or (v_idx == 0 and "id" not in views_now)
             if is_canon_face_view and face_cache_writer is not None and emb is not None:
                 emb_fc = emb if tta_mode == "id" else _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
-                face_cache_writer.maybe_capture_batch(batch_coords, band_prob, emb_fc)
+                face_cache_writer.maybe_capture_batch(batch_coords, band_prob, emb_fc, stride=stride)
 
             if want_aff and emb is not None:
                 emb_aff = emb if tta_mode == "id" else _tta_inv_scalar(emb, tta_mode)  # type: ignore[misc]
@@ -806,6 +809,25 @@ def process_macro_tile_fused(
     }
 
 
+def resolve_macro_tile_stride(
+    macro_bbox: Tuple[int, int, int, int, int, int],
+    *,
+    stride: int,
+    stride_clean: int = 0,
+    tta_z_min: int = -1,
+) -> int:
+    """Select adaptive scroll-agnostic stride for a macro-tile.
+
+    When `stride_clean > 0` and `tta_z_min > 0`, macro-tiles strictly below `tta_z_min`
+    (`macro_bbox[1] <= tta_z_min`, clean mid-scroll wraps) use `stride_clean` (e.g. 112,
+    1.66x fewer tiles, verified <=1% parity on Locked Slab A), while macro-tiles intersecting
+    `z >= tta_z_min` (tight-wrap upper-Z) keep full `stride` (e.g. 96).
+    """
+    if stride_clean > 0 and tta_z_min > 0 and int(macro_bbox[1]) <= int(tta_z_min):
+        return int(stride_clean)
+    return int(stride)
+
+
 def compute_cost_balanced_z_shard(
     bbox: Tuple[int, int, int, int, int, int],
     *,
@@ -814,10 +836,12 @@ def compute_cost_balanced_z_shard(
     cube_size: int = 640,
     tta_z_min: int = -1,
     tta_n_views: int = 1,
+    stride: int = 96,
+    stride_clean: int = 0,
     l4_mask: Optional[np.ndarray] = None,
     l4_scale: Tuple[float, float, float] = (16.0, 16.0, 16.0),
 ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-    """Split `bbox` along exact `cube_size`-aligned Z boundaries balanced by L4 fg × TTA cost.
+    """Split `bbox` along exact `cube_size`-aligned Z boundaries balanced by L4 fg × stride × TTA cost.
 
     Returns:
       `(core_z_range, infer_z_range)` where `core_z_range = (cz_lo, cz_hi)` is the shard's exact
@@ -838,6 +862,7 @@ def compute_cost_balanced_z_shard(
         slices.append((cur, nxt))
         cur = nxt
 
+    clean_density = (float(stride) / float(stride_clean)) ** 3 if (stride_clean > 0 and tta_z_min > 0) else 1.0
     weights: List[float] = []
     for sz0, sz1 in slices:
         if l4_mask is not None:
@@ -850,8 +875,10 @@ def compute_cost_balanced_z_shard(
             fg_w = float(l4_mask[lz0:lz1, ly0:ly1, lx0:lx1].sum())
         else:
             fg_w = float(sz1 - sz0)
-        mult = float(tta_n_views) if (tta_n_views > 1 and (tta_z_min < 0 or (sz0 + sz1) // 2 >= tta_z_min)) else 1.0
-        weights.append(max(fg_w, 1.0) * mult)
+        is_upper = (tta_z_min < 0) or ((sz0 + sz1) // 2 >= tta_z_min)
+        mult = float(tta_n_views) if (tta_n_views > 1 and is_upper) else 1.0
+        dens = 1.0 if (tta_z_min < 0 or sz1 > tta_z_min) else clean_density
+        weights.append(max(fg_w, 1.0) * mult * dens)
 
     total_w = sum(weights)
     # Partition slices into `num_shards` contiguous groups with balanced cumulative weight
@@ -910,6 +937,12 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
     p.add_argument("--tile-size", type=int, default=128)
     p.add_argument("--stride", type=int, default=96)
+    p.add_argument(
+        "--stride-clean",
+        type=int,
+        default=0,
+        help="Optional larger stride (e.g. 112, 1.66x fewer tiles) used strictly below --tta-z-min while preserving --stride on upper-Z tight wraps (0 = disabled)",
+    )
     p.add_argument("--border-crop", type=int, default=4)
     p.add_argument("--chunk-size", type=int, default=128)
     p.add_argument("--slab-z", type=int, default=640)
@@ -980,6 +1013,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=0.0,
         help="Optional confidence-gated selective TTA threshold (0.0 = run TTA on 100%% of eligible tiles; e.g. 0.45 = run extra TTA views only on uncertain tiles with weak-band frac >= thr)",
     )
+    p.add_argument(
+        "--tta-band-normal-only",
+        action="store_true",
+        help="Skip redundant 2-vx embedding head on non-id TTA views (keeps id embedding/affinity + full TTA band & normal)",
+    )
     # Zero-disk /dev/shm RAM streaming directly into Stage 2 extract_fragments!
     p.add_argument(
         "--stream-extract-out",
@@ -988,8 +1026,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--keep-stage1-zarr", action="store_true", help="Persist stage1.zarr + embed_aff.zarr to --output/--embed-output even when --stream-extract-out is enabled")
     p.add_argument("--ram-zarr-dir", default="/dev/shm", help="Base tmpfs/RAM directory for ephemeral streaming Zarr (default: /dev/shm)")
-    p.add_argument("--extract-jobs", type=int, default=20, help="CPU worker processes for overlapped --stream-extract-out")
-    p.add_argument("--extract-max-cpu-threads", type=int, default=32, help="Hard CPU thread cap for overlapped --stream-extract-out")
+    p.add_argument("--extract-jobs", type=int, default=8, help="CPU worker processes for overlapped --stream-extract-out (default: 8 -> optimal 8x8 on 64-core Grace)")
+    p.add_argument("--extract-max-cpu-threads", type=int, default=min(64, max(1, os.cpu_count() or 32)), help="Hard CPU thread cap for overlapped --stream-extract-out")
     p.add_argument("--extract-micro-crack-bridge", action="store_true", help="Enable H3 intra-cube micro-crack bridging inside --stream-extract-out")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
@@ -1088,6 +1126,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             cube_size=args.face_cache_cube_size,
             tta_z_min=int(args.tta_z_min),
             tta_n_views=len(tta_modes),
+            stride=int(args.stride),
+            stride_clean=int(args.stride_clean),
             l4_mask=reader.l4_mask,
             l4_scale=reader.l4_scale,
         )
@@ -1107,19 +1147,27 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     planned = []
     for mt in macro_tiles:
+        mt_stride = resolve_macro_tile_stride(
+            mt, stride=args.stride, stride_clean=args.stride_clean, tta_z_min=int(args.tta_z_min)
+        )
         fetch_bbox, tile_axes = dynamic_fetch_bounds(
-            mt, vol_shape, args.tile_size, args.stride, args.border_crop
+            mt, vol_shape, args.tile_size, mt_stride, args.border_crop
         )
         has_fg = reader.region_might_have_fg(*fetch_bbox)
-        planned.append((mt, fetch_bbox, tile_axes, has_fg))
+        planned.append((mt, fetch_bbox, tile_axes, mt_stride, has_fg))
 
-    n_fg_mt = sum(1 for _, _, _, fg in planned if fg)
+    n_fg_mt = sum(1 for _, _, _, _, fg in planned if fg)
     total_grid_tiles = sum(
-        len(ax[0]) * len(ax[1]) * len(ax[2]) for _, _, ax, fg in planned if fg
+        len(ax[0]) * len(ax[1]) * len(ax[2]) for _, _, ax, _, fg in planned if fg
+    )
+    stride_desc = (
+        f"stride={args.stride} (clean<{args.tta_z_min}={args.stride_clean})"
+        if (args.stride_clean > 0 and args.tta_z_min > 0)
+        else f"stride={args.stride}"
     )
     print(
         f"[stage1+1b:fused] Volume={vol_shape} | BBox={bbox} | L4={'ON' if reader.l4_mask is not None else 'OFF'} | "
-        f"Macro-tiles={n_fg_mt}/{len(planned)} (slab_z={args.slab_z}, block_yx={args.block_yx}) | "
+        f"Macro-tiles={n_fg_mt}/{len(planned)} (slab_z={args.slab_z}, block_yx={args.block_yx}, {stride_desc}) | "
         f"Max tiles={total_grid_tiles:,} | dual_embed={'ON' if want_aff else 'OFF'} | ram_stream={'ON' if use_ram_stream else 'OFF'}",
         flush=True,
     )
@@ -1184,11 +1232,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         if len(fc_phase_parts) != 3:
             raise ValueError(f"--face-cache-phase-zyx must have 3 ints, got {args.face_cache_phase_zyx!r}")
         # Always anchor face_embed_cache to full_bbox origin so Z-shards have identical 640-face coordinates!
+        # If all active macro-tiles resolved to a single stride (e.g. clean-only bbox with --stride-clean 112),
+        # store that stride as the primary manifest stride so C++17 seam_accel gets ~98% CPU hits directly!
+        active_strides = sorted({int(st) for _, _, _, st, fg in planned if fg})
+        fc_primary_stride = active_strides[0] if len(active_strides) == 1 else int(args.stride)
+        fc_clean_stride = (
+            int(args.stride_clean)
+            if (len(active_strides) > 1 and args.stride_clean > 0 and args.tta_z_min > 0)
+            else 0
+        )
         face_cache_writer = FaceEmbedCacheWriter(
             args.face_embed_cache,
             bbox_origin_zyx=(full_bbox[0], full_bbox[2], full_bbox[4]),
             cube_size=args.face_cache_cube_size,
-            stride=args.stride,
+            stride=fc_primary_stride,
+            stride_clean=fc_clean_stride,
             tile_size=args.tile_size,
             half_width_l0=args.face_cache_half_width,
             band_thr=args.face_cache_band_thr,
@@ -1220,6 +1278,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "base_model_repo": "scrollprize/g256_compassrope_qknorm_step_781000",
         "tile_size": args.tile_size,
         "stride": args.stride,
+        "stride_clean": int(args.stride_clean),
         "border_crop": args.border_crop,
         "slab_z": args.slab_z,
         "block_yx": args.block_yx,
@@ -1332,7 +1391,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     todo = []
     skipped_resume = 0
     skipped_air_mt = 0
-    for mt, fetch_bbox, tile_axes, has_fg in planned:
+    for mt, fetch_bbox, tile_axes, mt_stride, has_fg in planned:
         s1_done = s1_writer.is_completed(mt)
         aff_done = True if aff_writer is None else aff_writer.is_completed(mt)
         if s1_done and aff_done:
@@ -1344,7 +1403,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 aff_writer.mark_completed(mt)
             skipped_air_mt += 1
             continue
-        todo.append((mt, fetch_bbox, tile_axes))
+        todo.append((mt, fetch_bbox, tile_axes, mt_stride))
 
     print(
         f"[stage1+1b:fused] Resume skipped={skipped_resume}, L4 air={skipped_air_mt}, Remaining={len(todo)}",
@@ -1383,7 +1442,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         with ThreadPoolExecutor(max_workers=1) as prefetcher:
             next_fut = prefetcher.submit(_fetch, todo[0][1])
 
-            for idx, (mt, fetch_bbox, tile_axes) in enumerate(todo):
+            for idx, (mt, fetch_bbox, tile_axes, mt_stride) in enumerate(todo):
                 t_wait0 = time.perf_counter()
                 ct_block, fetch_s = next_fut.result()
                 wait_s = time.perf_counter() - t_wait0
@@ -1402,7 +1461,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     aff_writer=aff_writer,
                     device=device,
                     tile_size=args.tile_size,
-                    stride=args.stride,
+                    stride=mt_stride,
                     border_crop=args.border_crop,
                     chunk_z=args.chunk_size,
                     batch_size=args.batch_size,
@@ -1419,6 +1478,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     tta_modes=tta_modes,
                     tta_z_min=int(args.tta_z_min),
                     tta_uncertain_thr=float(args.tta_uncertain_thr),
+                    tta_band_normal_only=bool(args.tta_band_normal_only),
                 )
                 s1_writer.mark_completed(mt)
                 if aff_writer is not None:
@@ -1512,6 +1572,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "modes": list(tta_modes),
             "tta_z_min": int(args.tta_z_min),
             "tta_uncertain_thr": float(args.tta_uncertain_thr),
+            "stride": int(args.stride),
+            "stride_clean": int(args.stride_clean),
         },
         "face_embed_cache": (
             {

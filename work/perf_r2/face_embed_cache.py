@@ -169,6 +169,7 @@ class FaceEmbedCacheWriter:
         bbox_origin_zyx: Tuple[int, int, int] = (0, 0, 0),
         cube_size: int = DEFAULT_CUBE_SIZE,
         stride: int = DEFAULT_STRIDE,
+        stride_clean: int = 0,
         tile_size: int = SIDE_L0,
         half_width_l0: int = DEFAULT_HALF_WIDTH_L0,
         band_thr: float = DEFAULT_BAND_THR,
@@ -183,6 +184,7 @@ class FaceEmbedCacheWriter:
         self.bbox_origin_zyx = tuple(int(v) for v in bbox_origin_zyx)
         self.cube_size = int(cube_size)
         self.stride = int(stride)
+        self.stride_clean = int(stride_clean)
         self.tile_size = int(tile_size)
         self.half_width_l0 = int(half_width_l0)
         self.band_thr = float(band_thr)
@@ -267,16 +269,19 @@ class FaceEmbedCacheWriter:
         tx: int,
         band_prob: torch.Tensor | np.ndarray,
         emb_2vx: torch.Tensor | np.ndarray,
+        *,
+        stride: Optional[int] = None,
     ) -> int:
         """Capture sparse face slab(s) if `(tz, ty, tx)` canonically straddles any 640-face.
 
         Returns number of face slabs captured (0 for ~65% of tiles, zero D2H cost!).
         """
+        eff_stride = int(stride) if (stride is not None and stride > 0) else self.stride
         hits = find_straddled_faces_for_tile(
             tz, ty, tx,
             bbox_origin_zyx=self.bbox_origin_zyx,
             cube_size=self.cube_size,
-            stride=self.stride,
+            stride=eff_stride,
             tile_size=self.tile_size,
             half_width_l0=self.half_width_l0,
             phase_zyx=self.phase_zyx,
@@ -345,6 +350,8 @@ class FaceEmbedCacheWriter:
         tile_origins_zyx: Sequence[Tuple[int, int, int]],
         band_prob_batch: torch.Tensor | np.ndarray,
         emb_2vx_batch: torch.Tensor | np.ndarray,
+        *,
+        stride: Optional[int] = None,
     ) -> int:
         """Capture sparse face slabs for any tiles in a batch straddling a 640-face.
 
@@ -352,6 +359,7 @@ class FaceEmbedCacheWriter:
         caller thread: thin slabs are copied asynchronously on a dedicated D2H stream into
         pinned host memory and sparse-packed on a background CPU thread pool.
         """
+        eff_stride = int(stride) if (stride is not None and stride > 0) else self.stride
         use_async_cuda = (
             self.async_capture
             and isinstance(band_prob_batch, torch.Tensor)
@@ -361,7 +369,9 @@ class FaceEmbedCacheWriter:
         if not use_async_cuda:
             total = 0
             for i, (tz, ty, tx) in enumerate(tile_origins_zyx):
-                total += self.maybe_capture_tile(tz, ty, tx, band_prob_batch[i], emb_2vx_batch[i])
+                total += self.maybe_capture_tile(
+                    tz, ty, tx, band_prob_batch[i], emb_2vx_batch[i], stride=eff_stride
+                )
             return total
 
         # 1. Pure-CPU hit discovery & deduplication (zero GPU work if no tile straddles a face)
@@ -372,7 +382,7 @@ class FaceEmbedCacheWriter:
                     tz, ty, tx,
                     bbox_origin_zyx=self.bbox_origin_zyx,
                     cube_size=self.cube_size,
-                    stride=self.stride,
+                    stride=eff_stride,
                     tile_size=self.tile_size,
                     half_width_l0=self.half_width_l0,
                     phase_zyx=self.phase_zyx,
@@ -513,6 +523,7 @@ class FaceEmbedCacheWriter:
                 "phase_zyx": list(self.phase_zyx),
                 "cube_size": self.cube_size,
                 "stride": self.stride,
+                "stride_clean": self.stride_clean,
                 "tile_size": self.tile_size,
                 "half_width_l0": self.half_width_l0,
                 "band_thr": self.band_thr,
@@ -548,6 +559,7 @@ class FaceEmbedCacheReader:
         self.cube_size = int(self.manifest["cube_size"])
         self.phase_zyx = tuple(int(v) % self.cube_size for v in self.manifest.get("phase_zyx", (0, 0, 0)))
         self.stride = int(self.manifest["stride"])
+        self.stride_clean = int(self.manifest.get("stride_clean", 0))
         self.tile_size = int(self.manifest["tile_size"])
         self.half_width_l0 = int(self.manifest["half_width_l0"])
         self.max_cached_shards = max(4, int(max_cached_shards))
@@ -677,19 +689,31 @@ class FaceEmbedCacheReader:
 
         mid_xyz = cand["midpoint_xyz"]  # (x, y, z)
         mid_zyx = (float(mid_xyz[2]), float(mid_xyz[1]), float(mid_xyz[0]))
-        t_face = canonical_face_origin(fc, stride=self.stride, tile_size=self.tile_size)
 
-        # Build canonical tile coordinate along all 3 axes; if absent, check nearest cached tile in shard
-        t_zyx = [0, 0, 0]
-        for a in range(3):
-            if a == axis_zyx:
-                t_zyx[a] = t_face
-            else:
-                t_zyx[a] = canonical_face_origin(int(round(mid_zyx[a])), stride=self.stride, tile_size=self.tile_size)
-        t_key = (t_zyx[0], t_zyx[1], t_zyx[2])
-        entry = shard.get(t_key)
+        # Build canonical tile coordinate along all 3 axes (checking primary stride then optional stride_clean)
+        entry = None
+        t_key = (0, 0, 0)
+        cand_strides = [self.stride]
+        if self.stride_clean > 0 and self.stride_clean != self.stride:
+            cand_strides.append(self.stride_clean)
+        for st in cand_strides:
+            t_face = canonical_face_origin(fc, stride=st, tile_size=self.tile_size)
+            t_zyx = [0, 0, 0]
+            for a in range(3):
+                if a == axis_zyx:
+                    t_zyx[a] = t_face
+                else:
+                    t_zyx[a] = canonical_face_origin(int(round(mid_zyx[a])), stride=st, tile_size=self.tile_size)
+            k_try = (t_zyx[0], t_zyx[1], t_zyx[2])
+            e_try = shard.get(k_try)
+            if e_try is not None:
+                t_key = k_try
+                entry = e_try
+                break
         if entry is None:
             # Try immediate stride neighbors along the 2 tangential axes
+            max_st = float(max(self.stride, self.stride_clean, 96))
+            max_r2 = max_st * max_st * 2.0
             best_key = None
             best_d2 = 1e18
             for tk in shard.keys():
@@ -697,7 +721,7 @@ class FaceEmbedCacheReader:
                 dy = (tk[1] + 64.0) - mid_zyx[1]
                 dx = (tk[2] + 64.0) - mid_zyx[2]
                 d2 = dz * dz + dy * dy + dx * dx
-                if d2 < best_d2 and d2 <= (96.0 * 96.0 * 2.0):
+                if d2 < best_d2 and d2 <= max_r2:
                     best_d2 = d2
                     best_key = tk
             if best_key is None:

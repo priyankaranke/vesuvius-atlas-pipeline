@@ -124,6 +124,7 @@ def merge_face_embed_caches(
 
     base_manifest: Optional[dict] = None
     merged_shards: Dict[str, dict] = {}
+    seen_strides: set[int] = set()
     total_tiles = 0
     total_voxels = 0
 
@@ -135,6 +136,10 @@ def merge_face_embed_caches(
         m = json.loads(mpath.read_text(encoding="utf-8"))
         if base_manifest is None:
             base_manifest = m
+        if "stride" in m and int(m["stride"]) > 0:
+            seen_strides.add(int(m["stride"]))
+        if int(m.get("stride_clean", 0)) > 0:
+            seen_strides.add(int(m["stride_clean"]))
         total_tiles += int(m.get("n_tiles_saved", 0))
         total_voxels += int(m.get("n_voxels_saved", 0))
 
@@ -165,8 +170,13 @@ def merge_face_embed_caches(
         raise FileNotFoundError("No valid face_embed_cache manifests found to merge")
 
     total_bytes = sum(int(v["bytes"]) for v in merged_shards.values())
+    sorted_strides = sorted(seen_strides)
+    merged_stride = sorted_strides[0] if sorted_strides else int(base_manifest.get("stride", 96))
+    merged_stride_clean = sorted_strides[-1] if len(sorted_strides) > 1 else int(base_manifest.get("stride_clean", 0))
     out_manifest = {
         **base_manifest,
+        "stride": merged_stride,
+        "stride_clean": merged_stride_clean,
         "n_tiles_saved": total_tiles,
         "n_voxels_saved": total_voxels,
         "total_bytes": total_bytes,

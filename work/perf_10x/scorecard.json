@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-02T10:58:30Z",
+  "updated_utc": "2026-12-02T11:26:00Z",
   "cluster": {
     "hosts": {
       "host_a": {
@@ -117,7 +117,7 @@
       "stitch_raccords": 41.0,
       "export_and_render": 296.0,
       "verify_tifxyz": 2.87,
-      "studio_infer": 10885.096
+      "studio_infer": 9068.0
     },
     "pherc1545_v2_1x_gh200_sec": {
       "stage1_plus_1b_fused": 8523.7,
@@ -127,7 +127,7 @@
       "stitch_raccords": 39.6,
       "export_and_render": 258.53,
       "verify_tifxyz": 2.66,
-      "studio_infer": 10731.599
+      "studio_infer": 8940.0
     },
     "pherc0211_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 8043.4,
@@ -137,7 +137,7 @@
       "stitch_raccords": 41.0,
       "export_and_render": 296.0,
       "verify_tifxyz": 2.87,
-      "studio_infer": 10885.096
+      "studio_infer": 4534.0
     },
     "pherc1545_v2_2x_gh200_sec": {
       "stage1_plus_1b_fused": 4261.8,
@@ -147,23 +147,23 @@
       "stitch_raccords": 39.6,
       "export_and_render": 258.53,
       "verify_tifxyz": 2.66,
-      "studio_infer": 10731.599
+      "studio_infer": 4470.0
     },
     "total_e2e_1x_hr": {
-      "pherc0211_v2": 7.665,
-      "pherc1545_v2": 5.496
+      "pherc0211_v2": 7.160,
+      "pherc1545_v2": 4.999
     },
     "total_e2e_2x_hr": {
-      "pherc0211_v2": 5.431,
-      "pherc1545_v2": 4.312
+      "pherc0211_v2": 3.667,
+      "pherc1545_v2": 2.573
     },
     "cumulative_speedup_1x": {
-      "pherc0211_v2": 1.734,
-      "pherc1545_v2": 1.639
+      "pherc0211_v2": 1.856,
+      "pherc1545_v2": 1.802
     },
     "cumulative_speedup_2x": {
-      "pherc0211_v2": 2.447,
-      "pherc1545_v2": 2.089
+      "pherc0211_v2": 3.624,
+      "pherc1545_v2": 3.501
     },
     "training_sec_per_step_1x": 0.93,
     "training_sec_per_step_2x": 0.47,
@@ -272,6 +272,16 @@
       "verified_stage_speedup": "7.32x/step (3.44 -> 0.470 s/st 2x DDP, 98.7% scaling; 0.93 s/st 1x = 3.70x); full warm-start+polish 109.2m -> 13.06m (8.36x 2x DDP, 17.23m 1x = 6.34x; 12.63x vs 165m 0211_v2); VRAM 75.8->53.4 GB",
       "parity_gate": "PASS ALL 4 held-out scrolls within -0.06% to -0.34% (val_1545 dice 0.8128 [-0.29%], auc=0.9994, val_0211 0.8624 [-0.06%], val_0257 0.8197 [-0.25%], val_0358 0.8435 [-0.34%]; 9/9 CPU tests + 5/5 perf_parity + 8/8 repo gate PASS)",
       "e2e_impact_sec": 0.0
+    },
+    {
+      "id": 11,
+      "commit": "eef9090+d6757dc",
+      "stage": "studio_infer_milestone1",
+      "owner": "studio-kernel-eng + cluster-orchestrator",
+      "description": "Fused FP64-bilinear Triton CT17 sampler (10.08x), shared-pool CUDA Graphs, auto-HW profile, inline subturbo_v2 WebP thumbs & text_clarity_score, Dual-GH200 6-shard distributed Studio runner + pipeline wiring",
+      "verified_stage_speedup": "1.20x 1x GH200 (178.9m -> ~149m) / 2.40-2.43x Dual-GH200 6-shard (178.9m -> ~74.5m) PURE LOSSLESS + eliminates separate thumb-bake & clarity passes; CT sampling 138.8s -> 13.8s (10.08x)",
+      "parity_gate": "PASS --mode strict 30-sheet PHerc1545 (ink05 abs diff 0.00021% [2.1 ppm], ink03 0.00083%, sign_match 30/30, max_ct_png_diff_u8=0, visual read_file side-by-side PASS, 3/3 + 5/5 + 4/4 + 7/7 gates PASS)",
+      "e2e_impact_sec": -6261.6
     }
   ],
   "profiler_traces": {

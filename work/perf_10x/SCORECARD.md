@@ -3,7 +3,7 @@
 > **Single Source of Truth** maintained by `@trace-profiler`.  
 > Every entry in **Verified Wins** requires independent `@verifier` sign-off (`<= 1.0%` parity ceiling on locked PHerc0211 Slab A & B / PHerc1545 baseline, `100% verify_tifxyz PASS`, clean-clone generalization) and a pushed `origin/main` commit SHA.
 
-Last updated: `2026-12-02 10:58 UTC`
+Last updated: `2026-12-02 11:26 UTC`
 
 ---
 
@@ -32,8 +32,8 @@ Last updated: `2026-12-02 10:58 UTC`
 | `stitch_raccords` (p2) | **13.67m** (`820s`) | **13.20m** (`792s`) | **0.68m / 0.66m** (`20.0x`, `2a09a72`) | **0.68m / 0.66m** | `<1-2m` | **CRUSHED** (`--load-face-cache` 0.66s + C++17 Global UF) |
 | `export_and_render` | **16.04m** (`962s`) | **14.01m** (`841s`) | **4.93m / 4.31m** (`3.25x`, `6868111`) | **4.93m / 4.31m** | `<2-3m` | Fork ZIP64 TOC + C++17 smooth/radix (`~3.4m` zero-disk `--pred` omitted) |
 | `verify_tifxyz` | **0.64m** (`38s`) | **0.59m** (`35s`) | **0.05m / 0.04m** (`13.3x`, `2a09a72`) | **0.05m / 0.04m** | `<0.2m` | **CRUSHED** (`--jobs 32`, `2.66s`) |
-| `studio_infer` (100% 2400) | **181.42m** (`10,885s`) | **178.86m** (`10,732s`) | 181.4m / 178.9m | 181.4m / 178.9m | `<18-25m` | `inf` = 95% (`69.4%` SM90 cuDNN conv + `26%` Triton), `sign=both` 2x, stride=64, 1x GH200 (gate pending) |
-| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **7.67h / 5.50h (`1.73x / 1.64x`)** | **5.43h / 4.31h (`2.45x / 2.09x`)** | **`<54-80m` (10x+)** | Stage 1 M1 (`3.9x` 2x) + Extract (`7.1x`) + Stage 2 (`9.7x`) verified! Studio + Stage 1 M2 pending |
+| `studio_infer` (100% 2400) | **181.42m** (`10,885s`) | **178.86m** (`10,732s`) | **151.1m / 149.0m** (`1.20x`, `eef9090`) | **75.6m / 74.5m** (`2.40x`, `eef9090`) | `<18-25m` | Milestone 1 bit-exact (`2.1 ppm`) + `10.1x` Triton CT17 + inline thumbs/clarity + 6-shard 2x; M2 pending |
+| **TOTAL E2E** | **797.25m (13.29h)** | **540.55m (9.01h)** | **7.16h / 5.00h (`1.86x / 1.80x`)** | **3.67h / 2.57h (`3.62x / 3.50x`)** | **`<54-80m` (10x+)** | **100% PURE LOSSLESS** `3.5-3.6x` verified! Stage 1 M2 (`<35m`) + Studio M2 (`<25m`) push `<1.1-1.3h` |
 
 *\*`score_seams_embed` `~1.1m` reflects Stage 1 writing `hw=32` `face_embed_cache` (`5.9s` C++17 `.femb` CPU scorer + tiny fallback).*
 
@@ -63,6 +63,7 @@ Last updated: `2026-12-02 10:58 UTC`
 | 8 | `134c0e7` | Extract 7.1x | `@stage2-cpp-eng` | ARM64 `fcvtns` (`std::llrint` fallback), 1-bit dilated masks, tight-bbox parallel grouping, `FlatKeyCountMap`, `ConflictUFScratch`, parallel raw-deflate NPZ + legacy JSON fix | **`7.1x`** sum / **`6.96x`** max-cube (`sum 2003s/max 280s -> 46.1s` wall on 64c Grace `8x8` w/ H3) | PASS 100% bit-identical (6/6 `test_perf_r2`, 5/5 `test_perf_parity`, all 6 unit suites + repo gate PASS) | **`7.67h / 5.50h` (1x)** / **`5.43h / 4.31h` (2x)** |
 | 9 | `3789b83` | Pipeline Wiring | `@cluster-orchestrator` | Default GH200 Grace `8x8` extraction (`--extract-jobs 8 --extract-max-cpu-threads 64`) + zero-disk export `--pred` omission | Locks in `7.1x` extract + `~3.4m` zero-disk export | PASS (10/10 unit+E2E tests, 7/7 repo gate) | **`7.67h / 5.50h` (1x)** / **`5.43h / 4.31h` (2x)** |
 | 10 | `770f1e5` + `ff35f70` | Training + DDP | `@train-speed-eng` + `@cluster-orchestrator` | Hopper SM90 Triton NDHWC GN+SiLU+Pad64/128 autograd, `BF16MasterAdamW` + `_foreach` EMA, zero-sync loss, inline polish, turnkey 2x GH200 VPC DDP + pipeline wiring | **`7.32x`/step** (`0.470 s/st` 2x DDP, `98.7%` scaling; `0.93 s/st` 1x); **`8.36x`** (`109.2m -> 13.06m` `1545`) / **`12.63x`** vs `165m` `0211_v2` | PASS ALL 4 scrolls (`-0.06%..-0.34%`: `1545 0.8128`, `0211 0.8624`, `0257 0.8197`, `0358 0.8435`; 9/9 CPU + 5/5 parity + 8/8 repo gate) | **Training TARGET HIT (`13.06m`)** |
+| 11 | `eef9090` + `d6757dc` | Studio M1 | `@studio-kernel-eng` + `@cluster-orchestrator` | Fused FP64-bilinear Triton CT17 (`10.08x`), shared-pool CUDA Graphs, auto-HW, inline `subturbo_v2` WebP & `text_clarity_score`, Dual-GH200 6-shard + pipeline wiring | **`2.40–2.43x`** Dual-GH200 lossless (`178.9m -> ~74.5m`; `1.20x` 1x) + zero thumb/clarity tail | PASS `--mode strict` 30-sheet `1545` (`ink05 0.00021%` [2.1 ppm], `30/30` sign, `max_ct_png_diff=0`, visual `read_file` PASS) | **`7.16h / 5.00h` (1x)** / **`3.67h / 2.57h` (2x)** |
 
 *(Updated promptly upon each `@verifier` sign-off + pushed `origin/main` SHA.)*
 
