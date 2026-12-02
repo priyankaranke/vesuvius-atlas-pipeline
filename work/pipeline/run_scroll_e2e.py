@@ -69,11 +69,21 @@ def _script_help(py: str, script: Path) -> str:
         _HELP_CACHE[key] = ""
         return ""
     try:
+        env = dict(os.environ)
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{_CODE_ROOT}:{prev_pp}" if prev_pp else str(_CODE_ROOT)
+        cmd = (
+            [py, "-m", f"{script.parent.name}.{script.stem}", "--help"]
+            if (script.parent / "__init__.py").is_file() and script.parent.parent.resolve() == _CODE_ROOT.resolve()
+            else [py, str(script), "--help"]
+        )
         out = subprocess.check_output(
-            [py, str(script), "--help"],
+            cmd,
             stderr=subprocess.STDOUT,
             text=True,
             timeout=15,
+            cwd=str(_CODE_ROOT),
+            env=env,
         )
     except Exception as e:
         out = getattr(e, "output", "") or ""
@@ -793,8 +803,10 @@ def _register_in_dashboards(root: Path, cfg: Dict[str, Any]) -> Dict[str, Any]:
 def build_summary(root: Path, cfg: Dict[str, Any], timings: Dict[str, Any], args: argparse.Namespace) -> Path:
     import numpy as np
 
-    ext_m = json.loads((root / "extract" / "extract_manifest.json").read_text(encoding="utf-8"))
-    st_m = json.loads((root / "stitch" / "feuilles_manifest.json").read_text(encoding="utf-8"))
+    ext_p = root / "extract" / "extract_manifest.json"
+    st_p = root / "stitch" / "feuilles_manifest.json"
+    ext_m = json.loads(ext_p.read_text(encoding="utf-8")) if ext_p.exists() else {}
+    st_m = json.loads(st_p.read_text(encoding="utf-8")) if st_p.exists() else {}
     exp_m = json.loads((root / "export" / "export_manifest.json").read_text(encoding="utf-8"))
     vf = json.loads((root / "export" / "verify_tifxyz.json").read_text(encoding="utf-8"))
     si = json.loads((root / "export" / "studio" / "studio_index.json").read_text(encoding="utf-8"))
