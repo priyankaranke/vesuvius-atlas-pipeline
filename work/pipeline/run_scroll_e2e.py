@@ -625,19 +625,93 @@ def _run_studio_ink_stage(
     cfg: Dict[str, Any],
     peer_host: Optional[str],
     args: argparse.Namespace,
+    prof: hw_profile.MachineProfile,
     gpu_env: Dict[str, str],
 ) -> None:
-    """Run 100% Studio Ink (1x GPU 3-shard or 2x GPU 6-shard) + Text Clarity + WebP Thumbs."""
+    """Run 100% Studio Ink (1x GPU or Dual-GH200 6-shard via `run_fast_studio_sharded.py`) + Clarity + WebP Thumbs."""
+    sharded_script = code_root / "fast_refit" / "run_fast_studio_sharded.py"
     fast_studio = code_root / "fast_refit" / "fast_studio.py"
     umb = cfg["geometry"]["umbilicus_xy"]
     export_dir = root / "export"
+    n_local = max(1, int(args.studio_shards_per_gpu))
 
-    # Build base command arguments
-    def _shard_cmd(target_export: Path, shard_idx: int, num_shards: int) -> List[str]:
+    use_native_sharded = sharded_script.is_file() and _supports_flag(py, sharded_script, "--local-shards")
+
+    t0 = time.perf_counter()
+    if use_native_sharded:
+        def _sharded_cmd(target_run: Path, target_export: Path, num_shards: int, local_shards: str, *, mode: str = "orchestrate", no_final_merge: bool = False) -> List[str]:
+            cmd = [
+                py, str(sharded_script),
+                "--mode", mode,
+                "--num-shards", str(num_shards),
+                "--run-dir", str(target_run),
+                "--export-dir", str(target_export),
+                "--ct-url", str(cfg["ct_url"]),
+                "--checkpoint", str(args.studio_checkpoint),
+                "--fli-repo", str(args.fli_repo),
+                "--sign-mode", args.sign_mode,
+                "--inductor-cache-dir", str(args.inductor_cache),
+            ]
+            if mode != "merge":
+                if _supports_flag(py, sharded_script, "--auto-hw"):
+                    cmd.append("--auto-hw")
+                else:
+                    cmd += ["--batch-size", str(args.studio_batch_size), "--fetch-workers", str(args.studio_fetch_workers)]
+                if args.studio_stride != 64 and _supports_flag(py, sharded_script, "--stride"):
+                    cmd += ["--stride", str(args.studio_stride)]
+                if args.studio_quadtree_thr > 0.0 and _supports_flag(py, sharded_script, "--quadtree-thr"):
+                    cmd += ["--quadtree-thr", str(args.studio_quadtree_thr)]
+                if local_shards:
+                    cmd += ["--local-shards", local_shards]
+                if no_final_merge:
+                    cmd.append("--no-final-merge")
+            return cmd
+
+        if peer_host:
+            total_shards = n_local * 2
+            local_ids = ",".join(str(i) for i in range(n_local))
+            peer_ids = ",".join(str(i) for i in range(n_local, total_shards))
+            peer_run = Path(str(root) + "_peer_studio")
+            peer_export = peer_run / "export"
+
+            subprocess.check_call(["ssh", "-o", "BatchMode=yes", peer_host, f"mkdir -p {shlex.quote(str(peer_export))}"])
+            subprocess.check_call(["rsync", "-a", f"{export_dir}/tifxyz/", f"{peer_host}:{peer_export}/tifxyz/"])
+            subprocess.check_call(["rsync", "-a", f"{export_dir}/export_manifest.json", f"{peer_host}:{peer_export}/export_manifest.json"])
+
+            cmd_a = _sharded_cmd(root, export_dir, total_shards, local_ids, no_final_merge=True)
+            cmd_b = _sharded_cmd(peer_run, peer_export, total_shards, peer_ids, no_final_merge=True)
+            env_gpu = {**os.environ, **gpu_env, "PYTHONUNBUFFERED": "1"}
+            with open(root / "studio_host_a.log", "w", encoding="utf-8") as la, open(root / "studio_host_b.log", "w", encoding="utf-8") as lb:
+                p_a = subprocess.Popen(cmd_a, stdout=la, stderr=subprocess.STDOUT, env=env_gpu)
+                p_b = subprocess.Popen(
+                    ["ssh", "-o", "BatchMode=yes", peer_host, " ".join(shlex.quote(c) for c in cmd_b)],
+                    stdout=lb, stderr=subprocess.STDOUT,
+                )
+                rc_a = p_a.wait()
+                rc_b = p_b.wait()
+            if rc_a != 0 or rc_b != 0:
+                raise RuntimeError(f"Dual-GH200 Studio Ink failed (local rc={rc_a}, peer rc={rc_b})")
+
+            # Sync peer studio assets + shard index files over 50 Gbps VPC & run native merge
+            subprocess.check_call(["rsync", "-a", f"{peer_host}:{peer_export}/studio/", f"{export_dir}/studio/"])
+            merge_cmd = _sharded_cmd(root, export_dir, total_shards, "", mode="merge")
+            subprocess.check_call(merge_cmd, env={**os.environ, "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"})
+            dt = time.perf_counter() - t0
+            timings["studio_infer"] = {
+                "wall_sec": round(dt, 3),
+                "wall_min": round(dt / 60.0, 3),
+                "returncode": 0,
+                "mode": f"dual_gh200_{total_shards}shard_native",
+            }
+            timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+        else:
+            cmd_1x = _sharded_cmd(root, export_dir, n_local, "")
+            _run_cmd_logged(root, timings_path, timings, "studio_infer", cmd_1x, gpu_env, use_gpu=True)
+    else:
+        # Legacy single-process fast_studio.py fallback
         cmd = [
-            py,
-            str(fast_studio),
-            "--export-dir", str(target_export),
+            py, str(fast_studio),
+            "--export-dir", str(export_dir),
             "--ct-url", str(cfg["ct_url"]),
             "--checkpoint", str(args.studio_checkpoint),
             "--fli-repo", str(args.fli_repo),
@@ -650,80 +724,31 @@ def _run_studio_ink_stage(
         ]
         if _supports_flag(py, fast_studio, "--umbilicus"):
             cmd += ["--umbilicus", f"{umb[0]},{umb[1]}"]
-        if num_shards > 1 and _supports_flag(py, fast_studio, "--shard-idx"):
-            cmd += ["--shard-idx", str(shard_idx), "--num-shards", str(num_shards)]
-        return cmd
+        _run_cmd_logged(root, timings_path, timings, "studio_infer", cmd, gpu_env, use_gpu=True)
 
-    t0 = time.perf_counter()
-    n_local = max(1, int(args.studio_shards_per_gpu))
-    if peer_host and _supports_flag(py, fast_studio, "--shard-idx"):
-        total_shards = n_local * 2
-        peer_export = Path(str(root) + "_peer_studio") / "export"
-        subprocess.check_call(["ssh", "-o", "BatchMode=yes", peer_host, f"mkdir -p {shlex.quote(str(peer_export))}"])
-        subprocess.check_call(["rsync", "-a", f"{export_dir}/tifxyz/", f"{peer_host}:{peer_export}/tifxyz/"])
-        subprocess.check_call(["rsync", "-a", f"{export_dir}/export_manifest.json", f"{peer_host}:{peer_export}/export_manifest.json"])
-
-        env_gpu = {**os.environ, **gpu_env, "PYTHONUNBUFFERED": "1"}
-        procs: List[Tuple[str, subprocess.Popen]] = []
-        log_fhs = []
-        for s_idx in range(n_local):
-            lf = open(root / f"studio_shard{s_idx}.log", "w", encoding="utf-8")
-            log_fhs.append(lf)
-            procs.append((f"local_{s_idx}", subprocess.Popen(_shard_cmd(export_dir, s_idx, total_shards), stdout=lf, stderr=subprocess.STDOUT, env=env_gpu)))
-        for s_idx in range(n_local, total_shards):
-            lf = open(root / f"studio_shard{s_idx}_peer.log", "w", encoding="utf-8")
-            log_fhs.append(lf)
-            rcmd = " ".join(shlex.quote(c) for c in _shard_cmd(peer_export, s_idx, total_shards))
-            procs.append((f"peer_{s_idx}", subprocess.Popen(["ssh", "-o", "BatchMode=yes", peer_host, rcmd], stdout=lf, stderr=subprocess.STDOUT)))
-        rcs = [(name, p.wait()) for name, p in procs]
-        for lf in log_fhs:
-            lf.close()
-        failed = [x for x in rcs if x[1] != 0]
-        if failed:
-            raise RuntimeError(f"Dual-GH200 Studio Ink shards failed: {failed}")
-        # Sync peer studio outputs & merge studio_index.json
-        subprocess.check_call(
-            ["rsync", "-a", "--exclude", "studio_index.json", f"{peer_host}:{peer_export}/studio/", f"{export_dir}/studio/"]
-        )
-        peer_si = export_dir / "studio" / "studio_index_peer.json"
-        subprocess.check_call(["rsync", "-a", f"{peer_host}:{peer_export}/studio/studio_index.json", str(peer_si)])
-        merge_studio_indices([export_dir / "studio" / "studio_index.json", peer_si], export_dir / "studio" / "studio_index.json")
-        peer_si.unlink(missing_ok=True)
-        dt = time.perf_counter() - t0
-        timings["studio_infer"] = {
-            "wall_sec": round(dt, 3),
-            "wall_min": round(dt / 60.0, 3),
-            "returncode": 0,
-            "mode": f"dual_gh200_{total_shards}shard",
-        }
-        timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
-    else:
-        _run_cmd_logged(
-            root, timings_path, timings, "studio_infer",
-            _shard_cmd(export_dir, 0, 1), gpu_env, use_gpu=True,
-        )
-
-    # Ensure Text Clarity scores are populated in studio_index.json
+    # Fallback: backfill Text Clarity ONLY if not already populated inline
     clarity_script = code_root / "fast_refit" / "text_clarity.py"
-    if clarity_script.is_file():
-        si_p = export_dir / "studio" / "studio_index.json"
-        needs_clarity = True
-        if si_p.is_file():
-            si = json.loads(si_p.read_text(encoding="utf-8"))
-            fs = si.get("feuilles", {})
-            if fs and all("text_clarity_score" in v for v in fs.values()):
-                needs_clarity = False
-        if needs_clarity:
-            _run_cmd_logged(
-                root, timings_path, timings, "text_clarity_backfill",
-                [py, str(clarity_script), "--export-dir", str(export_dir), "--workers", str(args.export_jobs)],
-                {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
-                use_gpu=False,
-            )
+    si_p = export_dir / "studio" / "studio_index.json"
+    si_feuilles: Dict[str, Any] = {}
+    if si_p.is_file():
+        si_feuilles = json.loads(si_p.read_text(encoding="utf-8")).get("feuilles", {})
+    if clarity_script.is_file() and (not si_feuilles or not all("text_clarity_score" in v for v in si_feuilles.values())):
+        _run_cmd_logged(
+            root, timings_path, timings, "text_clarity_backfill",
+            [py, str(clarity_script), "--export-dir", str(export_dir), "--workers", str(args.export_jobs)],
+            {"OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"},
+            use_gpu=False,
+        )
 
-    # Ensure subturbo_v2 WebP thumbnails are baked for :8911
+    # Fallback: pre-bake subturbo_v2 WebP thumbnails ONLY if any sheet lacks an inline thumb
     prebake_script = code_root / "dashboard" / "prebake_gallery_thumbs.py"
-    if prebake_script.is_file():
+    thumbs_dir = export_dir / "studio" / "thumbs"
+    thumbs_ready = bool(
+        si_feuilles
+        and (thumbs_dir / ".thumb_version").is_file()
+        and all((thumbs_dir / f"{fid}_overlay.webp").is_file() for fid in si_feuilles)
+    )
+    if prebake_script.is_file() and not thumbs_ready:
         _run_cmd_logged(
             root, timings_path, timings, "prebake_gallery_thumbs",
             [py, str(prebake_script), "--export-dir", str(export_dir), "--workers", str(args.export_jobs)],
@@ -895,6 +920,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--studio-batch-size", type=int, default=None)
     ap.add_argument("--studio-fetch-workers", type=int, default=None)
     ap.add_argument("--studio-shards-per-gpu", type=int, default=None)
+    ap.add_argument("--studio-stride", type=int, default=64, help="Studio tile stride (64=bit-exact lossless)")
+    ap.add_argument("--studio-quadtree-thr", type=float, default=0.0, help="Optional hierarchical quadtree wake threshold")
     ap.add_argument("--sign-mode", default="both", choices=("both", "auto", "pos", "neg"))
     ap.add_argument("--inductor-cache", default=str(_CODE_ROOT / "runs/.inductor_cache"))
 
@@ -1255,7 +1282,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     # Stage 3: 100% Studio Ink + Text Clarity + WebP Thumbs
     if should_run("studio_infer"):
-        _run_studio_ink_stage(py, _CODE_ROOT, root, timings_path, timings, cfg, peer_host, args, gpu_env)
+        _run_studio_ink_stage(py, _CODE_ROOT, root, timings_path, timings, cfg, peer_host, args, prof, gpu_env)
 
     # Stage 4: Live registration in :8911 & :8910 + final summary
     reg_status = _register_in_dashboards(root, cfg)
