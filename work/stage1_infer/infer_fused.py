@@ -32,7 +32,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -1037,6 +1037,126 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
+def _wait_for_ram_stream_headroom(
+    ram_root: Path,
+    *,
+    streamer_thread: Optional[threading.Thread],
+    streamer_result: Optional[Dict[str, object]] = None,
+    streamer: Any = None,
+    min_free_gib: float = 36.0,
+    max_used_frac: float = 0.80,
+    poll_sec: float = 2.0,
+    idle_timeout_s: float = 20.0,
+    disk_usage_fn=shutil.disk_usage,
+    sleep_fn=time.sleep,
+    time_fn=time.perf_counter,
+) -> float:
+    """Pause before the next macro-tile if `/dev/shm` (or `ram_root`) lacks headroom.
+
+    Waits in `poll_sec` intervals while `SlabExtractStreamer` evicts consumed Z-slab
+    chunks, exiting immediately if `streamer_thread` stops/errors or if `streamer`
+    remains completely idle (`in_flight == 0` with no new evictions/completions)
+    for `idle_timeout_s` so the GPU cannot deadlock waiting on a slab that needs
+    the next macro-tile to unlock.
+    """
+    if streamer_thread is None:
+        return 0.0
+    if streamer_result and "error" in streamer_result:
+        return 0.0
+    if not streamer_thread.is_alive():
+        return 0.0
+
+    def _read_usage() -> Tuple[float, float, int]:
+        du = disk_usage_fn(ram_root)
+        free_gib = du.free / (1024.0 ** 3)
+        used_frac = (du.used / du.total) if du.total > 0 else 0.0
+        return free_gib, used_frac, int(du.free)
+
+    try:
+        free_gib, used_frac, free_bytes = _read_usage()
+    except OSError:
+        return 0.0
+
+    if free_gib >= min_free_gib and used_frac <= max_used_frac:
+        return 0.0
+
+    t0 = time_fn()
+    print(
+        f"[stage1+1b:fused] Backpressure: waiting for SlabExtractStreamer to evict chunks "
+        f"({ram_root}: free={free_gib:.1f} GiB, used={used_frac * 100.0:.1f}%, "
+        f"thresholds: free>={min_free_gib:.0f} GiB & used<={max_used_frac * 100.0:.0f}%)",
+        flush=True,
+    )
+
+    def _streamer_snapshot() -> Optional[Tuple[int, int, int]]:
+        if streamer is None:
+            return None
+        in_flight = len(getattr(streamer, "in_flight", ()))
+        completed = len(getattr(streamer, "completed_records", ()))
+        unlinked = int(getattr(streamer, "n_chunks_unlinked", 0))
+        return in_flight, completed, unlinked
+
+    last_progress_t = t0
+    prev_snap = _streamer_snapshot()
+    prev_free_bytes = free_bytes
+
+    while True:
+        sleep_fn(poll_sec)
+        now = time_fn()
+        if streamer_result and "error" in streamer_result:
+            print(
+                f"[stage1+1b:fused] Backpressure aborted after {now - t0:.1f}s: "
+                f"SlabExtractStreamer reported error: {streamer_result['error']}",
+                flush=True,
+            )
+            return now - t0
+        if not streamer_thread.is_alive():
+            print(
+                f"[stage1+1b:fused] Backpressure ended after {now - t0:.1f}s: "
+                f"SlabExtractStreamer thread exited.",
+                flush=True,
+            )
+            return now - t0
+
+        try:
+            free_gib, used_frac, free_bytes = _read_usage()
+        except OSError:
+            return now - t0
+
+        if free_gib >= min_free_gib and used_frac <= max_used_frac:
+            waited = now - t0
+            print(
+                f"[stage1+1b:fused] Backpressure cleared after {waited:.1f}s "
+                f"({ram_root}: free={free_gib:.1f} GiB, used={used_frac * 100.0:.1f}%)",
+                flush=True,
+            )
+            return waited
+
+        snap = _streamer_snapshot()
+        if snap is not None:
+            in_flight, completed, unlinked = snap
+            prev_completed = prev_snap[1] if prev_snap is not None else -1
+            prev_unlinked = prev_snap[2] if prev_snap is not None else -1
+            if (
+                in_flight > 0
+                or completed > prev_completed
+                or unlinked > prev_unlinked
+                or free_bytes > prev_free_bytes
+            ):
+                last_progress_t = now
+            prev_snap = snap
+            prev_free_bytes = free_bytes
+            if in_flight == 0 and idle_timeout_s > 0.0 and (now - last_progress_t) >= idle_timeout_s:
+                waited = now - t0
+                print(
+                    f"[stage1+1b:fused] WARN: SlabExtractStreamer idle for {now - last_progress_t:.1f}s "
+                    f"with no evictions ({ram_root}: free={free_gib:.1f} GiB, used={used_frac * 100.0:.1f}%); "
+                    f"proceeding with next macro-tile to avoid deadlock.",
+                    flush=True,
+                )
+                return waited
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     if args.bbox is not None:
@@ -1338,6 +1458,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     # Optionally launch overlapped Stage 2 SlabExtractStreamer (with /dev/shm Z-slab GC when use_ram_stream=True!)
+    streamer: Any = None
     streamer_thread: Optional[threading.Thread] = None
     streamer_stop_event = threading.Event()
     streamer_result: Dict[str, object] = {}
@@ -1448,6 +1569,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     cum_fetch_wait_s = 0.0
     cum_gpu_s = 0.0
     cum_drain_s = 0.0
+    cum_shm_wait_s = 0.0
 
     def _fetch(fb: Tuple[int, int, int, int, int, int]) -> Tuple[np.ndarray, float]:
         ts = time.perf_counter()
@@ -1462,6 +1584,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             next_fut = prefetcher.submit(_fetch, todo[0][1])
 
             for idx, (mt, fetch_bbox, tile_axes, mt_stride) in enumerate(todo):
+                if use_ram_stream and ram_root is not None and streamer_thread is not None:
+                    cum_shm_wait_s += _wait_for_ram_stream_headroom(
+                        ram_root,
+                        streamer_thread=streamer_thread,
+                        streamer_result=streamer_result,
+                        streamer=streamer,
+                    )
+                    if "error" in streamer_result:
+                        raise RuntimeError(f"Overlapped SlabExtractStreamer failed: {streamer_result['error']}")
                 t_wait0 = time.perf_counter()
                 ct_block, fetch_s = next_fut.result()
                 wait_s = time.perf_counter() - t_wait0
@@ -1577,6 +1708,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "ram_stream_extract": (
             {
                 "extract_out": str(args.stream_extract_out),
+                "backpressure_wait_seconds": round(cum_shm_wait_s, 2),
                 "tail_wait_seconds": streamer_result.get("tail_wait_s", 0.0),
                 "chunks_unlinked": streamer_result.get("chunks_unlinked", 0),
                 "n_cubes_completed": streamer_result.get("manifest", {}).get("summary", {}).get("n_cubes_completed", 0)
