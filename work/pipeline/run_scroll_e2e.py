@@ -362,6 +362,28 @@ def _build_stage1_infer_cmd(
     return cmd
 
 
+def _cleanup_dead_shm_streams() -> None:
+    """Remove stale `/dev/shm/stage1_stream_<pid>` dirs whose owning PID is no longer alive."""
+    shm = Path("/dev/shm")
+    if not shm.is_dir():
+        return
+    for d in shm.glob("stage1_stream_*"):
+        if not d.is_dir():
+            continue
+        suffix = d.name.rsplit("_", 1)[-1]
+        if not suffix.isdigit():
+            continue
+        pid = int(suffix)
+        try:
+            os.kill(pid, 0)
+            continue  # still alive
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue  # owned by another user / alive
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def _run_local_stage1_and_extract(
     py: str,
     code_root: Path,
@@ -379,6 +401,7 @@ def _run_local_stage1_and_extract(
     z_shard_id: int = 0,
     z_num_shards: int = 1,
 ) -> None:
+    _cleanup_dead_shm_streams()
     infer_script = code_root / "stage1_infer" / "infer_fused.py"
     use_integrated = _supports_flag(py, infer_script, "--stream-extract-out") and (
         prof.use_shm_streaming or args.keep_stage1_zarr
