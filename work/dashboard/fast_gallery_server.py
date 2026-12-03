@@ -231,7 +231,22 @@ class GalleryTrack:
         st_p = self.studio_dir / "studio_index.json"
         md_p = self.models_dir / "models_index.json"
         mf_mt = mf_p.stat().st_mtime if mf_p.is_file() else -1.0
-        st_mt = st_p.stat().st_mtime if st_p.is_file() else -1.0
+        st_main_mt = st_p.stat().st_mtime if st_p.is_file() else -1.0
+        shard_files: List[Path] = []
+        shard_max_mt = -1.0
+        if self.studio_dir.is_dir():
+            try:
+                shard_files = sorted(self.studio_dir.glob("studio_index_shard*.json"))
+                for sf in shard_files:
+                    try:
+                        smt = sf.stat().st_mtime
+                        if smt > shard_max_mt:
+                            shard_max_mt = smt
+                    except OSError:
+                        pass
+            except OSError:
+                shard_files = []
+        st_mt = max(st_main_mt, shard_max_mt)
         th_mt = self.thumbs_dir.stat().st_mtime if self.thumbs_dir.is_dir() else -1.0
         md_mt = md_p.stat().st_mtime if md_p.is_file() else (self.models_dir.stat().st_mtime if self.models_dir.is_dir() else -1.0)
         th_ver, th_ver_ns = read_thumbs_version(self.thumbs_dir)
@@ -271,14 +286,34 @@ class GalleryTrack:
                 self._sheets_cache = None
 
             if st_mt != self._studio_mtime:
+                merged: Dict[str, Any] = {"n_scored": 0, "feuilles": {}}
                 if st_p.is_file():
                     try:
                         data = json.loads(st_p.read_text(encoding="utf-8"))
-                        self._studio_index = data if isinstance(data, dict) else {"n_scored": 0, "feuilles": {}}
+                        if isinstance(data, dict):
+                            merged = dict(data)
+                            merged["feuilles"] = dict(data.get("feuilles") or {})
                     except Exception:
                         pass
-                else:
-                    self._studio_index = {"n_scored": 0, "feuilles": {}}
+                # Live streaming view during active sharded Studio Ink runs:
+                # if studio_index.json is absent or older than any shard index, merge live shards!
+                if shard_files and (not st_p.is_file() or shard_max_mt > st_main_mt):
+                    fmap = merged.setdefault("feuilles", {})
+                    for sf in shard_files:
+                        try:
+                            sdata = json.loads(sf.read_text(encoding="utf-8"))
+                            if isinstance(sdata, dict):
+                                if not merged.get("voxel_um") and sdata.get("voxel_um"):
+                                    merged["voxel_um"] = sdata["voxel_um"]
+                                if sdata.get("updated_utc"):
+                                    merged["updated_utc"] = sdata["updated_utc"]
+                                sfmap = sdata.get("feuilles")
+                                if isinstance(sfmap, dict):
+                                    fmap.update(sfmap)
+                        except Exception:
+                            pass
+                    merged["n_scored"] = len(fmap)
+                self._studio_index = merged
                 self._studio_mtime = st_mt
                 self._sheets_cache = None
 
