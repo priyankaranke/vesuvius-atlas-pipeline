@@ -248,6 +248,8 @@ def collect_touched_chunk_keys_coarse(
     r0_max: int,
     ct_vol: Any,
     nrm_grid: Optional[np.ndarray] = None,
+    up_h: int = 10,
+    up_w: int = 10,
 ) -> tuple[list[tuple[int, int, int]], tuple[int, int, int], tuple[int, int, int]]:
     """Conservative, tight superset of CT chunks touched by coarse quads in `[r0_min, r0_max]`.
 
@@ -322,15 +324,47 @@ def collect_touched_chunk_keys_coarse(
             ]
             all_packed = np.unique(np.concatenate([base] + extras))
         else:
-            # Rare stretched quad spanning >=3 chunks on an axis: mark boolean grid cleanly
+            # Rare stretched quad spanning >=3 chunks on an axis: mark normal crossing quads
+            # via their small box, and for giant stretched quads evaluate their exact upsampled
+            # bilinear grid points so we NEVER mark thousands of empty 3D AABB chunks!
             grid_occ = np.zeros((s_dz, s_dy, s_dx), dtype=bool)
             grid_occ[cz_lo - cz_min, cy_lo - cy_min, cx_lo - cx_min] = True
+            dr_g = np.linspace(0.0, 1.0, max(2, int(up_h) + 1), dtype=np.float64)[:, None]
+            dc_g = np.linspace(0.0, 1.0, max(2, int(up_w) + 1), dtype=np.float64)[None, :]
+            w00_g = ((1.0 - dr_g) * (1.0 - dc_g)).reshape(-1, 1)
+            w10_g = (dr_g * (1.0 - dc_g)).reshape(-1, 1)
+            w01_g = ((1.0 - dr_g) * dc_g).reshape(-1, 1)
+            w11_g = (dr_g * dc_g).reshape(-1, 1)
             for idx in cr.tolist():
-                grid_occ[
-                    cz_lo[idx] - cz_min : cz_hi[idx] - cz_min + 1,
-                    cy_lo[idx] - cy_min : cy_hi[idx] - cy_min + 1,
-                    cx_lo[idx] - cx_min : cx_hi[idx] - cx_min + 1,
-                ] = True
+                dz_s = int(cz_hi[idx] - cz_lo[idx]) + 1
+                dy_s = int(cy_hi[idx] - cy_lo[idx]) + 1
+                dx_s = int(cx_hi[idx] - cx_lo[idx]) + 1
+                if dz_s * dy_s * dx_s <= 16:
+                    grid_occ[
+                        cz_lo[idx] - cz_min : cz_hi[idx] - cz_min + 1,
+                        cy_lo[idx] - cy_min : cy_hi[idx] - cy_min + 1,
+                        cx_lo[idx] - cx_min : cx_hi[idx] - cx_min + 1,
+                    ] = True
+                else:
+                    pts_q = (
+                        w00_g * c00[idx]
+                        + w10_g * c10[idx]
+                        + w01_g * c01[idx]
+                        + w11_g * c11[idx]
+                    )
+                    q_ex = float(ex[idx]) if isinstance(ex, np.ndarray) else float(ex)
+                    q_ey = float(ey[idx]) if isinstance(ey, np.ndarray) else float(ey)
+                    q_ez = float(ez[idx]) if isinstance(ez, np.ndarray) else float(ez)
+                    qz0 = np.clip(np.floor(pts_q[:, 2] - float(oz) - q_ez).astype(np.int32), 0, D - 1) // dz - cz_min
+                    qz1 = np.clip(np.floor(pts_q[:, 2] - float(oz) + q_ez).astype(np.int32) + 1, 0, D - 1) // dz - cz_min
+                    qy0 = np.clip(np.floor(pts_q[:, 1] - float(oy) - q_ey).astype(np.int32), 0, H - 1) // dy - cy_min
+                    qy1 = np.clip(np.floor(pts_q[:, 1] - float(oy) + q_ey).astype(np.int32) + 1, 0, H - 1) // dy - cy_min
+                    qx0 = np.clip(np.floor(pts_q[:, 0] - float(ox) - q_ex).astype(np.int32), 0, W - 1) // dx - cx_min
+                    qx1 = np.clip(np.floor(pts_q[:, 0] - float(ox) + q_ex).astype(np.int32) + 1, 0, W - 1) // dx - cx_min
+                    for zc in (qz0, qz1):
+                        for yc in (qy0, qy1):
+                            for xc in (qx0, qx1):
+                                grid_occ[zc, yc, xc] = True
             uz, uy, ux = np.nonzero(grid_occ)
             chunk_keys = [
                 (int(a + cz_min), int(b + cy_min), int(c + cx_min))
@@ -606,6 +640,7 @@ def upsample_and_sample_ct17_triton(
     max_stripe_chunks = int(getattr(gpu_cache, "max_chunks", 0) or 0)
     if max_stripe_chunks <= 0:
         max_stripe_chunks = 1024
+    min_stripe_rows = max(int(up_h) * 8, 64)
 
     pending_stripes: list[tuple[int, int]] = [
         (r0, min(r0 + stripe_rows, oH)) for r0 in range(0, oH, stripe_rows)
@@ -617,11 +652,11 @@ def upsample_and_sample_ct17_triton(
         qr_max = min(int(np.floor((r1 - 1) * r_scale)) + 1, gH - 2)
 
         chunk_keys, (cz_min, cy_min, cx_min), (s_dz, s_dy, s_dx) = collect_touched_chunk_keys_coarse(
-            xyz, valid_quad, qr_min, qr_max, ct_vol, nrm_grid=nrm_grid
+            xyz, valid_quad, qr_min, qr_max, ct_vol, nrm_grid=nrm_grid, up_h=up_h, up_w=up_w
         )
         if not chunk_keys:
             continue
-        if len(chunk_keys) > max_stripe_chunks and n_rows > 1:
+        if len(chunk_keys) > max_stripe_chunks and n_rows > min_stripe_rows:
             mid = r0 + (n_rows // 2)
             pending_stripes.insert(0, (mid, r1))
             pending_stripes.insert(0, (r0, mid))
