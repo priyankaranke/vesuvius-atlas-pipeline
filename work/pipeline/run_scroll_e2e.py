@@ -205,6 +205,8 @@ def _run_cmd_logged(
     print("CMD:", " ".join(shlex.quote(c) for c in cmd), flush=True)
     env = os.environ.copy()
     env.update(env_extra)
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{_CODE_ROOT}:{prev_pp}" if prev_pp else str(_CODE_ROOT)
     env["PYTHONUNBUFFERED"] = "1"
     log_path = root / f"{name}.log"
 
@@ -1179,7 +1181,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     *train_args,
                 ]
             else:
-                ft_cmd = [py, str(train_script), *train_args]
+                ft_cmd = [py, "-m", "atlas_large.train", *train_args]
             _run_cmd_logged(root, timings_path, timings, "stage1_finetune", ft_cmd, gpu_env, use_gpu=True)
         if ft_ckpt.is_file():
             active_ckpt = str(ft_ckpt)
