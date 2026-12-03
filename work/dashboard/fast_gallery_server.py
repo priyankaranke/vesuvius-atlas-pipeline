@@ -353,6 +353,7 @@ class GalleryTrack:
             models_feuilles = {}
         raw_models_meta = self._models_index.get("models", [])
         model_label_map: Dict[str, str] = {}
+        model_meta_map: Dict[str, Dict[str, Any]] = {}
         model_order: List[str] = []
         if isinstance(raw_models_meta, list):
             for entry in raw_models_meta:
@@ -361,6 +362,7 @@ class GalleryTrack:
                     if _is_safe_id(mid):
                         model_order.append(mid)
                         model_label_map[mid] = str(entry.get("label") or mid)
+                        model_meta_map[mid] = entry
 
         rows: List[Dict[str, Any]] = []
         for name in all_names:
@@ -423,10 +425,21 @@ class GalleryTrack:
                     png_name = str(info.get("png") or f"{name}_{mid}.png")
                     if not _is_safe_id(png_name) or not (self.models_dir / png_name).is_file():
                         continue
+                    mmeta = model_meta_map.get(mid, {})
+                    is_studio_family = mid.lower() in ("studio", "softloss", "studiosoft", "expanded9") or mid.lower().startswith("studio")
+                    default_style = "turbo" if is_studio_family else "reader_bw"
+                    style = str(info.get("style") or mmeta.get("style") or default_style)
+                    low_pct = info.get("low_pct", mmeta.get("low_pct", 64.0 if style == "reader_bw" else None))
+                    high_pct = info.get("high_pct", mmeta.get("high_pct", 99.0 if style == "reader_bw" else None))
+                    gamma = info.get("gamma", mmeta.get("gamma", 1.05 if style == "reader_bw" else None))
                     extra_models.append(
                         {
                             "id": mid,
                             "label": str(info.get("label") or model_label_map.get(mid) or mid),
+                            "style": style,
+                            "low_pct": float(low_pct) if isinstance(low_pct, (int, float)) else None,
+                            "high_pct": float(high_pct) if isinstance(high_pct, (int, float)) else None,
+                            "gamma": float(gamma) if isinstance(gamma, (int, float)) else None,
                             "ink_mm2_gt05": round(float(info["ink_mm2_gt05"]), 2)
                             if isinstance(info.get("ink_mm2_gt05"), (int, float))
                             else None,

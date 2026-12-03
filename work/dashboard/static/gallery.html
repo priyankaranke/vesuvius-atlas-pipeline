@@ -327,16 +327,22 @@
     <div class="spacer"></div>
     <div class="btn-group" id="lb-model-group" style="display:none" title="Switch ink model (Tab / Shift+Tab)"></div>
     <div class="btn-group" id="lb-mode-group">
-      <button data-mode="overlay" class="active">Submission Turbo</button>
+      <button data-mode="overlay" id="lb-mode-overlay-btn" class="active">Submission Turbo</button>
       <button data-mode="ct">CT</button>
       <button data-mode="ink">Ink</button>
       <button data-mode="sbs">Side-by-Side</button>
     </div>
-    <div class="slider-grp">
+    <div class="slider-grp" id="lb-turbo-ctrl">
       <span>Turbo</span>
       <input id="lb-opacity" type="range" min="0" max="100" value="48" />
       <span id="lb-opacity-val">48%</span>
       <button id="lb-opacity-reset" title="Reset to exact 48% Submission Turbo default" style="padding:2px 6px;font-size:10.5px;">48%</button>
+    </div>
+    <div class="slider-grp" id="lb-bw-ctrl" style="display:none" title="DomRusso2/reader-v4 monochrome stretch (p60–p75 to p99, γ=1.05)">
+      <span>Stretch</span>
+      <input id="lb-bw-low" type="range" min="0" max="85" value="64" />
+      <span id="lb-bw-low-val">p64</span>
+      <button id="lb-bw-reset" title="Reset to Reader v4 default (p64–p99, γ=1.05)" style="padding:2px 6px;font-size:10.5px;">p64</button>
     </div>
     <button id="lb-fit" title="Fit to window">Fit</button>
     <button id="lb-1to1" title="Native 1:1 pixels">1:1</button>
@@ -415,6 +421,7 @@ const state = {
   lbMode: 'overlay',
   lbModel: 'studio',
   lbOpacity: 0.48,
+  lbBwLowPct: 64,
   lbWindow: [0.0, 1.0],
   lbZoom: 1,
   lbPanX: 0,
@@ -901,13 +908,40 @@ function fetchModelImage(tid, fid, modelId) {
 }
 
 function getSheetModels(s) {
-  const models = [{ id: 'studio', label: 'Studio' }];
+  const models = [{ id: 'studio', label: 'Studio', style: 'turbo' }];
   if (s && Array.isArray(s.extra_models)) {
     for (const m of s.extra_models) {
       if (m && m.id) models.push(m);
     }
   }
   return models;
+}
+
+function getActiveLbModelSpec() {
+  const s = (state.lbIndex >= 0 && state.lbIndex < state.filtered.length) ? state.filtered[state.lbIndex] : null;
+  const models = getSheetModels(s);
+  const hit = models.find(m => m.id === state.lbModel) || models[0];
+  const id = (hit && hit.id) ? String(hit.id).toLowerCase() : 'studio';
+  const isStudioFamily = (id === 'studio' || id === 'softloss' || id === 'studiosoft' || id.startsWith('studio'));
+  const style = (hit && hit.style) ? String(hit.style) : (isStudioFamily ? 'turbo' : 'reader_bw');
+  return {
+    id: hit ? hit.id : 'studio',
+    style,
+    low_pct: (hit && Number.isFinite(Number(hit.low_pct))) ? Number(hit.low_pct) : 64.0,
+    high_pct: (hit && Number.isFinite(Number(hit.high_pct))) ? Number(hit.high_pct) : 99.0,
+    gamma: (hit && Number.isFinite(Number(hit.gamma))) ? Number(hit.gamma) : 1.05,
+  };
+}
+
+function syncLbStyleControls() {
+  const spec = getActiveLbModelSpec();
+  const isBw = spec.style === 'reader_bw';
+  const turboCtrl = document.getElementById('lb-turbo-ctrl');
+  const bwCtrl = document.getElementById('lb-bw-ctrl');
+  const ovBtn = document.getElementById('lb-mode-overlay-btn');
+  if (turboCtrl) turboCtrl.style.display = isBw ? 'none' : 'inline-flex';
+  if (bwCtrl) bwCtrl.style.display = isBw ? 'inline-flex' : 'none';
+  if (ovBtn) ovBtn.textContent = isBw ? 'Reader B/W' : 'Submission Turbo';
 }
 
 function fetchFullPair(tid, fid) {
@@ -955,7 +989,7 @@ function quantileFromHist256(hist, total, q) {
   return (vLo + frac * (vHi - vLo)) / 255.0;
 }
 
-function buildCompositeCanvas(ctImg, stImg, mode, opacity) {
+function buildCompositeCanvas(ctImg, stImg, mode, opacity, modelSpec = null) {
   const ref = ctImg || stImg;
   if (!ref) return null;
   const W = ref.naturalWidth;
@@ -968,12 +1002,14 @@ function buildCompositeCanvas(ctImg, stImg, mode, opacity) {
     return c;
   }
 
+  const isReaderBw = Boolean(modelSpec && modelSpec.style === 'reader_bw');
+
   // Extract grayscale pixels once into ImageData
   const outW = mode === 'sbs' ? W * 2 + 8 : W;
   const c = document.createElement('canvas');
   c.width = outW; c.height = H;
   const ctx = c.getContext('2d');
-  ctx.fillStyle = '#080b11';
+  ctx.fillStyle = isReaderBw ? '#000000' : '#080b11';
   ctx.fillRect(0, 0, outW, H);
 
   let ctData = null;
@@ -995,10 +1031,58 @@ function buildCompositeCanvas(ctImg, stImg, mode, opacity) {
     stData = sctx.getImageData(0, 0, W, H).data;
   }
 
-  // Exact per-sheet [q01, q995] window over covered pixels (ct > 0 || st > 0)
+  const totalBytes = W * H * 4;
+
+  // DomRusso2/reader-v4 preferred display style: crisp monochrome white-on-black
+  // stretched from p64 (user-adjustable p0..p85) to p99.0 with gamma=1.05 (NO Turbo!).
+  if (isReaderBw) {
+    const hist = new Uint32Array(256);
+    let nzCount = 0;
+    for (let p = 0; p < totalBytes; p += 4) {
+      const sv = stData ? stData[p] : 0;
+      if (sv > 0) {
+        hist[sv]++;
+        nzCount++;
+      }
+    }
+    const lowPct = Math.max(0.0, Math.min(95.0, Number(state.lbBwLowPct)));
+    const highPct = Math.max(lowPct + 1.0, Math.min(99.9, Number(modelSpec.high_pct || 99.0)));
+    const gamma = Number(modelSpec.gamma || 1.05);
+    let low = 0.0;
+    let high = 1.0;
+    if (nzCount > 0) {
+      const qLo = quantileFromHist256(hist, nzCount, lowPct / 100.0);
+      const qHi = quantileFromHist256(hist, nzCount, highPct / 100.0);
+      if (qHi > qLo) {
+        low = qLo;
+        high = qHi;
+      }
+    }
+    state.lbWindow = [low, high];
+
+    const bwLut = new Uint8Array(256);
+    const span = Math.max(1e-6, high - low);
+    bwLut[0] = 0;
+    for (let sv = 1; sv < 256; sv++) {
+      const norm = Math.min(1.0, Math.max(0.0, (sv / 255.0 - low) / span));
+      bwLut[sv] = Math.floor(255.0 * Math.pow(norm, gamma) + 0.5);
+    }
+
+    const outImg = ctx.createImageData(W, H);
+    const dst = outImg.data;
+    for (let p = 0; p < totalBytes; p += 4) {
+      const sv = stData ? stData[p] : 0;
+      const v = sv > 0 ? bwLut[sv] : 0;
+      dst[p] = dst[p + 1] = dst[p + 2] = v;
+      dst[p + 3] = 255;
+    }
+    ctx.putImageData(outImg, mode === 'sbs' ? W + 8 : 0, 0);
+    return c;
+  }
+
+  // Studio-family models: exact per-sheet [q01, q995] Submission Turbo window over covered pixels (ct > 0 || st > 0)
   const hist = new Uint32Array(256);
   let covCount = 0;
-  const totalBytes = W * H * 4;
   for (let p = 0; p < totalBytes; p += 4) {
     const g = ctData ? ctData[p] : 0;
     const sv = stData ? stData[p] : 0;
@@ -1070,10 +1154,11 @@ function buildCompositeCanvas(ctImg, stImg, mode, opacity) {
 
 function ensureLbComposite() {
   if (!state.lbCurCt && !state.lbCurSt) return null;
-  const key = `${state.lbIndex}|${state.lbModel}|${state.lbMode}|${Math.round(state.lbOpacity*100)}`;
+  const spec = getActiveLbModelSpec();
+  const key = `${state.lbIndex}|${state.lbModel}|${spec.style}|${state.lbMode}|${Math.round(state.lbOpacity*100)}|${state.lbBwLowPct}`;
   if (state.lbCompCanvas && state.lbCompKey === key) return state.lbCompCanvas;
   state.lbCompCanvas = buildCompositeCanvas(
-    state.lbCurCt, state.lbCurSt, state.lbMode, state.lbOpacity
+    state.lbCurCt, state.lbCurSt, state.lbMode, state.lbOpacity, spec
   );
   state.lbCompKey = key;
   return state.lbCompCanvas;
@@ -1102,9 +1187,15 @@ function drawLightbox() {
   const x = (cw - drawW) * 0.5 + state.lbPanX;
   const y = (ch - drawH) * 0.5 + state.lbPanY;
   ctx.drawImage(comp, x, y, drawW, drawH);
-  const wStr = state.lbMode !== 'ct'
-    ? ` · q01–q995=[${state.lbWindow[0].toFixed(3)}, ${state.lbWindow[1].toFixed(3)}]`
-    : '';
+  const spec = getActiveLbModelSpec();
+  let wStr = '';
+  if (state.lbMode !== 'ct') {
+    if (spec.style === 'reader_bw') {
+      wStr = ` · B/W p${state.lbBwLowPct}–p${spec.high_pct}=[${state.lbWindow[0].toFixed(3)}, ${state.lbWindow[1].toFixed(3)}] γ=${spec.gamma}`;
+    } else {
+      wStr = ` · q01–q995=[${state.lbWindow[0].toFixed(3)}, ${state.lbWindow[1].toFixed(3)}]`;
+    }
+  }
   document.getElementById('lb-zoom-readout').textContent =
     `${Math.round(state.lbZoom * 100)}% · ${comp.width}×${comp.height}px${wStr}`;
 }
@@ -1194,6 +1285,7 @@ async function selectLbModel(modelId) {
   document.querySelectorAll('#lb-model-group button').forEach(b => {
     b.classList.toggle('active', b.dataset.model === targetModel);
   });
+  syncLbStyleControls();
   updateLbMetrics(s);
 
   const targetIdx = state.lbIndex;
@@ -1218,6 +1310,7 @@ async function showLightboxSheet(idx) {
 
   document.getElementById('lb-title').textContent = `${s.name} (#${idx + 1}/${state.filtered.length})`;
   renderLbModelTabs(s);
+  syncLbStyleControls();
   updateLbMetrics(s);
   document.getElementById('lb-star').classList.toggle('star-active', !!s.starred);
   updateTopLinks();
@@ -1380,6 +1473,18 @@ document.getElementById('lb-opacity-reset').addEventListener('click', () => {
   state.lbOpacity = 0.48;
   document.getElementById('lb-opacity').value = '48';
   document.getElementById('lb-opacity-val').textContent = '48%';
+  drawLightbox();
+});
+document.getElementById('lb-bw-low').addEventListener('input', e => {
+  state.lbBwLowPct = Number(e.target.value);
+  document.getElementById('lb-bw-low-val').textContent = `p${state.lbBwLowPct}`;
+  drawLightbox();
+});
+document.getElementById('lb-bw-reset').addEventListener('click', () => {
+  const defLow = Math.round(getActiveLbModelSpec().low_pct || 64);
+  state.lbBwLowPct = defLow;
+  document.getElementById('lb-bw-low').value = String(defLow);
+  document.getElementById('lb-bw-low-val').textContent = `p${defLow}`;
   drawLightbox();
 });
 
