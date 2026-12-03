@@ -1388,10 +1388,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             flush=True,
         )
 
+    # In zero-disk /dev/shm streaming + --resume mode, any macro-tile whose
+    # dependent cubes were ALL already extracted into `stream_extract_out`
+    # (already marked in `streamer._unlinked_mt_keys` by `_scan_existing_cubes`)
+    # MUST be skipped here: otherwise rewriting it into the fresh /dev/shm Zarr
+    # would never be GC'd (since `_unlinked_mt_keys` already contains it) and
+    # would fill /dev/shm while redundantly recomputing already-extracted cubes!
+    already_extracted_mts = (
+        set(getattr(streamer, "_unlinked_mt_keys", ()))
+        if (streamer is not None and use_ram_stream and args.resume)
+        else set()
+    )
+
     todo = []
     skipped_resume = 0
     skipped_air_mt = 0
     for mt, fetch_bbox, tile_axes, mt_stride, has_fg in planned:
+        mk = "_".join(str(int(v)) for v in mt)
+        if mk in already_extracted_mts:
+            s1_writer.mark_completed(mt)
+            if aff_writer is not None:
+                aff_writer.mark_completed(mt)
+            skipped_resume += 1
+            continue
         s1_done = s1_writer.is_completed(mt)
         aff_done = True if aff_writer is None else aff_writer.is_completed(mt)
         if s1_done and aff_done:
