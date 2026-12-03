@@ -600,9 +600,18 @@ def upsample_and_sample_ct17_triton(
 
     r_scale = float(gH - 1) / float(max(oH - 1, 1))
     BLOCK_W = 256
+    # Cap per-stripe chunk working set so giant/deeply-curved sheets never spill
+    # multi-GiB transient buffers onto GPU VRAM (keeps every sub-stripe inside
+    # `gpu_cache`, bit-identical output because each row writes independently).
+    max_stripe_chunks = int(getattr(gpu_cache, "max_chunks", 0) or 0)
+    if max_stripe_chunks <= 0:
+        max_stripe_chunks = 1024
 
-    for r0 in range(0, oH, stripe_rows):
-        r1 = min(r0 + stripe_rows, oH)
+    pending_stripes: list[tuple[int, int]] = [
+        (r0, min(r0 + stripe_rows, oH)) for r0 in range(0, oH, stripe_rows)
+    ]
+    while pending_stripes:
+        r0, r1 = pending_stripes.pop(0)
         n_rows = r1 - r0
         qr_min = max(0, min(int(np.floor(r0 * r_scale)) - 1, gH - 2))
         qr_max = min(int(np.floor((r1 - 1) * r_scale)) + 1, gH - 2)
@@ -612,6 +621,12 @@ def upsample_and_sample_ct17_triton(
         )
         if not chunk_keys:
             continue
+        if len(chunk_keys) > max_stripe_chunks and n_rows > 1:
+            mid = r0 + (n_rows // 2)
+            pending_stripes.insert(0, (mid, r1))
+            pending_stripes.insert(0, (r0, mid))
+            continue
+
         ct_vol.prefetch_chunks(chunk_keys)
 
         slot_map = gpu_cache.ensure_chunks(chunk_keys, ct_vol) if gpu_cache is not None else None
