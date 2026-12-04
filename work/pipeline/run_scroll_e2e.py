@@ -133,6 +133,103 @@ def split_z_bbox_for_dual_host(
     )
 
 
+def select_bootstrap_draft_slabs(
+    bbox_zyx: Sequence[int],
+    *,
+    slab_z: int = 1280,
+    max_slabs: int = 4,
+) -> List[List[int]]:
+    """Select evenly spaced `slab_z`-thick Z-slabs for the sparse-ATLAS fast draft pass.
+
+    If the scroll's Z-span is `<= max_slabs * slab_z`, returns the full scroll bbox as a single slab.
+    """
+    z0, z1, y0, y1, x0, x1 = [int(v) for v in bbox_zyx]
+    span = max(0, z1 - z0)
+    k = max(1, int(max_slabs))
+    sz = max(128, int(slab_z))
+    if span <= k * sz:
+        return [[z0, z1, y0, y1, x0, x1]]
+    if k == 1:
+        mid = (z0 + max(0, (span - sz) // 2)) & ~1
+        return [[mid, min(z1, mid + sz), y0, y1, x0, x1]]
+    step = (span - sz) / float(k - 1)
+    slabs: List[List[int]] = []
+    for i in range(k):
+        a = max(z0, min(z1 - sz, int(round(z0 + i * step)) & ~1))
+        b = min(z1, a + sz)
+        if slabs and a < slabs[-1][1]:
+            a = slabs[-1][1]
+            b = min(z1, a + sz)
+        if b > a:
+            slabs.append([a, b, y0, y1, x0, x1])
+    return slabs
+
+
+def _dir_has_npz(d: Optional[Path]) -> bool:
+    if d is None or not d.is_dir():
+        return False
+    return any(p.suffix == ".npz" and not p.name.endswith(".tmp.npz") for p in d.iterdir())
+
+
+def build_finetune_source_specs(
+    datasets_root: Path,
+    *,
+    pool_dir: Optional[Path],
+    bootstrap_dir: Optional[Path] = None,
+) -> List[str]:
+    """Build balanced `--source-dir` specs combining target ATLAS pool, optional sparse bootstrap, and multi-scroll anchors."""
+    has_pool = _dir_has_npz(pool_dir)
+    b_strict = (bootstrap_dir / "strict") if bootstrap_dir is not None else None
+    b_med = (bootstrap_dir / "medium") if bootstrap_dir is not None else None
+    has_b_strict = _dir_has_npz(b_strict)
+    has_b_med = _dir_has_npz(b_med)
+    has_boot = has_b_strict or has_b_med
+
+    specs: List[str] = []
+    if has_pool and has_boot:
+        specs.append(f"{pool_dir}:0.20:1.0")
+        if has_b_strict and has_b_med:
+            specs.append(f"{b_strict}:0.20:1.0")
+            specs.append(f"{b_med}:0.10:0.80")
+        elif has_b_strict:
+            specs.append(f"{b_strict}:0.30:1.0")
+        else:
+            specs.append(f"{b_med}:0.25:0.80")
+        anchors = (
+            ("atlas_large_windows/train", 0.20, 1.0),
+            ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
+            ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
+        )
+    elif has_boot:
+        if has_b_strict and has_b_med:
+            specs.append(f"{b_strict}:0.30:1.0")
+            specs.append(f"{b_med}:0.15:0.80")
+        elif has_b_strict:
+            specs.append(f"{b_strict}:0.45:1.0")
+        else:
+            specs.append(f"{b_med}:0.40:0.80")
+        anchors = (
+            ("atlas_large_windows/train", 0.25, 1.0),
+            ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
+            ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
+        )
+    elif has_pool:
+        specs.append(f"{pool_dir}:0.45:1.0")
+        anchors = (
+            ("atlas_large_windows/train", 0.25, 1.0),
+            ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
+            ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
+        )
+    else:
+        return []
+
+    for rel_anchor, prob, sw in anchors:
+        ap_dir = datasets_root / rel_anchor
+        if ap_dir.is_dir():
+            specs.append(f"{ap_dir}:{prob}:{sw}")
+    return specs
+
+
 def merge_extract_manifests(manifest_paths: Sequence[Path], out_path: Path) -> Dict[str, Any]:
     """Merge Z-sharded `extract_manifest.json` files from multiple hosts into one canonical manifest."""
     cubes_by_key: Dict[Tuple[int, int, int], Dict[str, Any]] = {}
@@ -892,6 +989,185 @@ def build_summary(root: Path, cfg: Dict[str, Any], timings: Dict[str, Any], args
     return out_p
 
 
+def _run_sparse_bootstrap_pipeline(
+    py: str,
+    code_root: Path,
+    root: Path,
+    timings_path: Path,
+    timings: Dict[str, Any],
+    cfg: Dict[str, Any],
+    draft_slabs: Sequence[Sequence[int]],
+    bootstrap_out_dir: Path,
+    args: argparse.Namespace,
+    prof: hw_profile.MachineProfile,
+    gpu_env: Dict[str, str],
+    cpu_env: Dict[str, str],
+    should_run,
+) -> None:
+    """Run fast base-checkpoint draft pass over `draft_slabs` + Qual-filtered bootstrap harvester."""
+    draft_root = root / "bootstrap_draft"
+    draft_export_dir = draft_root / "export"
+    stitch_script = code_root / "stage2_stitch" / "stitch_raccords.py"
+    export_script = code_root / "stage2_stitch" / "export_and_render.py"
+    harvest_script = code_root / "v2_bootstrap" / "harvest_scroll_bootstrap.py"
+    vol_shape_zyx = tuple(int(v) for v in cfg["vol_shape_zyx"])
+
+    if should_run("stage0_bootstrap_draft"):
+        draft_root.mkdir(parents=True, exist_ok=True)
+        merged_feuilles: List[Dict[str, Any]] = []
+        merged_verify_results: List[Dict[str, Any]] = []
+        t_draft0 = time.perf_counter()
+
+        for s_idx, slab_bbox in enumerate(draft_slabs):
+            slab_dir = draft_root if len(draft_slabs) == 1 else (draft_root / f"slab_{s_idx:02d}")
+            slab_dir.mkdir(parents=True, exist_ok=True)
+            slab_timings_p = slab_dir / "stage_timings.json"
+            slab_timings: Dict[str, Any] = (
+                json.loads(slab_timings_p.read_text(encoding="utf-8"))
+                if slab_timings_p.is_file()
+                else {}
+            )
+
+            # 1) Fast Stage 1+1B fused streaming with base checkpoint
+            if not (slab_dir / "extract" / "extract_manifest.json").is_file():
+                _run_local_stage1_and_extract(
+                    py, code_root, slab_dir, slab_timings_p, slab_timings, cfg,
+                    slab_bbox, str(args.base_checkpoint), args, prof, gpu_env, cpu_env,
+                )
+
+            # 2) Track C stitch (pass 1 -> clean draft feuilles)
+            if not (slab_dir / "stitch" / "stitch_manifest.json").is_file():
+                st_cmd = [
+                    py, str(stitch_script),
+                    "--extract-dir", str(slab_dir / "extract"),
+                    "--out", str(slab_dir / "stitch"),
+                    "--tol-vx", "4.0",
+                    "--strict-one-to-one",
+                    "--corner-min-voxels", "0",
+                    "--min-cannot-link-hits", "12",
+                    "--jobs", str(args.stitch_jobs),
+                    "--v33-stitch",
+                ]
+                _run_cmd_logged(slab_dir, slab_timings_p, slab_timings, "draft_stitch", st_cmd, cpu_env, use_gpu=False)
+
+            # 3) Export tifxyz
+            slab_exp = slab_dir / "export"
+            if not (slab_exp / "export_manifest.json").is_file():
+                ex_cmd = [
+                    py, str(export_script),
+                    "--stitch-dir", str(slab_dir / "stitch"),
+                    "--out", str(slab_exp),
+                    "--max-hole-cells", "64",
+                    "--grid-step", str(args.grid_step),
+                    "--max-feuilles", str(min(1200, int(args.max_feuilles))),
+                    "--min-area-mm2", str(args.min_area_mm2),
+                    "--n-unwraps", "0",
+                    "--jobs", str(args.export_jobs),
+                    "--ct-url", str(cfg["ct_url"]),
+                    "--v32-remesh",
+                ]
+                if _supports_flag(py, export_script, "--skip-obj"):
+                    ex_cmd.append("--skip-obj")
+                _run_cmd_logged(slab_dir, slab_timings_p, slab_timings, "draft_export", ex_cmd, cpu_env, use_gpu=False)
+
+            # 4) Verify tifxyz against exact scroll volume shape
+            vt_path = slab_exp / "verify_tifxyz.json"
+            if not vt_path.is_file():
+                vscript = slab_dir / "run_verify_tifxyz.py"
+                vscript.write_text(
+                    "import json, sys\n"
+                    "from concurrent.futures import ProcessPoolExecutor\n"
+                    "from pathlib import Path\n"
+                    f"sys.path.insert(0, {str(code_root / 'stage2_stitch')!r})\n"
+                    "from verify_tifxyz import verify_one_tifxyz\n"
+                    f"VOL = {vol_shape_zyx!r}\n"
+                    "def _v(d):\n"
+                    "    return verify_one_tifxyz(d, vol_shape_zyx=VOL, check_bounds=True)\n"
+                    "if __name__ == '__main__':\n"
+                    f"    dirs = sorted(p for p in Path({str(slab_exp / 'tifxyz')!r}).glob('*.tifxyz') if p.is_dir())\n"
+                    f"    with ProcessPoolExecutor(max_workers={max(1, min(32, args.export_jobs))}) as ex:\n"
+                    "        results = list(ex.map(_v, dirs, chunksize=4))\n"
+                    "    n_ok = sum(1 for r in results if r['ok'])\n"
+                    f"    out = {{'scroll': {cfg['scroll']!r}, 'vol_shape_zyx': list(VOL), 'n_checked': len(results), 'n_ok': n_ok, 'all_ok': (n_ok == len(results)), 'results': results}}\n"
+                    f"    Path({str(vt_path)!r}).write_text(json.dumps(out, indent=2))\n",
+                    encoding="utf-8",
+                )
+                _run_cmd_logged(slab_dir, slab_timings_p, slab_timings, "draft_verify_tifxyz", [py, str(vscript)], cpu_env, use_gpu=False)
+
+            if len(draft_slabs) > 1:
+                em = json.loads((slab_exp / "export_manifest.json").read_text(encoding="utf-8"))
+                vt = json.loads(vt_path.read_text(encoding="utf-8"))
+                prefix = f"s{s_idx:02d}_"
+                for f in em.get("feuilles", []):
+                    fc = dict(f)
+                    orig = fc["name"]
+                    fc["name"] = f"{prefix}{orig}"
+                    fc["tifxyz_dir"] = str(fc.get("tifxyz_dir") or (slab_exp / "tifxyz" / f"{orig}.tifxyz"))
+                    merged_feuilles.append(fc)
+                for r in vt.get("results", []):
+                    rc = dict(r)
+                    st = dict(rc.get("stats", {}))
+                    orig_nm = Path(st["dir"]).name.replace(".tifxyz", "")
+                    st["dir"] = str(Path(st["dir"]).parent / f"{prefix}{orig_nm}.tifxyz")
+                    rc["stats"] = st
+                    merged_verify_results.append(rc)
+
+        if len(draft_slabs) > 1:
+            draft_export_dir.mkdir(parents=True, exist_ok=True)
+            (draft_export_dir / "export_manifest.json").write_text(
+                json.dumps({"scroll": cfg["scroll"], "voxel_um": cfg["voxel_um"], "feuilles": merged_feuilles}, indent=2),
+                encoding="utf-8",
+            )
+            n_ok = sum(1 for r in merged_verify_results if r.get("ok", False))
+            (draft_export_dir / "verify_tifxyz.json").write_text(
+                json.dumps(
+                    {
+                        "scroll": cfg["scroll"],
+                        "vol_shape_zyx": list(vol_shape_zyx),
+                        "n_checked": len(merged_verify_results),
+                        "n_ok": n_ok,
+                        "all_ok": n_ok == len(merged_verify_results),
+                        "results": merged_verify_results,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+
+        timings["stage0_bootstrap_draft"] = {
+            "wall_sec": round(time.perf_counter() - t_draft0, 3),
+            "returncode": 0,
+            "n_slabs": len(draft_slabs),
+        }
+        timings_path.write_text(json.dumps(timings, indent=2), encoding="utf-8")
+
+    if harvest_script.is_file() and (draft_export_dir / "export_manifest.json").is_file() and should_run("stage0_bootstrap_harvest"):
+        umb = cfg["geometry"].get("umbilicus_xy")
+        h_cmd = [
+            py, str(harvest_script),
+            "--scroll", str(cfg["scroll"]),
+            "--ct-url", str(cfg["ct_url"]),
+            "--export-dir", str(draft_export_dir),
+            "--out-dir", str(bootstrap_out_dir),
+            "--max-windows", str(args.bootstrap_max_windows),
+            "--workers", str(min(16, max(1, prof.mine_workers))),
+            "--fetch-workers", str(min(32, max(1, prof.mine_fetch_workers))),
+        ]
+        if umb and len(umb) == 2:
+            h_cmd += ["--umbilicus-xy", f"{umb[0]},{umb[1]}"]
+        s1_draft = draft_root / "stage1.zarr"
+        if len(draft_slabs) == 1 and (s1_draft / ".zgroup").is_file():
+            h_cmd += ["--stage1-zarr", str(s1_draft)]
+        _run_cmd_logged(root, timings_path, timings, "stage0_bootstrap_harvest", h_cmd, cpu_env, use_gpu=False)
+
+        # Clean up heavy draft extract/cache intermediates once bootstrap windows are harvested
+        for sub_d in ([draft_root] if len(draft_slabs) == 1 else list(draft_root.glob("slab_*"))):
+            for heavy in ("extract", "face_embed_cache", "embed_aff.zarr"):
+                hp = sub_d / heavy
+                if hp.exists():
+                    shutil.rmtree(hp, ignore_errors=True)
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ct-url", required=True, help="CT Zarr URL (HTTP/S3) or local Zarr path")
@@ -916,6 +1192,34 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--skip-finetune", action="store_true", help="Skip Stage 0 mining & Stage 1 warm-start finetune")
     ap.add_argument("--base-checkpoint", default=str(_CODE_ROOT / "runs/atlas_large_v2/atlas_large_v2_ema.pt"))
     ap.add_argument("--finetune-steps", type=int, default=None, help="Warm-start unfrozen finetune steps (default: 1400 on 2x DDP, 1000 on 1x GPU)")
+    ap.add_argument(
+        "--bootstrap-sparse",
+        action="store_true",
+        help="Enable sparse-ATLAS draft + Qual-filtered self-extraction bootstrap when atlas_15k_patches < --sparse-atlas-threshold",
+    )
+    ap.add_argument(
+        "--auto-bootstrap-sparse",
+        action="store_true",
+        help="Auto-enable sparse-ATLAS bootstrap when atlas_15k_patches < --sparse-atlas-threshold (skipped on ATLAS-rich scrolls)",
+    )
+    ap.add_argument(
+        "--sparse-atlas-threshold",
+        type=int,
+        default=200,
+        help="ATLAS-15k patch count threshold below which sparse bootstrap activates (default: 200)",
+    )
+    ap.add_argument(
+        "--bootstrap-max-windows",
+        type=int,
+        default=2400,
+        help="Target max clean 224^3 windows harvested during sparse-ATLAS bootstrap (default: 2400)",
+    )
+    ap.add_argument(
+        "--bootstrap-draft-slabs",
+        type=int,
+        default=4,
+        help="Number of evenly spaced Z-slabs for the sparse-ATLAS fast draft pass (default: 4; uses full bbox if smaller)",
+    )
 
     # Stage 1+1B inference & extraction (None defaults auto-filled from hw_profile)
     ap.add_argument("--slab-z", type=int, default=1280)
@@ -1033,6 +1337,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     bbox_zyx = cfg["geometry"]["inference_bbox_zyx"]
     vol_shape_zyx = tuple(int(v) for v in cfg["vol_shape_zyx"])
 
+    atlas_patches = int(cfg["seeds"].get("atlas_15k_patches", 0))
+    bootstrap_requested = bool(args.bootstrap_sparse or args.auto_bootstrap_sparse)
+    will_bootstrap_sparse = bool(
+        bootstrap_requested
+        and not args.only_stage1
+        and not args.skip_finetune
+        and atlas_patches < int(args.sparse_atlas_threshold)
+    )
+    bootstrap_out_dir = Path(args.datasets_root) / "v2_data" / f"{cfg['scroll'].lower()}_bootstrap_v2"
+    draft_slabs = (
+        select_bootstrap_draft_slabs(bbox_zyx, slab_z=args.slab_z, max_slabs=args.bootstrap_draft_slabs)
+        if will_bootstrap_sparse
+        else []
+    )
+    will_finetune = bool(
+        not args.only_stage1
+        and not args.skip_finetune
+        and (cfg["seeds"]["has_any_gt_or_seeds"] or will_bootstrap_sparse)
+    )
+
     plan = {
         "run_id": args.run_id,
         "run_dir": str(root),
@@ -1045,7 +1369,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "topology": "dual_gh200" if peer_host else "single_gh200",
         "peer_host": peer_host,
         "dual_z_split": list(split_z_bbox_for_dual_host(bbox_zyx)) if peer_host else None,
-        "skip_finetune": bool(args.skip_finetune or not cfg["seeds"]["has_any_gt_or_seeds"]),
+        "skip_finetune": not will_finetune,
+        "sparse_bootstrap": {
+            "enabled": will_bootstrap_sparse,
+            "requested": bootstrap_requested,
+            "atlas_15k_patches": atlas_patches,
+            "threshold": int(args.sparse_atlas_threshold),
+            "draft_slabs": draft_slabs,
+            "out_dir": str(bootstrap_out_dir),
+            "max_windows": int(args.bootstrap_max_windows),
+        },
         "mode": args.mode,
         "hw_profile": prof.to_dict(),
         "effective_params": {
@@ -1089,15 +1422,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def should_run(name: str) -> bool:
         return not (args.skip_completed and name in timings and timings[name].get("returncode") == 0)
 
-    # Stage 0B + Stage 1: Optional scroll-specific mining + warm-start AtlasLarge finetune
+    # Stage 0B + Stage 1: Optional scroll-specific mining, sparse-ATLAS bootstrap, & warm-start AtlasLarge finetune
     active_ckpt = str(args.base_checkpoint)
-    if not args.only_stage1 and not args.skip_finetune and cfg["seeds"]["has_any_gt_or_seeds"]:
+    if will_finetune:
         mine_script = _CODE_ROOT / "v2_data" / "mine_scroll_pool.py"
         atlas_dir = Path(args.datasets_root) / "ATLAS-15k-meta"
         v2_data_root = Path(args.datasets_root) / "v2_data"
         train_subdir = f"{cfg['scroll'].lower()}_atlas_pool"
         pool_dir = v2_data_root / train_subdir
-        if mine_script.is_file() and atlas_dir.is_dir() and cfg["seeds"].get("atlas_15k_patches", 0) > 0 and should_run("stage0_mine_pool"):
+        if mine_script.is_file() and atlas_dir.is_dir() and atlas_patches > 0 and should_run("stage0_mine_pool"):
             mine_cmd = [
                 py, str(mine_script),
                 "--scroll", str(cfg["scroll"]),
@@ -1112,26 +1445,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ]
             _run_cmd_logged(root, timings_path, timings, "stage0_mine_pool", mine_cmd, cpu_env, use_gpu=False)
 
+        if will_bootstrap_sparse:
+            _run_sparse_bootstrap_pipeline(
+                py, _CODE_ROOT, root, timings_path, timings, cfg,
+                draft_slabs, bootstrap_out_dir, args, prof, gpu_env, cpu_env, should_run,
+            )
+
         train_script = _CODE_ROOT / "atlas_large" / "train.py"
         ddp_launcher = _CODE_ROOT / "atlas_large" / "launch_ddp.py"
         ft_dir = root / "finetune"
         ckpt_fname = f"atlas_large_{cfg['scroll'].lower()}_ema.pt"
         ft_ckpt = ft_dir / ckpt_fname
-        if train_script.is_file() and pool_dir.is_dir() and should_run("stage1_finetune"):
+        source_specs = build_finetune_source_specs(
+            Path(args.datasets_root),
+            pool_dir=pool_dir,
+            bootstrap_dir=bootstrap_out_dir if will_bootstrap_sparse else None,
+        )
+        if train_script.is_file() and source_specs and should_run("stage1_finetune"):
             use_ddp = bool(peer_host and ddp_launcher.is_file())
             n_steps = int(args.finetune_steps) if args.finetune_steps is not None else (1400 if use_ddp else 1000)
             train_hw = prof.name if prof.name in ("gh200", "h100") else "portable"
-
-            # Build balanced multi-scroll + target-scroll training mix (no catastrophic forgetting)
-            source_specs = [f"{pool_dir}:0.45:1.0"]
-            for rel_anchor, prob, sw in (
-                ("atlas_large_windows/train", 0.25, 1.0),
-                ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
-                ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
-            ):
-                ap_dir = Path(args.datasets_root) / rel_anchor
-                if ap_dir.is_dir():
-                    source_specs.append(f"{ap_dir}:{prob}:{sw}")
 
             train_args = [
                 "--out", str(ft_dir),
@@ -1169,6 +1502,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
             if use_ddp:
                 master_ip = hosts[0]
+                sync_dirs = []
+                if _dir_has_npz(pool_dir):
+                    sync_dirs.append(pool_dir)
+                if will_bootstrap_sparse and bootstrap_out_dir.is_dir():
+                    sync_dirs.append(bootstrap_out_dir)
                 ft_cmd = [
                     py, str(ddp_launcher),
                     "--hosts", f"local,{peer_host}",
@@ -1176,10 +1514,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "--repo-dir", str(_CODE_ROOT),
                     "--python-bin", py,
                     "--inductor-cache", str(args.inductor_cache),
-                    "--sync-dir", str(pool_dir),
-                    "--",
-                    *train_args,
                 ]
+                for sd in sync_dirs:
+                    ft_cmd += ["--sync-dir", str(sd)]
+                ft_cmd += ["--", *train_args]
             else:
                 ft_cmd = [py, "-m", "atlas_large.train", *train_args]
             _run_cmd_logged(root, timings_path, timings, "stage1_finetune", ft_cmd, gpu_env, use_gpu=True)

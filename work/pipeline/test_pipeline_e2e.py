@@ -152,6 +152,84 @@ class TestPipelineE2E(unittest.TestCase):
             self.assertEqual(plan_gen["effective_params"]["compile_mode"], "default")
             self.assertEqual(plan_gen["effective_params"]["studio_shards_per_gpu"], 1)
 
+    def test_sparse_bootstrap_plan_gating_and_source_specs(self):
+        # 1) Draft slab selection: small scroll -> 1 full slab; large scroll -> 4 evenly spaced slabs
+        small_slabs = e2e.select_bootstrap_draft_slabs([0, 3840, 0, 5000, 0, 5000], slab_z=1280, max_slabs=4)
+        self.assertEqual(small_slabs, [[0, 3840, 0, 5000, 0, 5000]])
+
+        large_slabs = e2e.select_bootstrap_draft_slabs([640, 19400, 100, 7700, 100, 7700], slab_z=1280, max_slabs=4)
+        self.assertEqual(len(large_slabs), 4)
+        self.assertEqual(large_slabs[0][0], 640)
+        self.assertEqual(large_slabs[-1][1], 19400)
+        for a, b in zip(large_slabs, large_slabs[1:]):
+            self.assertLessEqual(a[1], b[0])
+
+        # 2) Finetune source specs: ATLAS-rich unchanged vs sparse+bootstrap vs 0-patch+bootstrap
+        with tempfile.TemporaryDirectory() as td:
+            ds = Path(td) / "datasets"
+            pool = ds / "v2_data" / "scrollx_atlas_pool"
+            boot = ds / "v2_data" / "scrollx_bootstrap_v2"
+            (ds / "atlas_large_windows" / "train").mkdir(parents=True)
+            (ds / "v2_data" / "atlas_twins_noholdout").mkdir(parents=True)
+            (ds / "v2_data" / "s3_high_ink_bundles").mkdir(parents=True)
+            pool.mkdir(parents=True)
+            (pool / "a.npz").write_bytes(b"0")
+
+            # Rich scroll (no bootstrap) -> exact existing 0.45 weight
+            specs_rich = e2e.build_finetune_source_specs(ds, pool_dir=pool, bootstrap_dir=None)
+            self.assertTrue(specs_rich[0].endswith(":0.45:1.0"))
+
+            # Sparse scroll (pool + bootstrap strict/medium)
+            (boot / "strict").mkdir(parents=True)
+            (boot / "medium").mkdir(parents=True)
+            (boot / "strict" / "s.npz").write_bytes(b"0")
+            (boot / "medium" / "m.npz").write_bytes(b"0")
+            specs_sparse = e2e.build_finetune_source_specs(ds, pool_dir=pool, bootstrap_dir=boot)
+            self.assertTrue(any("strict:0.20:1.0" in s for s in specs_sparse))
+            self.assertTrue(any("medium:0.10:0.80" in s for s in specs_sparse))
+
+            # Zero-patch scroll (bootstrap only)
+            specs_zero = e2e.build_finetune_source_specs(ds, pool_dir=ds / "v2_data" / "missing_pool", bootstrap_dir=boot)
+            self.assertTrue(any("strict:0.30:1.0" in s for s in specs_zero))
+            self.assertTrue(any("medium:0.15:0.80" in s for s in specs_zero))
+
+        # 3) Dry-run gating: sparse (0 patches < 200) activates; rich (threshold=0) skips completely!
+        with tempfile.TemporaryDirectory() as td:
+            zarr_grp = Path(td) / "ScrollSparse" / "20260101000000-9.000um.zarr"
+            _write_fake_zarr(zarr_grp, shape_zyx=(256, 128, 128))
+            ds_empty = Path(td) / "datasets"
+            ds_empty.mkdir()
+
+            run_sparse = Path(td) / "run_sparse"
+            rc1 = e2e.main([
+                "--ct-url", str(zarr_grp),
+                "--datasets-root", str(ds_empty),
+                "--run-dir", str(run_sparse),
+                "--auto-bootstrap-sparse",
+                "--sparse-atlas-threshold", "200",
+                "--dry-run",
+            ])
+            self.assertEqual(rc1, 0)
+            p_sparse = json.loads((run_sparse / "e2e_plan.json").read_text(encoding="utf-8"))
+            self.assertTrue(p_sparse["sparse_bootstrap"]["enabled"])
+            self.assertFalse(p_sparse["skip_finetune"])
+            self.assertEqual(len(p_sparse["sparse_bootstrap"]["draft_slabs"]), 1)
+
+            # ATLAS-rich case (atlas_patches >= threshold -> threshold=0 skips bootstrap completely)
+            run_rich = Path(td) / "run_rich"
+            rc2 = e2e.main([
+                "--ct-url", str(zarr_grp),
+                "--datasets-root", str(ds_empty),
+                "--run-dir", str(run_rich),
+                "--auto-bootstrap-sparse",
+                "--sparse-atlas-threshold", "0",
+                "--dry-run",
+            ])
+            self.assertEqual(rc2, 0)
+            p_rich = json.loads((run_rich / "e2e_plan.json").read_text(encoding="utf-8"))
+            self.assertFalse(p_rich["sparse_bootstrap"]["enabled"])
+            self.assertEqual(p_rich["sparse_bootstrap"]["draft_slabs"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
