@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""H3: Intra-Cube Micro-Crack Bridging gated by AtlasLarge 2-vx Embedding Affinity.
+"""H3: Intra-Cube Micro-Crack Bridging gated by SurfaceModel 2-vx Embedding Affinity.
 
 Standalone post-processor for extracted Stage 2 cube `.npz` files (never modifies
 `work/stage2_stitch/` or live `pherc0211_full/` outputs).
@@ -17,7 +17,7 @@ ONLY when ALL strict physical + embedding safety guards pass:
   5. Strict 2-vx embedding gate along the straight 2-vx grid path from p to q using
      `embed_aff.zarr` (`aff = exp(-d^2 / (2*sigma^2))`, `sigma=1.0`):
      - Upper bound on path embedding distance `sum_k sqrt(-2 ln(aff_k)) <= max_embed_dist`
-       (default 0.50, matching `AtlasLarge`'s sharp same-sheet manifold).
+       (default 0.50, matching `SurfaceModel`'s sharp same-sheet manifold).
      - Every individual 2-vx step along the bridge has `aff_k >= min_step_aff` (default 0.88).
   6. Direct normal-stacking veto between the two candidate fragments (probes along
      `±normal` `2.2..16.0 vx`, lateral `< 2.5 vx`; rejects if >= 4 hits).

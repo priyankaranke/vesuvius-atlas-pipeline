@@ -1,14 +1,14 @@
-"""Atlas-Large: Joint DINOvol ViT + Multi-Scale 3D Decoder + 2-vx Sheet-Instance Embedding."""
+"""Surface-Model: Joint DINOvol ViT + Multi-Scale 3D Decoder + 2-vx Sheet-Instance Embedding."""
 
 from .model import (
     AFFINITY_OFFSETS_ZYX,
     DEFAULT_AFFINITY_SIGMA,
     DEFAULT_EMBED_DIM,
     IGNORE_INST_ID,
-    AtlasLarge,
-    AtlasLargeConfig,
+    SurfaceModel,
+    SurfaceModelConfig,
     compute_13dir_affinities,
-    load_atlas_large,
+    load_surface_model,
     standardise,
 )
 
@@ -17,9 +17,9 @@ __all__ = [
     "DEFAULT_AFFINITY_SIGMA",
     "DEFAULT_EMBED_DIM",
     "IGNORE_INST_ID",
-    "AtlasLarge",
-    "AtlasLargeConfig",
+    "SurfaceModel",
+    "SurfaceModelConfig",
     "compute_13dir_affinities",
-    "load_atlas_large",
+    "load_surface_model",
     "standardise",
 ]

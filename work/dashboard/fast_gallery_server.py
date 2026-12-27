@@ -64,12 +64,12 @@ except ImportError:
     )
 
 DEFAULT_TRACK_SPECS: List[Tuple[str, str, str]] = [
-    ("pherc1545_v2", "Full PHerc1545 Baseline v2: Continuous Scroll (AtlasLarge-v2-1545 + v3.3)", "pherc1545_v2/export"),
-    ("pherc0211_v2", "Full PHerc0211 Baseline v2: Continuous Scroll (AtlasLarge-v2 + v3.3)", "pherc0211_v2/export"),
-    ("pherc0211_full", "Full PHerc0211: Complete Scroll (Atlas-Large + v3.2)", "pherc0211_full/export"),
+    ("pherc1545_v2", "Full PHerc1545 Baseline v2: Continuous Scroll (SurfaceModel-v2-1545 + v3.3)", "pherc1545_v2/export"),
+    ("pherc0211_v2", "Full PHerc0211 Baseline v2: Continuous Scroll (SurfaceModel-v2 + v3.3)", "pherc0211_v2/export"),
+    ("pherc0211_full", "Full PHerc0211: Complete Scroll (Surface-Model + v3.2)", "pherc0211_full/export"),
     ("pherc0211_full_v32", "Full PHerc0211: Complete Scroll (Stage 2 v3.2)", "pherc0211_full_stage2_v32/export"),
-    ("pherc0211_cal_atlas_large_v32", "PHerc0211 Cal: Atlas-Large + Stage 2 v3.2", "pherc0211_cal_atlas_large_v32/export"),
-    ("pherc0211_cal_atlas_large", "PHerc0211 Cal: Atlas-Large + Stage 2 v3.1", "pherc0211_cal_atlas_large/export"),
+    ("pherc0211_cal_surface_model_v32", "PHerc0211 Cal: Surface-Model + Stage 2 v3.2", "pherc0211_cal_surface_model_v32/export"),
+    ("pherc0211_cal_surface_model", "PHerc0211 Cal: Surface-Model + Stage 2 v3.1", "pherc0211_cal_surface_model/export"),
     ("pherc0211_cal_ref_v32", "PHerc0211 Cal: Atlas-Mini-H + Stage 2 v3.2", "pherc0211_cal_ref_v32/export"),
     ("pherc0211_cal_ref", "PHerc0211 Cal: Atlas-Mini-H Reference (v3.1)", "pherc0211_cal_ref/export"),
     ("full_v3", "Full PHerc0257: Complete Scroll (v3 Embed + Oracle)", "pherc0257_full_stage2_v3/export"),

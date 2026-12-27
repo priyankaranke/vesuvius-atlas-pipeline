@@ -9,7 +9,7 @@ Verifies all 4 Workstream B modules with ZERO GPU usage:
      - Mode A (`upper4`) warm-start micro-finetune on synthetic `.npz` patches +
        exact `load_fused_model()` round-trip!
      - Mode B (`lora`) ViT LoRA injection + training + **exact algebraic merge**
-       (`max_abs_diff < 1e-4` between LoRA-active forward and merged vanilla `AtlasLarge`
+       (`max_abs_diff < 1e-4` between LoRA-active forward and merged vanilla `SurfaceModel`
        forward, ZERO `lora_A`/`lora_B` keys left!) + `load_fused_model()` round-trip!
      - `ignore_mask` zero-gradient & loss masking parity across band/surface/normal/embed!
      - Exact 3D flip + XY 90-deg rotation normal equivariance matching `targets.py`!
@@ -37,13 +37,13 @@ for _p in (
     str(_THIS_DIR),
     str(_WORK_ROOT / "perf_r2"),
     str(_WORK_ROOT / "stage1_infer"),
-    str(_WORK_ROOT / "atlas_large"),
+    str(_WORK_ROOT / "surface_model"),
 ):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from atlas_large.model import AtlasLarge, AtlasLargeConfig, load_atlas_large  # noqa: E402
-from atlas_large.targets import apply_3d_geometric_augment  # noqa: E402
+from surface_model.model import SurfaceModel, SurfaceModelConfig, load_surface_model  # noqa: E402
+from surface_model.targets import apply_3d_geometric_augment  # noqa: E402
 from cache_ct_slab import cache_ct_bboxes, is_bbox_cached  # noqa: E402
 from fast_studio import orient_ct17_tensor  # noqa: E402
 from fused_model import load_fused_model  # noqa: E402
@@ -236,14 +236,14 @@ def test_2_lora_exact_merge_and_modes() -> None:
             _make_synthetic_npz(tgt_dir / f"tgt_{i}.npz", seed=10 + i, with_ignore=(i % 2 == 0))
             _make_synthetic_npz(anc_dir / f"anc_{i}.npz", seed=100 + i, with_ignore=False)
 
-        # Tiny dummy AtlasLarge checkpoint (fast CPU unit test!)
-        cfg = AtlasLargeConfig(widths=(32, 24, 16, 8), embed_dim=16, embed_hidden=16, use_dummy_backbone=True)
-        base_model = AtlasLarge(cfg, backbone_mode="frozen").eval()
-        base_ckpt = root / "base_atlas_large.pt"
+        # Tiny dummy SurfaceModel checkpoint (fast CPU unit test!)
+        cfg = SurfaceModelConfig(widths=(32, 24, 16, 8), embed_dim=16, embed_hidden=16, use_dummy_backbone=True)
+        base_model = SurfaceModel(cfg, backbone_mode="frozen").eval()
+        base_ckpt = root / "base_surface_model.pt"
         base_model.save_checkpoint(base_ckpt)
 
         # 2a. Exact algebraic merge test for LoRA on all 10 ViT blocks
-        m_lora = load_atlas_large(base_ckpt, device="cpu")
+        m_lora = load_surface_model(base_ckpt, device="cpu")
         wrapped = inject_vit_lora(m_lora, rank=8, alpha=16.0)
         assert len(wrapped) == 10, f"Expected 10 LoRA blocks, got {len(wrapped)}"
         # Perturb lora_B so delta != 0
@@ -261,7 +261,7 @@ def test_2_lora_exact_merge_and_modes() -> None:
         assert not any("lora_" in k or ".base." in k for k in merged_sd.keys()), "LoRA keys leaked into merged state_dict!"
 
         strip_and_merge_lora_inplace(m_lora)
-        m_clean = AtlasLarge(cfg, backbone_mode="frozen").eval()
+        m_clean = SurfaceModel(cfg, backbone_mode="frozen").eval()
         m_clean.load_state_dict(merged_sd, strict=True)
         with torch.inference_mode():
             b2, n2, e2 = m_clean.forward_fused(x_test)
@@ -292,8 +292,8 @@ def test_2_lora_exact_merge_and_modes() -> None:
         )
         ckpt_a = Path(rep_a["output_checkpoint"])
         assert ckpt_a.exists()
-        fused_a, info_a = load_fused_model(atlas_large_checkpoint=str(ckpt_a), device="cpu")
-        assert info_a["model_type"] == "atlas_large" and info_a["embed_dim"] == 16
+        fused_a, info_a = load_fused_model(surface_model_checkpoint=str(ckpt_a), device="cpu")
+        assert info_a["model_type"] == "surface_model" and info_a["embed_dim"] == 16
         with torch.inference_mode():
             ba, na, ea = fused_a(x_test)
         assert ba.shape == (1, 1, 32, 32, 32) and na.shape == (1, 3, 32, 32, 32) and ea.shape == (1, 16, 16, 16, 16)
@@ -321,8 +321,8 @@ def test_2_lora_exact_merge_and_modes() -> None:
         assert ckpt_b.exists() and rep_b["lora_layers_merged"] == 10
         raw_b = torch.load(str(ckpt_b), map_location="cpu", weights_only=False)
         assert not any("lora_" in k for k in raw_b["ema_state"].keys())
-        fused_b, info_b = load_fused_model(atlas_large_checkpoint=str(ckpt_b), device="cpu")
-        assert info_b["model_type"] == "atlas_large"
+        fused_b, info_b = load_fused_model(surface_model_checkpoint=str(ckpt_b), device="cpu")
+        assert info_b["model_type"] == "surface_model"
         with torch.inference_mode():
             bb, nb, eb = fused_b(x_test)
         assert torch.isfinite(bb).all() and torch.isfinite(nb).all() and torch.isfinite(eb).all()
@@ -369,7 +369,7 @@ def test_3_ignore_mask_and_gpu_augment_parity() -> None:
     assert float(embed.grad[:, :, :, :, H // 2 :].abs().max()) == 0.0, "Non-zero embed grad on ignored 2-vx voxels!"
     assert float(band.grad[:, :, :, :, : S // 2].abs().max()) > 0.0, "Expected non-zero grad on supervised half!"
 
-    # 3b. Exact 3D geometric augment parity vs `atlas_large.targets.apply_3d_geometric_augment`
+    # 3b. Exact 3D geometric augment parity vs `surface_model.targets.apply_3d_geometric_augment`
     rng = np.random.default_rng(7)
     ct = rng.integers(0, 255, size=(16, 16, 16), dtype=np.uint8)
     tgt = rng.integers(0, 255, size=(16, 16, 16), dtype=np.uint8)

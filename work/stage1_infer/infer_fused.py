@@ -8,7 +8,7 @@ backbone forward pass per `128^3` tile!
 
 Supports BOTH:
   - `atlas-mini-h` + `embed2vx_best.pt` (`--weights-path ... --head-checkpoint ...`)
-  - Joint `atlas-large` checkpoints (`--atlas-large-checkpoint ...`)
+  - Joint `surface-model` checkpoints (`--surface-model-checkpoint ...`)
 
 Optimizations (strictly bit-identical / <0.1% BF16+compile parity):
   1. Single CT download/read + single DINOvol ViT + 3D decoder pass per tile
@@ -926,9 +926,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--z-shard-id", type=int, default=0, help="Cost-balanced Z-shard index in [0, --z-num-shards)")
     p.add_argument("--z-num-shards", type=int, default=1, help="Number of Dual-GH200 Z-shards (1 = full volume)")
 
-    # Unified model configuration (supports both atlas-mini-h + embed2vx AND joint atlas-large!)
-    p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "atlas_large"), default="auto")
-    p.add_argument("--atlas-large-checkpoint", default=None, help="Joint atlas-large checkpoint (.pt)")
+    # Unified model configuration (supports both atlas-mini-h + embed2vx AND joint surface-model!)
+    p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "surface_model"), default="auto")
+    p.add_argument("--surface-model-checkpoint", default=None, help="Joint surface-model checkpoint (.pt)")
     p.add_argument("--head-checkpoint", default=None, help="Trained embed2vx_best.pt checkpoint for atlas-mini-h")
     p.add_argument("--atlas-repo", default="/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h")
     p.add_argument("--dinovol-path", default="/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h/villa/dinovol")
@@ -975,13 +975,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         dest="hopper_fast",
         action="store_true",
         default=True,
-        help="Enable HopperFastAtlasLarge (Triton NDHWC GroupNorm + 64-ch Hopper Conv3d + fused band/normal head; default ON for atlas_large on CUDA)",
+        help="Enable HopperFastSurfaceModel (Triton NDHWC GroupNorm + 64-ch Hopper Conv3d + fused band/normal head; default ON for surface_model on CUDA)",
     )
     p.add_argument(
         "--no-hopper-fast",
         dest="hopper_fast",
         action="store_false",
-        help="Disable HopperFastAtlasLarge and fall back to standard PyTorch AtlasLarge",
+        help="Disable HopperFastSurfaceModel and fall back to standard PyTorch SurfaceModel",
     )
     p.add_argument("--fp8-decoder", action="store_true", help="Enable cuDNN-frontend FP8 E4M3 3D Conv on 128^3/64^3 decoder ResBlocks")
     p.add_argument("--fp8-vit", action="store_true", help="Enable native Hopper torch._scaled_mm FP8 ViT Linears")
@@ -1191,7 +1191,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         ram_root.mkdir(parents=True, exist_ok=True)
         s1_out_path = str(ram_root / "stage1.zarr")
         # In RAM-stream mode, always enable 1B affinity if model has embed head (unless explicitly disabled)
-        aff_out_path = str(ram_root / "embed_aff.zarr") if (args.embed_output or args.atlas_large_checkpoint or args.head_checkpoint) else None
+        aff_out_path = str(ram_root / "embed_aff.zarr") if (args.embed_output or args.surface_model_checkpoint or args.head_checkpoint) else None
     else:
         if not args.output:
             raise SystemExit("Specify --output (or pass --stream-extract-out for ephemeral /dev/shm streaming)")
@@ -1318,7 +1318,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     t_load0 = time.perf_counter()
     model, model_info = load_fused_model(
         model_type=args.model_type,
-        atlas_large_checkpoint=args.atlas_large_checkpoint,
+        surface_model_checkpoint=args.surface_model_checkpoint,
         atlas_repo=args.atlas_repo,
         dinovol_path=args.dinovol_path,
         weights_path=args.weights_path,
@@ -1338,7 +1338,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if (want_aff or args.face_embed_cache) and not model_info.get("has_embed", False):
         raise ValueError(
             "--embed-output / --face-embed-cache requested, but loaded model has no embedding head "
-            "(pass --head-checkpoint for atlas-mini-h or --atlas-large-checkpoint for atlas-large)"
+            "(pass --head-checkpoint for atlas-mini-h or --surface-model-checkpoint for surface-model)"
         )
 
     face_cache_writer = None
@@ -1383,8 +1383,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
     model_repo_tag = (
-        f"atlas-large:{Path(model_info['checkpoint']).name}"
-        if model_info["model_type"] == "atlas_large"
+        f"surface-model:{Path(model_info['checkpoint']).name}"
+        if model_info["model_type"] == "surface_model"
         else "Qualzz20/atlas-mini-h"
     )
     s1_meta = {
@@ -1448,7 +1448,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "affinity_sigma": args.sigma,
                 "embed_dim": int(model_info.get("embed_dim", DEFAULT_EMBED_DIM)),
                 "model_type": model_info["model_type"],
-                "embed_checkpoint": str(args.atlas_large_checkpoint or args.head_checkpoint or ""),
+                "embed_checkpoint": str(args.surface_model_checkpoint or args.head_checkpoint or ""),
                 "band_gate": args.band_gate,
                 "tile_size": args.tile_size,
                 "stride": args.stride,

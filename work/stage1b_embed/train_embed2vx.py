@@ -24,7 +24,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset
 
 from constants import DEFAULT_EMBED_DIM, IGNORE_INST_ID
-from model_embed import AtlasEmbed2vx, discriminative_loss, load_atlas_embed_model
+from model_embed import SurfaceEmbed2vx, discriminative_loss, load_surface_embed_model
 
 
 class Embed2vxWindowDataset(Dataset):
@@ -103,7 +103,7 @@ def compute_roc_auc(pos_dists: np.ndarray, neg_dists: np.ndarray) -> float:
 
 @torch.inference_mode()
 def evaluate_validation(
-    model: AtlasEmbed2vx,
+    model: SurfaceEmbed2vx,
     val_loader: DataLoader,
     device: torch.device,
     *,
@@ -313,7 +313,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     device = torch.device(args.device)
-    model = load_atlas_embed_model(
+    model = load_surface_embed_model(
         atlas_repo=args.atlas_repo,
         dinovol_path=args.dinovol_path,
         weights_path=args.weights_path,
@@ -323,7 +323,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         hidden_ch=args.hidden_ch,
     )
     n_trainable = sum(p.numel() for p in model.head.parameters())
-    print(f"[train_embed2vx] Loaded AtlasEmbed2vx on {device} (trainable head params={n_trainable:,})", flush=True)
+    print(f"[train_embed2vx] Loaded SurfaceEmbed2vx on {device} (trainable head params={n_trainable:,})", flush=True)
 
     train_loader = DataLoader(
         Embed2vxWindowDataset(train_paths, augment=True),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pure-CPU Downstream Evaluator for GPU Lock #7 H4 (TTA) & H5 (Stride 64) + Gentler H2 Ablations.
 
-Runs 100% on CPU (`CUDA_VISIBLE_DEVICES=""`) AFTER GPU Lock #7 is released to `@atlas-trainer`!
+Runs 100% on CPU (`CUDA_VISIBLE_DEVICES=""`) AFTER GPU Lock #7 is released to `@surface-trainer`!
 Evaluates every `gpu_ablation/<name>/{stage1.zarr,embed_aff.zarr}` through:
   extract_fragments (strict, NO --aff-boost) -> stitch_raccords (strict 1-to-1) ->
   export_and_render (--v32-remesh --max-feuilles 150 --min-area-mm2 20) ->

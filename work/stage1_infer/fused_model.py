@@ -1,6 +1,6 @@
 """Unified hook-free Stage 1 + Stage 1B model loader supporting BOTH:
   1. `atlas-mini-h` + optional `embed2vx_best.pt` (`FusedAtlasMiniHEmbed`)
-  2. Joint `atlas-large` checkpoints (`work/atlas_large/model.py` contract)
+  2. Joint `surface-model` checkpoints (`work/surface_model/model.py` contract)
 
 Designed for zero-graph-break `torch.compile` + CUDA BF16 single-pass inference:
 computes `band_logits`, `normal_xyz`, and `embed_2vx` in ONE backbone pass!
@@ -49,7 +49,7 @@ class FusedAtlasMiniHEmbed(nn.Module):
     """Hook-free single-pass wrapper around `AtlasMiniH` + optional `Embed2vxHead`.
 
     Produces bit-identical `(band_logits, normal_xyz, embed_2vx)` to running
-    `AtlasMiniH` and `AtlasEmbed2vx` separately, while running the DINOvol ViT
+    `AtlasMiniH` and `SurfaceEmbed2vx` separately, while running the DINOvol ViT
     backbone and 3D U-Net decoder strictly ONCE with zero forward-hook graph breaks
     under `torch.compile`.
     """
@@ -117,8 +117,8 @@ class FusedAtlasMiniHEmbed(nn.Module):
         return self.forward_fused(ct)
 
 
-class _AtlasLargeFusedAdapter(nn.Module):
-    """Thin adapter ensuring `AtlasLarge` exposes both `forward` and `forward_fused`."""
+class _SurfaceModelFusedAdapter(nn.Module):
+    """Thin adapter ensuring `SurfaceModel` exposes both `forward` and `forward_fused`."""
 
     def __init__(
         self,
@@ -131,7 +131,7 @@ class _AtlasLargeFusedAdapter(nn.Module):
         self.inner = inner
         self.has_embed = True
         self.embed_dim = int(getattr(inner, "embed_dim", embed_dim))
-        self.model_type = "atlas_large"
+        self.model_type = "surface_model"
         self.channels_last_3d = bool(channels_last_3d)
         if self.channels_last_3d and hasattr(self.inner, "decoder"):
             # Convert 3D conv decoder + embed head weights to NDHWC (Hopper Tensor Core layout);
@@ -171,7 +171,7 @@ class _AtlasLargeFusedAdapter(nn.Module):
         return self.forward_fused(ct)
 
 
-def _is_atlas_large_checkpoint(path: Optional[str]) -> bool:
+def _is_surface_model_checkpoint(path: Optional[str]) -> bool:
     if not path:
         return False
     p = Path(path)
@@ -179,7 +179,7 @@ def _is_atlas_large_checkpoint(path: Optional[str]) -> bool:
         return False
     try:
         ckpt = torch.load(str(p), map_location="cpu", weights_only=False)
-        return isinstance(ckpt, dict) and ckpt.get("model_type") == "atlas_large"
+        return isinstance(ckpt, dict) and ckpt.get("model_type") == "surface_model"
     except Exception:
         return False
 
@@ -187,7 +187,7 @@ def _is_atlas_large_checkpoint(path: Optional[str]) -> bool:
 def load_fused_model(
     *,
     model_type: str = "auto",
-    atlas_large_checkpoint: Optional[str] = None,
+    surface_model_checkpoint: Optional[str] = None,
     atlas_repo: Optional[str] = "/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h",
     dinovol_path: Optional[str] = "/home/ubuntu/qual-reverse-eng/repos/atlas-mini-h/villa/dinovol",
     weights_path: Optional[str] = "/home/ubuntu/qual-reverse-eng/weights/atlas-mini-h/atlas-mini-h.safetensors",
@@ -201,49 +201,49 @@ def load_fused_model(
     fp8_decoder: bool = False,
     fp8_vit: bool = False,
 ) -> Tuple[nn.Module, dict]:
-    """Load unified single-pass Stage 1+1B model (`atlas-mini-h + embed2vx` OR `atlas-large`).
+    """Load unified single-pass Stage 1+1B model (`atlas-mini-h + embed2vx` OR `surface-model`).
 
     Returns:
         `(model, info_dict)` where `model(ct)` returns `(band_logits, normal_xyz, embed_2vx_or_None)`.
     """
     dev = torch.device(device)
     resolved_type = model_type
-    large_ckpt = atlas_large_checkpoint
+    large_ckpt = surface_model_checkpoint
     if resolved_type == "auto":
         if large_ckpt:
-            resolved_type = "atlas_large"
-        elif _is_atlas_large_checkpoint(weights_path):
-            resolved_type = "atlas_large"
+            resolved_type = "surface_model"
+        elif _is_surface_model_checkpoint(weights_path):
+            resolved_type = "surface_model"
             large_ckpt = weights_path
         else:
             resolved_type = "atlas_mini_h"
 
-    if resolved_type == "atlas_large":
+    if resolved_type == "surface_model":
         if not large_ckpt:
-            raise ValueError("atlas_large requires --atlas-large-checkpoint (or --weights-path)")
-        for cand_root in (_WORK_ROOT, _WORK_ROOT / "atlas_large"):
+            raise ValueError("surface_model requires --surface-model-checkpoint (or --weights-path)")
+        for cand_root in (_WORK_ROOT, _WORK_ROOT / "surface_model"):
             s = str(cand_root)
             if cand_root.exists() and s not in sys.path:
                 sys.path.insert(0, s)
         try:
-            from atlas_large.model import load_atlas_large
+            from surface_model.model import load_surface_model
         except ImportError:
             import importlib.util
 
-            mod_path = _WORK_ROOT / "atlas_large" / "model.py"
+            mod_path = _WORK_ROOT / "surface_model" / "model.py"
             if not mod_path.exists():
                 raise ImportError(
-                    f"Could not find atlas_large/model.py at {mod_path}"
+                    f"Could not find surface_model/model.py at {mod_path}"
                 )
-            spec = importlib.util.spec_from_file_location("atlas_large_model", str(mod_path))
+            spec = importlib.util.spec_from_file_location("surface_model_model", str(mod_path))
             assert spec is not None and spec.loader is not None
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-            load_atlas_large = mod.load_atlas_large
+            load_surface_model = mod.load_surface_model
 
         base_p = base_checkpoint if (base_checkpoint and Path(base_checkpoint).exists()) else None
         dv_p = dinovol_path if (dinovol_path and Path(dinovol_path).exists()) else None
-        inner = load_atlas_large(
+        inner = load_surface_model(
             large_ckpt,
             base_checkpoint=base_p,
             dinovol_path=dv_p,
@@ -251,9 +251,9 @@ def load_fused_model(
         ).eval()
         use_hopper = bool(hopper_fast and dev.type == "cuda")
         if use_hopper:
-            from hopper_fast_decoder import HopperFastAtlasLarge
+            from hopper_fast_decoder import HopperFastSurfaceModel
 
-            net: nn.Module = HopperFastAtlasLarge(
+            net: nn.Module = HopperFastSurfaceModel(
                 inner,
                 compile_backbone=bool(compile_model),
                 backbone_compile_mode=str(compile_mode or "default"),
@@ -261,7 +261,7 @@ def load_fused_model(
                 fp8_decoder=bool(fp8_decoder),
             ).eval()
             info = {
-                "model_type": "atlas_large",
+                "model_type": "surface_model",
                 "checkpoint": str(large_ckpt),
                 "has_embed": True,
                 "embed_dim": int(net.embed_dim),
@@ -274,13 +274,13 @@ def load_fused_model(
             }
             return net, info
 
-        net = _AtlasLargeFusedAdapter(
+        net = _SurfaceModelFusedAdapter(
             inner, channels_last_3d=channels_last_3d
         ).to(dev).eval()
         if channels_last_3d and hasattr(inner, "decoder"):
             inner.decoder.to(memory_format=torch.channels_last_3d)
         info = {
-            "model_type": "atlas_large",
+            "model_type": "surface_model",
             "checkpoint": str(large_ckpt),
             "has_embed": True,
             "embed_dim": int(net.embed_dim),

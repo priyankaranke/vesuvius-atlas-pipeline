@@ -1261,7 +1261,7 @@ def main() -> None:
     # 4. Stitch manifest, export cutoff curve, Studio Ink by Z, and cross-scroll comparison
     runs_root = args.run_211.parent
     compare_runs = [] if args.skip_compare else [
-        ("PHerc0211_cal_v32", runs_root / "pherc0211_cal_atlas_large_v32"),
+        ("PHerc0211_cal_v32", runs_root / "pherc0211_cal_surface_model_v32"),
         ("PHerc0800_demo_v3", runs_root / "pherc0800_demo_stage2_v3"),
         ("PHerc0257_demo_embed", runs_root / "pherc0257_demo_slab_stage2_embed"),
     ]

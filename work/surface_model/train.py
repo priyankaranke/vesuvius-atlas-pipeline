@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train Atlas-Large (Full DINOvol ViT + Wide 3D Decoder + Joint 2-vx Sheet Embedding) on ATLAS-15k.
+"""Train Surface-Model (Full DINOvol ViT + Wide 3D Decoder + Joint 2-vx Sheet Embedding) on ATLAS-15k.
 
 100% clean Round-1 GT-only training:
 - STRICTLY NO pseudo-labeling and NO self-training!
@@ -35,8 +35,8 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 
 from .compression import SheetCompaction, estimate_sheet_normal_zyx, sample_compression_factors
-from .losses import ValidationAccumulator, atlas_large_loss
-from .model import AtlasLarge, AtlasLargeConfig, load_atlas_large
+from .losses import ValidationAccumulator, surface_model_loss
+from .model import SurfaceModel, SurfaceModelConfig, load_surface_model
 from .prepare_dataset import (
     DEFAULT_EXCLUDE_BBOXES,
     DEFAULT_VAL_BBOXES,
@@ -132,9 +132,9 @@ class BF16MasterAdamW:
 
 
 class _TrainForwardModule(torch.nn.Module):
-    """Thin adapter exposing `AtlasLarge.forward_train` as `.forward` for DDP & `torch.compile`."""
+    """Thin adapter exposing `SurfaceModel.forward_train` as `.forward` for DDP & `torch.compile`."""
 
-    def __init__(self, inner: AtlasLarge) -> None:
+    def __init__(self, inner: SurfaceModel) -> None:
         super().__init__()
         self.inner = inner
 
@@ -195,7 +195,7 @@ def load_callable(spec: str) -> Callable:
     return getattr(mod, fn_name)
 
 
-class AtlasLargeDataset(Dataset):
+class SurfaceModelDataset(Dataset):
     """Cached ATLAS-15k / v2 multi-source dataset with ignore_mask, synth-deform hook, & SheetCompaction."""
 
     def __init__(
@@ -397,11 +397,11 @@ class AtlasLargeDataset(Dataset):
 
 
 class WeightedMultiSourceDataset(Dataset):
-    """Samples cleanly across multiple `AtlasLargeDataset` sources with exact mixture probabilities."""
+    """Samples cleanly across multiple `SurfaceModelDataset` sources with exact mixture probabilities."""
 
     def __init__(
         self,
-        datasets: Sequence[AtlasLargeDataset],
+        datasets: Sequence[SurfaceModelDataset],
         probs: Sequence[float],
         epoch_length: int = 10000,
     ) -> None:
@@ -422,7 +422,7 @@ class WeightedMultiSourceDataset(Dataset):
         return ds[inner_i]
 
 
-def collate_atlas(batch):
+def collate_surface(batch):
     return (
         torch.stack([b[0] for b in batch], dim=0),
         torch.stack([b[1] for b in batch], dim=0),
@@ -716,9 +716,9 @@ def eval_legacy_baseline(
     s1b_dir = str(Path(__file__).resolve().parent.parent / "stage1b_embed")
     if s1b_dir not in sys.path:
         sys.path.insert(0, s1b_dir)
-    from model_embed import load_atlas_embed_model
+    from model_embed import load_surface_embed_model
 
-    legacy = load_atlas_embed_model(
+    legacy = load_surface_embed_model(
         atlas_repo=args.atlas_repo,
         dinovol_path=args.dinovol_path,
         weights_path=args.mini_weights,
@@ -860,10 +860,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--compile-mode", default="default", choices=("default", "max-autotune-no-cudagraphs", "reduce-overhead"))
     p.add_argument("--eval-primary-only-mid", action="store_true", help="Only evaluate primary val split on intermediate evals (all splits on step0 & final)")
     p.add_argument("--eval-step0", action="store_true", help="Log step-0 baseline eval metrics before step 1")
-    p.add_argument("--save-step-ckpts", action="store_true", help="Save periodic atlas_large_step_XXXXX.pt EMA checkpoints at each eval")
+    p.add_argument("--save-step-ckpts", action="store_true", help="Save periodic surface_model_step_XXXXX.pt EMA checkpoints at each eval")
     p.add_argument("--eval-baseline", action="store_true", help="Score atlas-mini-h + embed2vx_best before training")
     p.add_argument("--resume", type=Path, default=None, help="Optional checkpoint to warm-start/resume from")
-    p.add_argument("--checkpoint-name", default="atlas_large_r1_ema.pt", help="Best EMA output filename")
+    p.add_argument("--checkpoint-name", default="surface_model_r1_ema.pt", help="Best EMA output filename")
     return p.parse_args(argv)
 
 
@@ -947,7 +947,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Build training dataset (either multi-source weighted mix OR single --data-dir/train)
     all_train_paths: List[Path] = []
     if args.source_dir:
-        src_datasets: List[AtlasLargeDataset] = []
+        src_datasets: List[SurfaceModelDataset] = []
         src_probs: List[float] = []
         for spec in args.source_dir:
             sdir, prob, sw, tag = parse_source_spec(spec)
@@ -978,7 +978,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 spaths = raw_spaths
             all_train_paths.extend(spaths)
             src_datasets.append(
-                AtlasLargeDataset(
+                SurfaceModelDataset(
                     spaths,
                     augment=True,
                     p_compress=args.p_compress,
@@ -1022,7 +1022,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 raise RuntimeError("All training windows were excluded by --exclude-val-dir!")
         else:
             all_train_paths = raw_train_paths
-        train_ds = AtlasLargeDataset(
+        train_ds = SurfaceModelDataset(
             all_train_paths,
             augment=True,
             p_compress=args.p_compress,
@@ -1096,12 +1096,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             vpaths = [vpaths[int(i)] for i in idx_sub]
         val_bs = args.batch_size if args.compile else max(1, args.batch_size * 2)
         v_loader = DataLoader(
-            AtlasLargeDataset(vpaths, augment=False),
+            SurfaceModelDataset(vpaths, augment=False),
             batch_size=val_bs,
             shuffle=False,
             num_workers=max(1, min(6, args.workers)),
             pin_memory=(device.type == "cuda"),
-            collate_fn=collate_atlas,
+            collate_fn=collate_surface,
         )
         if args.compile:
             v_loader._pad_batch_size = val_bs  # type: ignore[attr-defined]
@@ -1129,13 +1129,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(_format_val_line("[BASELINE atlas-mini-h+embed2vx]", baseline_report), flush=True)
         (args.out / "baseline_eval.json").write_text(json.dumps(baseline_report, indent=2), encoding="utf-8")
 
-    cfg = AtlasLargeConfig(
+    cfg = SurfaceModelConfig(
         widths=tuple(args.widths),
         embed_dim=args.embed_dim,
         embed_hidden=args.embed_hidden,
         use_dummy_backbone=args.use_dummy_backbone,
     )
-    model = AtlasLarge(
+    model = SurfaceModel(
         cfg,
         base_checkpoint=None if (args.use_dummy_backbone or (args.resume and args.resume.exists())) else args.base_checkpoint,
         dinovol_path=args.dinovol_path,
@@ -1176,7 +1176,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     total_params = sum(p.numel() for p in model.parameters())
     dec_params = sum(p.numel() for p in model.decoder.parameters())
     _log(
-        f"[train] AtlasLarge initialized on {device} (world_size={world_size}) | total={total_params/1e6:.2f}M, "
+        f"[train] SurfaceModel initialized on {device} (world_size={world_size}) | total={total_params/1e6:.2f}M, "
         f"decoder+heads={dec_params/1e6:.2f}M, widths={cfg.widths}"
     )
 
@@ -1187,7 +1187,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         num_workers=args.workers,
         pin_memory=(device.type == "cuda"),
         drop_last=True,
-        collate_fn=collate_atlas,
+        collate_fn=collate_surface,
         persistent_workers=(args.workers > 0),
         worker_init_fn=_worker_init_fn if args.workers > 0 else None,
         prefetch_factor=3 if args.workers > 0 else None,
@@ -1371,7 +1371,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     else:
                         outputs = train_forward(ct)
 
-                    loss, stats_t = atlas_large_loss(
+                    loss, stats_t = surface_model_loss(
                         outputs,
                         target_u8=target,
                         surface_u8=surface,
@@ -1503,11 +1503,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                     if args.save_step_ckpts:
                         model.save_checkpoint(
-                            args.out / f"atlas_large_step_{global_step:05d}.pt",
+                            args.out / f"surface_model_step_{global_step:05d}.pt",
                             ema_state=ema_state,
                             meta=rec,
                         )
-                    model.save_checkpoint(args.out / "atlas_large_last.pt", ema_state=ema_state, meta=rec)
+                    model.save_checkpoint(args.out / "surface_model_last.pt", ema_state=ema_state, meta=rec)
                     model.load_state_dict(raw_state, strict=True)
                 if is_ddp:
                     dist.barrier()

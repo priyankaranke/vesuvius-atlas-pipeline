@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 3A Calibration Slab Ablation: Atlas-Large Round 1 + Track C v3.1 + Studio Ink on held-out PHerc0211."""
+"""Phase 3A Calibration Slab Ablation: Surface-Model Round 1 + Track C v3.1 + Studio Ink on held-out PHerc0211."""
 from __future__ import annotations
 
 import json
@@ -12,9 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
-OUT = Path("/home/ubuntu/qual-reverse-eng/runs/pherc0211_cal_atlas_large")
+OUT = Path("/home/ubuntu/qual-reverse-eng/runs/pherc0211_cal_surface_model")
 OUT.mkdir(parents=True, exist_ok=True)
-CKPT = "/home/ubuntu/qual-reverse-eng/runs/atlas_large_r1/atlas_large_r1_ema.pt"
+CKPT = "/home/ubuntu/qual-reverse-eng/runs/surface_model_r1/surface_model_r1_ema.pt"
 PY = "/home/ubuntu/qual-reverse-eng/.venv/bin/python"
 CT_211 = (
     "https://vesuvius-challenge-open-data.s3.amazonaws.com/"
@@ -122,7 +122,7 @@ CPU_ENV = {
 
 
 def main() -> int:
-    # 1. Fused Single-Pass Stage 1 + Stage 1B (Atlas-Large + Phase 2.5 lossless parallel Zarr)
+    # 1. Fused Single-Pass Stage 1 + Stage 1B (Surface-Model + Phase 2.5 lossless parallel Zarr)
     run_stage(
         "stage1_plus_1b_fused",
         [
@@ -133,7 +133,7 @@ def main() -> int:
             "--bbox", *BBOX,
             "--output", str(OUT / "stage1.zarr"),
             "--embed-output", str(OUT / "embed_aff.zarr"),
-            "--atlas-large-checkpoint", CKPT,
+            "--surface-model-checkpoint", CKPT,
             "--slab-z", "1280",
             "--block-yx", "1280",
             "--batch-size", "16",
@@ -195,13 +195,13 @@ def main() -> int:
         use_gpu=False,
     )
 
-    # 4. GPU Seam Oracle (Atlas-Large joint 2-vx embeddings!)
+    # 4. GPU Seam Oracle (Surface-Model joint 2-vx embeddings!)
     run_stage(
         "score_seams_embed",
         [
             PY, "/home/ubuntu/qual-reverse-eng/stage1b_embed/score_seams_embed.py",
             "--candidates", str(OUT / "seam_candidates.json"),
-            "--atlas-large-checkpoint", CKPT,
+            "--surface-model-checkpoint", CKPT,
             "--output", str(OUT / "seam_embed_scores.json"),
             "--scan-url", CT_211,
             "--batch-size", "24",
@@ -339,7 +339,7 @@ def main() -> int:
 
     total_s = sum(v["wall_sec"] for v in timings.values())
     summary = {
-        "model": "atlas_large_r1_ema",
+        "model": "surface_model_r1_ema",
         "checkpoint": CKPT,
         "bbox": [int(v) for v in BBOX],
         "total_wall_sec": round(total_s, 3),
@@ -384,9 +384,9 @@ def main() -> int:
             ],
         },
     }
-    (OUT / "cal_atlas_large_summary.json").write_text(json.dumps(summary, indent=2))
+    (OUT / "cal_surface_model_summary.json").write_text(json.dumps(summary, indent=2))
     (OUT / ".done").write_text("ok\n")
-    print("\n[DONE] cal_atlas_large_summary.json written!", flush=True)
+    print("\n[DONE] cal_surface_model_summary.json written!", flush=True)
     print(json.dumps(summary, indent=2), flush=True)
     return 0
 

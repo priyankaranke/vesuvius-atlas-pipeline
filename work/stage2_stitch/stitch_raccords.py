@@ -368,7 +368,7 @@ def _score_face_pair(
         return res, False, ia_m, ib_m
 
     # Stage 2 v3.3 opt-in rescue candidates (strictly coplanar in-tol geometry;
-    # ALWAYS gated on strict AtlasLarge 2-vx embedding confirmation downstream!).
+    # ALWAYS gated on strict SurfaceModel 2-vx embedding confirmation downstream!).
     if (enable_low_recall or enable_small_mv) and (not is_contradiction) and np.any(in_tol):
         if (par_voxels / float(min_border)) < 0.10:
             ia_m = ia[in_tol]

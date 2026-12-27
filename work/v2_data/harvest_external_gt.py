@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Harvest newly discovered clean GT sources into AtlasLarge-v2 `.npz` windows with exact `ignore_mask`.
+"""Harvest newly discovered clean GT sources into SurfaceModel-v2 `.npz` windows with exact `ignore_mask`.
 
 Sources:
   1. `pherc0211_coh_gold`:
@@ -46,7 +46,7 @@ _PARENT_DIR = _THIS_DIR.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
-from atlas_large.prepare_dataset import (  # noqa: E402
+from surface_model.prepare_dataset import (  # noqa: E402
     MIN_PTS_IN_CORE,
     SRC_HALO,
     SRC_SIDE,
@@ -54,7 +54,7 @@ from atlas_large.prepare_dataset import (  # noqa: E402
     load_atlas_metadata,
     read_ct_block,
 )
-from atlas_large.targets import (  # noqa: E402
+from surface_model.targets import (  # noqa: E402
     MARGIN,
     SIDE,
     merge_overlapping_sheets,

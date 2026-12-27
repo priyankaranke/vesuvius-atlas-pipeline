@@ -2,7 +2,7 @@
 
 Verifies:
   1. Staggered-crack M-to-N bridge + low-recall rescue (`recall ~ 0.14 < 0.25`) merges
-     a dual-cracked continuous sheet into 1 feuille ONLY with strict AtlasLarge embedding
+     a dual-cracked continuous sheet into 1 feuille ONLY with strict SurfaceModel embedding
      confirmation (`ed <= 0.65`), and rejects unscored / bad-embed / cannot-link bridges.
   2. Coplanar vs adjacent-wrap guard: rescues coplanar small-fragment seams (`mv=48`)
      with tight embedding (`ed <= 0.65`) while rejecting adjacent parallel wraps

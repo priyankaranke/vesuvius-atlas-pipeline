@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact 3D Dihedral Symmetry Transforms for AtlasLarge TTA (H4).
+"""Exact 3D Dihedral Symmetry Transforms for SurfaceModel TTA (H4).
 
 All transforms preserve the scroll Z-axis (and optionally flip Z) and act cleanly on:
   - CT input:       `(B, Z, Y, X)`

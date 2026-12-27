@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turnkey 1x / 2x GH200 DDP Launcher for `atlas_large.train` over High-Speed Private VPC.
+"""Turnkey 1x / 2x GH200 DDP Launcher for `surface_model.train` over High-Speed Private VPC.
 
 Features:
   - Zero hardcoded scroll names, host IPs, or dataset paths.
@@ -9,7 +9,7 @@ Features:
   - Wraps GPU execution on every node with `flock /tmp/gh200_gpu.lock` so GPU jobs never collide.
 
 Example (2x GH200 DDP over 50 Gbps VPC):
-  python -m atlas_large.launch_ddp \
+  python -m surface_model.launch_ddp \
     --hosts <HOST0_VPC_IP>,<HOST1_VPC_IP> \
     --master-addr <HOST0_VPC_IP> \
     --repo-dir /path/to/repo \
@@ -130,13 +130,13 @@ def build_node_command(
 
     quoted_train_args = " ".join(shlex.quote(a) for a in train_args)
     if nnodes == 1:
-        inner = f"{shlex.quote(python_bin)} -u -m atlas_large.train {quoted_train_args}"
+        inner = f"{shlex.quote(python_bin)} -u -m surface_model.train {quoted_train_args}"
     else:
         inner = (
             f"{shlex.quote(torchrun_bin)} "
             f"--nnodes={nnodes} --nproc_per_node=1 --node_rank={node_rank} "
             f"--master_addr={shlex.quote(master_addr)} --master_port={master_port} "
-            f"-m atlas_large.train {quoted_train_args}"
+            f"-m surface_model.train {quoted_train_args}"
         )
 
     body = " && ".join(env_exports + [inner])
@@ -157,7 +157,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--gpu-lock", default="/tmp/gh200_gpu.lock")
     p.add_argument("--sync-dir", action="append", default=[], help="Optional directory to rsync from rank-0 to workers before launch")
     p.add_argument("--dry-run", action="store_true", help="Print resolved node commands without executing")
-    p.add_argument("train_args", nargs=argparse.REMAINDER, help="Arguments passed directly to `atlas_large.train` (prefix with `--`)")
+    p.add_argument("train_args", nargs=argparse.REMAINDER, help="Arguments passed directly to `surface_model.train` (prefix with `--`)")
     return p.parse_args(argv)
 
 
@@ -167,7 +167,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if train_args and train_args[0] == "--":
         train_args = train_args[1:]
     if not train_args:
-        raise SystemExit("Pass `atlas_large.train` arguments after `--`")
+        raise SystemExit("Pass `surface_model.train` arguments after `--`")
 
     hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
     nnodes = len(hosts)

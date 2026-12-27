@@ -1,6 +1,6 @@
 # PHerc0211 Baseline v1 — Coverage, Continuity & Fragmentation Forensic Report + Locked 2-Slab Benchmark Suite
 
-Generated: 2026-12-01 (read-only CPU audit of `runs/pherc0211_full/`, `runs/pherc0211_cal_atlas_large_v32/`, `runs/pherc0800_demo_stage2_v3/`, `runs/pherc0257_demo_slab_stage2_embed/`).
+Generated: 2026-12-01 (read-only CPU audit of `runs/pherc0211_full/`, `runs/pherc0211_cal_surface_model_v32/`, `runs/pherc0800_demo_stage2_v3/`, `runs/pherc0257_demo_slab_stage2_embed/`).
 Raw JSON data: `work/v2_diag/coverage_audit.json`, `work/v2_diag/baseline_v1_scorecard.json`.
 
 ---
@@ -11,7 +11,7 @@ Raw JSON data: `work/v2_diag/coverage_audit.json`, `work/v2_diag/baseline_v1_sco
    - **Mid-Scroll / ScrollFiesta (`Slabs 05–07, Z=[6400, 10240)`):** Baseline v1 ALREADY matches or beats `PHerc0800`!
      - **`562–609 frags/cube`** (vs `PHerc0800`'s `670`), **`2,220–2,394 splits/cube`** (vs `PHerc0800`'s `2,207`), **`93.2–94.1%` ridge retention**, **`82–84%` area in `>=20 mm²`** (vs `PHerc0800`'s `77.0%`), **`75.0–77.9%` exported coverage of `band >= 0.35`**, **`79.3–82.2%` of CT**, and **`7,379–8,330 mm²` Studio Ink per slab (`15.4–15.8%`)**.
    - **Upper Scroll (`Slabs 09–14, Z=[11520, 19200)` — `8,291 cm²` = `53.4%` of ALL PHerc0211 papyrus!):**
-     - Wraps compress tighter (`band35/ct` jumps `31.9% -> 38.5–39.0%`, `2×` more papyrus area per slab: `1,397–1,750 cm²` vs `843 cm²`), AND **`0 / 103` `ATLAS-15k` PHerc0211 patches exist in `Z=[10240, 15360)`** (plus `AtlasLarge-r1` held out PHerc0211 & its #1 tight-wrap twin `PHerc0358`, while training on `2,022` `PHerc0800` patches = `19.6×` more!).
+     - Wraps compress tighter (`band35/ct` jumps `31.9% -> 38.5–39.0%`, `2×` more papyrus area per slab: `1,397–1,750 cm²` vs `843 cm²`), AND **`0 / 103` `ATLAS-15k` PHerc0211 patches exist in `Z=[10240, 15360)`** (plus `SurfaceModel-r1` held out PHerc0211 & its #1 tight-wrap twin `PHerc0358`, while training on `2,022` `PHerc0800` patches = `19.6×` more!).
      - Consequently, **intra-cube shattering explodes `4.9×`**: `frags/cube` jumps `562 -> 2,783`, `splits/cube` jumps `2,220 -> 6,903` (`3.1×`), `--min-voxels 600` culls **`25.1%` of NMS ridge voxels** (vs `5.9%` in Slab 06), trapped interior area (`0` cube faces) jumps **`4.3×`** (`4.1% -> 17.6%`), `>=20 mm²` survival crashes **`83.7% -> 37.5%`**, and exported `top-1200` band coverage plummets **`6.4×`** (`77.9% -> 12.2%` in Slab 10, `19.2%` in Slab 09) — **despite Slabs 09–11 having the HIGHEST Studio Ink density in the entire scroll (`17.1–18.1%`!)**.
 2. **4-Stage Loss Waterfall (`15,530.7 cm²` extracted -> `4,867.8 cm²` exported):**
    - **Stage 1 (`band >= 0.35`):** Covers `35.6%` of `ct_mask > 0` (`38.5–39.0%` in tight upper slabs, `26.9%` in outer `80–100%R` ring where weak band `0.15..0.35` rises to `34.5%`). Radial variation in exported coverage is modest (`32.0–35.5%` across rings); Z-height tight-wrap compression is the dominant axis.
@@ -70,7 +70,7 @@ Raw JSON data: `work/v2_diag/coverage_audit.json`, `work/v2_diag/baseline_v1_sco
 
 Both slabs are **exact shape `(1280, 5120, 6400)` = `20` macro-tiles**, exact `640`-cube phase-aligned with `pherc0211_full`:
 - **Slab A (High-Value Ink / ScrollFiesta Zone):** `--bbox 7680 8960 1280 6400 0 6400` (`76` active cubes, 100% inside ScrollFiesta `[6656, 10752)`, `27` ATLAS-15k patches).
-- **Slab B (Hard Tight-Wrap Shattering & Inner-Bend Pocket):** `--bbox 11520 12800 640 5760 640 7040` (`112` active cubes, exact match to `pherc0211_cal_atlas_large_v32`, `0` ATLAS-15k patches, representative of upper half `Z=[11520, 19200)`).
+- **Slab B (Hard Tight-Wrap Shattering & Inner-Bend Pocket):** `--bbox 11520 12800 640 5760 640 7040` (`112` active cubes, exact match to `pherc0211_cal_surface_model_v32`, `0` ATLAS-15k patches, representative of upper half `Z=[11520, 19200)`).
 
 ### 1-Command Scorer (`work/v2_diag/score_benchmark.py`)
 ```bash

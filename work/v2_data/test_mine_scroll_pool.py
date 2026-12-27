@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-from atlas_large.prepare_dataset import SRC_HALO, SRC_SIDE, draw_patch_in_box, window_overlaps_exclusion
-from atlas_large.targets import MARGIN, SIDE, rasterize_all_targets
+from surface_model.prepare_dataset import SRC_HALO, SRC_SIDE, draw_patch_in_box, window_overlaps_exclusion
+from surface_model.targets import MARGIN, SIDE, rasterize_all_targets
 from v2_data.mine_scroll_pool import auto_select_val_boxes, run_fast_zband_mining, save_npz_fast
 
 
@@ -84,7 +84,7 @@ def test_save_npz_fast_modes():
 def test_end_to_end_local_zarr_mining():
     import pyarrow as pa
     import pyarrow.parquet as pq
-    from atlas_large.train import AtlasLargeDataset
+    from surface_model.train import SurfaceModelDataset
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -158,7 +158,7 @@ def test_end_to_end_local_zarr_mining():
         assert rep["saved_new"] == 1 and rep["total_npz"] == 1
         npz_path = out_dir / "SynthScroll_00064_00064_00064.npz"
         assert npz_path.exists()
-        ds = AtlasLargeDataset([npz_path], augment=False)
+        ds = SurfaceModelDataset([npz_path], augment=False)
         sample = ds[0]
         assert sample[0].shape == (SIDE, SIDE, SIDE)
         assert int(sample[6][(sample[6] > 0) & (sample[6] < 255)].max()) == 2

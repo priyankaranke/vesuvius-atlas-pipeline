@@ -9,7 +9,7 @@ Two modes:
          conflict-aware UF, Pass-2 orphan rescue, cannot-link, voxel binning — with & without affinity)
        - `stage2_stitch/stitch_raccords.py` (accelerated face scoring + Union-Find parity)
        - `stage2_stitch/export_and_render.py` (C++ CSR Jacobi-PCG vs SciPy CG + byte-identical OBJ writer)
-       - `stage1_infer/fused_model.py` (`FusedAtlasMiniHEmbed` hook-free single-pass vs `AtlasEmbed2vx`)
+       - `stage1_infer/fused_model.py` (`FusedAtlasMiniHEmbed` hook-free single-pass vs `SurfaceEmbed2vx`)
        - `stage1b_embed/score_seams_embed.py` (GPU-native tensor scoring vs NumPy reference)
        - `studio_infer/run_studio_on_feuilles.py` (GPU-cached `ct17` sampling + strided max_pool2d vertex arrays)
   2. Real-scroll calibration slab parity & benchmark gate (`--ref-dir <cal_ref> --opt-dir <cal_opt>`):
@@ -273,7 +273,7 @@ def test_unit_fused_stage1_1b_and_seam_oracle() -> Dict[str, Any]:
     from torch import nn
     from torch.nn import functional as F
     import fused_model
-    from model_embed import AtlasEmbed2vx, Embed2vxHead
+    from model_embed import SurfaceEmbed2vx, Embed2vxHead
     from score_seams_embed import _unique_2vx_lin, score_seam_from_embedding, score_seam_from_embedding_tensor
 
     class _MockBackbone(nn.Module):
@@ -330,7 +330,7 @@ def test_unit_fused_stage1_1b_and_seam_oracle() -> Dict[str, Any]:
     torch.manual_seed(0)
     base = _MockBase().eval()
     head = Embed2vxHead(64, 16, 16).eval()
-    ref = AtlasEmbed2vx(base, embed_dim=16, hidden_ch=16).eval()
+    ref = SurfaceEmbed2vx(base, embed_dim=16, hidden_ch=16).eval()
     ref.head.load_state_dict(head.state_dict())
     fused = fused_model.FusedAtlasMiniHEmbed(base, head).eval()
 

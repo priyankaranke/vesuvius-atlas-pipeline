@@ -144,8 +144,8 @@ BENCHMARK_SLAB_BBOXES: Dict[str, BBox6] = {
     "B": (11520, 12800, 640, 5760, 640, 7040), # Hard tight-wrap shattering / cal slab (112 cubes)
 }
 
-DEFAULT_ATLAS_LARGE_CKPT = Path("/home/ubuntu/qual-reverse-eng/runs/atlas_large_r1/atlas_large_r1_ema.pt")
-DEFAULT_ANCHOR_DIR = Path("/home/ubuntu/qual-reverse-eng/datasets/atlas_large_windows/train")
+DEFAULT_SURFACE_MODEL_CKPT = Path("/home/ubuntu/qual-reverse-eng/runs/surface_model_r1/surface_model_r1_ema.pt")
+DEFAULT_ANCHOR_DIR = Path("/home/ubuntu/qual-reverse-eng/datasets/surface_model_windows/train")
 DEFAULT_INDUCTOR_CACHE = "/home/ubuntu/qual-reverse-eng/runs/.inductor_cache"
 
 
@@ -412,8 +412,8 @@ def _score_seams_via_face_cache_and_fallback(
             "--candidates", str(fb_cand_path),
             "--output", str(fb_scores_path),
             "--scan-url", str(ct_source),
-            "--model-type", "atlas_large",
-            "--atlas-large-checkpoint", str(checkpoint),
+            "--model-type", "surface_model",
+            "--surface-model-checkpoint", str(checkpoint),
             "--compile",
         ]
         fb_res = _run_cmd(
@@ -579,7 +579,7 @@ def run_zband_refit_loop(args: argparse.Namespace) -> Dict[str, Any]:
             env=env,
             stage_name=f"micro_finetune_{args.ft_mode}",
         )
-        active_ckpt = ft_out / f"atlas_large_micro_{args.ft_mode}_ema.pt"
+        active_ckpt = ft_out / f"surface_model_micro_{args.ft_mode}_ema.pt"
 
     # -----------------------------------------------------------------------
     # Stage 1+1B (`infer_fused.py`) + Overlapped CPU Extract (`slab_streamer.py`)
@@ -621,8 +621,8 @@ def run_zband_refit_loop(args: argparse.Namespace) -> Dict[str, Any]:
         "--output", str(stage1_zarr),
         "--embed-output", str(embed_zarr),
         "--bbox", str(iz0), str(iz1), str(iy0), str(iy1), str(ix0), str(ix1),
-        "--model-type", "atlas_large",
-        "--atlas-large-checkpoint", str(active_ckpt),
+        "--model-type", "surface_model",
+        "--surface-model-checkpoint", str(active_ckpt),
         "--stride", str(args.stride),
         "--slab-z", str(slab_z),
         "--block-yx", str(block_yx),
@@ -732,8 +732,8 @@ def run_zband_refit_loop(args: argparse.Namespace) -> Dict[str, Any]:
             "--candidates", str(cands_json),
             "--output", str(seam_scores_json),
             "--scan-url", str(ct_source),
-            "--model-type", "atlas_large",
-            "--atlas-large-checkpoint", str(active_ckpt),
+            "--model-type", "surface_model",
+            "--surface-model-checkpoint", str(active_ckpt),
             "--face-embed-cache", str(face_cache_dir),
         ]
         if snapped.n_infer_cubes > 16:
@@ -768,8 +768,8 @@ def run_zband_refit_loop(args: argparse.Namespace) -> Dict[str, Any]:
             "--candidates", str(cands_json),
             "--output", str(seam_scores_json),
             "--scan-url", str(ct_source),
-            "--model-type", "atlas_large",
-            "--atlas-large-checkpoint", str(active_ckpt),
+            "--model-type", "surface_model",
+            "--surface-model-checkpoint", str(active_ckpt),
             "--compile",
         ]
         if "--channels-last-3d" in score_flags and not args.no_channels_last_3d:
@@ -904,7 +904,7 @@ def run_zband_refit_loop(args: argparse.Namespace) -> Dict[str, Any]:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", type=Path, required=True, help="Output directory for this Z-band refit run")
-    p.add_argument("--checkpoint", type=Path, default=DEFAULT_ATLAS_LARGE_CKPT, help="Base or warm-start atlas_large .pt")
+    p.add_argument("--checkpoint", type=Path, default=DEFAULT_SURFACE_MODEL_CKPT, help="Base or warm-start surface_model .pt")
     p.add_argument("--scan-url", default=DEFAULT_PHERC0211_CT_URL, help="Remote fallback L0 CT Zarr URL")
     p.add_argument("--scroll", default="PHerc0211")
     p.add_argument("--ct-cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Local NVMe CT cache root")

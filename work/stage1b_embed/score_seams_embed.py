@@ -5,7 +5,7 @@ Reads candidate cross-cube raccord edges (`seam_candidates.bin` [SEAMC001] or le
 `seam_candidates.json` from `stitch_raccords.py --dump-candidates`), scores 93-99.5%+
 of seams in <8s on CPU via multi-threaded C++17 `face_embed_cache` lookup (with
 tangential stride-neighbor tile recovery), and scores any remaining fallback seams
-on GPU via batched BF16 `AtlasLarge` with canonical stride-80 window deduplication.
+on GPU via batched BF16 `SurfaceModel` with canonical stride-80 window deduplication.
 
 Writes `seam_embed_scores.bin` (SEAMS001 compact binary, ~27 MB, <0.05s) when
 `--output` ends with `.bin` (or `--binary`), or legacy `seam_embed_scores.json`
@@ -537,8 +537,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--candidates", type=Path, required=True, help="seam_candidates.bin or seam_candidates.json")
     p.add_argument("--head-checkpoint", default=None, help="Trained embed2vx_best.pt checkpoint (for atlas-mini-h)")
-    p.add_argument("--atlas-large-checkpoint", default=None, help="Optional joint atlas-large checkpoint (.pt)")
-    p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "atlas_large"), default="auto")
+    p.add_argument("--surface-model-checkpoint", default=None, help="Optional joint surface-model checkpoint (.pt)")
+    p.add_argument("--model-type", choices=("auto", "atlas_mini_h", "surface_model"), default="auto")
     p.add_argument("--output", "--out", dest="output", type=Path, required=True, help="Output seam_embed_scores.bin or .json")
     p.add_argument("--binary", action="store_true", help="Force compact SEAMS001 binary output format")
     p.add_argument("--legacy-json", action="store_true", help="Force legacy JSON output even if path ends in .bin")
@@ -603,7 +603,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument(
         "--no-hopper-fast",
         action="store_true",
-        help="Disable HopperFastAtlasLarge NDHWC Triton decoder acceleration",
+        help="Disable HopperFastSurfaceModel NDHWC Triton decoder acceleration",
     )
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--no-bf16", action="store_true")
@@ -615,10 +615,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     if args.inductor_cache_dir:
         os.environ["TORCHINDUCTOR_CACHE_DIR"] = str(args.inductor_cache_dir)
-    if not args.head_checkpoint and not args.atlas_large_checkpoint and not args.face_embed_cache:
-        raise ValueError("Specify --head-checkpoint, --atlas-large-checkpoint, or --face-embed-cache")
+    if not args.head_checkpoint and not args.surface_model_checkpoint and not args.face_embed_cache:
+        raise ValueError("Specify --head-checkpoint, --surface-model-checkpoint, or --face-embed-cache")
     ckpt_label = str(
-        args.atlas_large_checkpoint
+        args.surface_model_checkpoint
         or args.head_checkpoint
         or f"face_cache:{args.face_embed_cache}"
     )
@@ -848,10 +848,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"[seam_oracle] All {n:,} seams scored (0 GPU work!) -> {args.output}", flush=True)
         return 0
 
-    if not args.head_checkpoint and not args.atlas_large_checkpoint:
+    if not args.head_checkpoint and not args.surface_model_checkpoint:
         raise ValueError(
             f"{n_to_score:,} fallback seams require GPU scoring, but neither --head-checkpoint "
-            "nor --atlas-large-checkpoint was provided"
+            "nor --surface-model-checkpoint was provided"
         )
 
     uniq_windows = sorted(
@@ -870,7 +870,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Load uncompiled first so we can cast norm weights to BF16 cleanly before compile (fixes unfused rms_norm!)
     model, model_info = load_fused_model(
         model_type=args.model_type,
-        atlas_large_checkpoint=args.atlas_large_checkpoint,
+        surface_model_checkpoint=args.surface_model_checkpoint,
         atlas_repo=args.atlas_repo,
         dinovol_path=args.dinovol_path,
         weights_path=args.weights_path,
@@ -886,15 +886,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if (
         use_bf16
         and (not args.no_hopper_fast)
-        and model_info.get("model_type") == "atlas_large"
+        and model_info.get("model_type") == "surface_model"
         and hasattr(model, "inner")
     ):
         try:
             _s1_dir = Path(__file__).resolve().parent.parent / "stage1_infer"
             if str(_s1_dir) not in sys.path:
                 sys.path.insert(0, str(_s1_dir))
-            from hopper_fast_decoder import HopperFastAtlasLarge
-            model = HopperFastAtlasLarge(
+            from hopper_fast_decoder import HopperFastSurfaceModel
+            model = HopperFastSurfaceModel(
                 model.inner,
                 compile_backbone=bool(args.compile),
                 backbone_compile_mode="default",
@@ -903,7 +903,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             model_info["hopper_fast_decoder"] = True
             model_info["compiled"] = bool(args.compile)
         except Exception as exc:
-            print(f"[seam_oracle] HopperFastAtlasLarge unavailable ({exc}); falling back to standard model", flush=True)
+            print(f"[seam_oracle] HopperFastSurfaceModel unavailable ({exc}); falling back to standard model", flush=True)
 
     if not used_hopper_fast:
         if use_bf16:

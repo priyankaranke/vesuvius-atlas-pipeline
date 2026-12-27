@@ -169,7 +169,7 @@ class TestPipelineE2E(unittest.TestCase):
             ds = Path(td) / "datasets"
             pool = ds / "v2_data" / "scrollx_atlas_pool"
             boot = ds / "v2_data" / "scrollx_bootstrap_v2"
-            (ds / "atlas_large_windows" / "train").mkdir(parents=True)
+            (ds / "surface_model_windows" / "train").mkdir(parents=True)
             (ds / "v2_data" / "atlas_twins_noholdout").mkdir(parents=True)
             (ds / "v2_data" / "s3_high_ink_bundles").mkdir(parents=True)
             pool.mkdir(parents=True)

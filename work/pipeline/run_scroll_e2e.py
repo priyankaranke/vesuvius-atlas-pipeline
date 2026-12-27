@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Turnkey Scroll-Agnostic E2E Pipeline Runner (1x GH200 & Dual-GH200).
 
-Executes the complete Vesuvius Atlas pipeline end-to-end on ANY CT Zarr volume
+Executes the complete Vesuvius Surface pipeline end-to-end on ANY CT Zarr volume
 with ZERO hardcoded scroll names, volume shapes, Z-ranges, S3 URLs, or umbilicus
 coordinates:
 
   Stage 0   : Auto-detect Zarr geometry & umbilicus (`scroll_config.py`) +
               optional parallel surface mining/packing (`v2_data/mine_scroll_pool.py`)
-  Stage 1   : Optional warm-start `AtlasLarge` finetune (1x GPU or 2x VPC DDP)
+  Stage 1   : Optional warm-start `SurfaceModel` finetune (1x GPU or 2x VPC DDP)
   Stage 1+1B: Fused Stage 1+1B inference + overlapped streaming fragment extraction
               (1x GPU or 2x GPU 640-vx cube-aligned Z-sharded over 50 Gbps VPC)
   Stage 2   : `stitch_raccords` pass 1 -> `score_seams_embed` -> `stitch_raccords` pass 2
@@ -22,7 +22,7 @@ Examples:
   # Single-GH200 fast full-scroll run
   python work/pipeline/run_scroll_e2e.py \
     --scroll <SCROLL_ID> --ct-url <S3_CT_ZARR_URL> \
-    --single-gpu --mode fast --base-checkpoint ./runs/atlas_large_v2/atlas_large_v2_ema.pt
+    --single-gpu --mode fast --base-checkpoint ./runs/surface_model_v2/surface_model_v2_ema.pt
 
   # Dual-GH200 E2E run over private VPC (with Stage 5 archive)
   python work/pipeline/run_scroll_e2e.py \
@@ -196,7 +196,7 @@ def build_finetune_source_specs(
         else:
             specs.append(f"{b_med}:0.25:0.80")
         anchors = (
-            ("atlas_large_windows/train", 0.20, 1.0),
+            ("surface_model_windows/train", 0.20, 1.0),
             ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
             ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
         )
@@ -209,14 +209,14 @@ def build_finetune_source_specs(
         else:
             specs.append(f"{b_med}:0.40:0.80")
         anchors = (
-            ("atlas_large_windows/train", 0.25, 1.0),
+            ("surface_model_windows/train", 0.25, 1.0),
             ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
             ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
         )
     elif has_pool:
         specs.append(f"{pool_dir}:0.45:1.0")
         anchors = (
-            ("atlas_large_windows/train", 0.25, 1.0),
+            ("surface_model_windows/train", 0.25, 1.0),
             ("v2_data/atlas_twins_noholdout", 0.20, 1.0),
             ("v2_data/s3_high_ink_bundles", 0.10, 0.95),
         )
@@ -409,7 +409,7 @@ def _build_stage1_infer_cmd(
         "--scroll", str(cfg["scroll"]),
         "--voxel-um", str(cfg["voxel_um"]),
         "--bbox", *[str(int(v)) for v in bbox_zyx],
-        "--atlas-large-checkpoint", str(checkpoint),
+        "--surface-model-checkpoint", str(checkpoint),
         "--slab-z", str(args.slab_z),
         "--block-yx", str(args.block_yx),
         "--batch-size", str(args.infer_batch_size),
@@ -1190,7 +1190,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
     # Stage 0 & Stage 1 finetune
     ap.add_argument("--skip-finetune", action="store_true", help="Skip Stage 0 mining & Stage 1 warm-start finetune")
-    ap.add_argument("--base-checkpoint", default=str(_CODE_ROOT / "runs/atlas_large_v2/atlas_large_v2_ema.pt"))
+    ap.add_argument("--base-checkpoint", default=str(_CODE_ROOT / "runs/surface_model_v2/surface_model_v2_ema.pt"))
     ap.add_argument("--finetune-steps", type=int, default=None, help="Warm-start unfrozen finetune steps (default: 1400 on 2x DDP, 1000 on 1x GPU)")
     ap.add_argument(
         "--bootstrap-sparse",
@@ -1244,7 +1244,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--no-stage1-zarr", action="store_true", help="Alias (default on GH200): zero-disk /dev/shm streaming")
     ap.add_argument("--keep-stage1-zarr", action="store_true", help="Persist ~500GB stage1.zarr on disk instead of zero-disk /dev/shm streaming")
     ap.add_argument("--fp8", dest="fp8", action="store_true", default=None, help="Enable Hopper FP8 decoder (default ON on SM90; auto-disabled if SM<9.0)")
-    ap.add_argument("--no-fp8", dest="fp8", action="store_false", help="Disable Hopper FP8 decoder (use pure BF16 HopperFastAtlasLarge)")
+    ap.add_argument("--no-fp8", dest="fp8", action="store_false", help="Disable Hopper FP8 decoder (use pure BF16 HopperFastSurfaceModel)")
     ap.add_argument("--keep-embed-aff", action="store_true")
     ap.add_argument("--z-shard-id", type=int, default=0, help="Internal: Z-shard index for Dual-GH200 peer worker")
     ap.add_argument("--z-num-shards", type=int, default=1, help="Internal: total Z-shards for Dual-GH200 peer worker")
@@ -1422,7 +1422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def should_run(name: str) -> bool:
         return not (args.skip_completed and name in timings and timings[name].get("returncode") == 0)
 
-    # Stage 0B + Stage 1: Optional scroll-specific mining, sparse-ATLAS bootstrap, & warm-start AtlasLarge finetune
+    # Stage 0B + Stage 1: Optional scroll-specific mining, sparse-ATLAS bootstrap, & warm-start SurfaceModel finetune
     active_ckpt = str(args.base_checkpoint)
     if will_finetune:
         mine_script = _CODE_ROOT / "v2_data" / "mine_scroll_pool.py"
@@ -1451,10 +1451,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 draft_slabs, bootstrap_out_dir, args, prof, gpu_env, cpu_env, should_run,
             )
 
-        train_script = _CODE_ROOT / "atlas_large" / "train.py"
-        ddp_launcher = _CODE_ROOT / "atlas_large" / "launch_ddp.py"
+        train_script = _CODE_ROOT / "surface_model" / "train.py"
+        ddp_launcher = _CODE_ROOT / "surface_model" / "launch_ddp.py"
         ft_dir = root / "finetune"
-        ckpt_fname = f"atlas_large_{cfg['scroll'].lower()}_ema.pt"
+        ckpt_fname = f"surface_model_{cfg['scroll'].lower()}_ema.pt"
         ft_ckpt = ft_dir / ckpt_fname
         source_specs = build_finetune_source_specs(
             Path(args.datasets_root),
@@ -1479,8 +1479,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ]
             for sp in source_specs:
                 train_args += ["--source-dir", sp]
-            if (Path(args.datasets_root) / "atlas_large_windows").is_dir():
-                train_args += ["--data-dir", str(Path(args.datasets_root) / "atlas_large_windows")]
+            if (Path(args.datasets_root) / "surface_model_windows").is_dir():
+                train_args += ["--data-dir", str(Path(args.datasets_root) / "surface_model_windows")]
             if (_CODE_ROOT / "v2_synth" / "deformations.py").is_file():
                 train_args += [
                     "--synth-deform-module", "v2_synth.deformations:apply_v2_synth_deform_hard",
@@ -1519,12 +1519,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ft_cmd += ["--sync-dir", str(sd)]
                 ft_cmd += ["--", *train_args]
             else:
-                ft_cmd = [py, "-m", "atlas_large.train", *train_args]
+                ft_cmd = [py, "-m", "surface_model.train", *train_args]
             _run_cmd_logged(root, timings_path, timings, "stage1_finetune", ft_cmd, gpu_env, use_gpu=True)
         if ft_ckpt.is_file():
             active_ckpt = str(ft_ckpt)
-        elif (ft_dir / "atlas_large_ema.pt").is_file():
-            active_ckpt = str(ft_dir / "atlas_large_ema.pt")
+        elif (ft_dir / "surface_model_ema.pt").is_file():
+            active_ckpt = str(ft_dir / "surface_model_ema.pt")
 
     # Stage 1+1B: Fused Stage 1+1B Inference + Overlapped Stream Extract (1x or 2x GH200)
     if should_run("stage1_plus_1b_fused") and should_run("stage1_plus_1b_dual_gh200"):
@@ -1568,12 +1568,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             st1.append("--skip-manifest")
         _run_cmd_logged(root, timings_path, timings, "stitch_raccords_pass1", st1, cpu_env, use_gpu=False)
 
-    # Stage 2B: Seam Embed Oracle (C++17 .femb reader + HopperFastAtlasLarge fallback)
+    # Stage 2B: Seam Embed Oracle (C++17 .femb reader + HopperFastSurfaceModel fallback)
     if should_run("score_seams_embed"):
         sc_cmd = [
             py, str(seam_script),
             "--candidates", str(cand_file),
-            "--atlas-large-checkpoint", active_ckpt,
+            "--surface-model-checkpoint", active_ckpt,
             "--face-embed-cache", str(root / "face_embed_cache"),
             "--output", str(scores_file),
             "--scan-url", str(cfg["ct_url"]),

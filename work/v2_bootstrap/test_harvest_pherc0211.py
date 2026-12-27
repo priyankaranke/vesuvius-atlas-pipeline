@@ -137,7 +137,7 @@ def test_ignore_mask_zero_false_negative_and_compat_parity():
     assert (ign_src[60:160, 60:160, 89:92] == 0).all(), "Kept sheet #1 ridge core was wrongly ignored!"
     assert (ign_src[60:160, 60:160, 109:112] == 0).all(), "Kept sheet #2 ridge core was wrongly ignored!"
 
-    # Check rasterize_targets_with_ignore produces zero supervision on ignored region & matches native atlas_large
+    # Check rasterize_targets_with_ignore produces zero supervision on ignored region & matches native surface_model
     ct_128 = np.full((SIDE, SIDE, SIDE), 120, dtype=np.uint8)
     pts_core = kept_pts - float(SRC_HALO)
     nrms = np.zeros_like(pts_core)
@@ -199,9 +199,9 @@ def test_qual_tiering_and_faint_signal_preservation():
     print("[PASS] test_qual_tiering_and_faint_signal_preservation")
 
 
-def test_atlas_large_dataset_loader_compat():
-    """Verify saved .npz loads cleanly through `atlas_large.train.AtlasLargeDataset` (native + warped)."""
-    from atlas_large.train import AtlasLargeDataset
+def test_surface_model_dataset_loader_compat():
+    """Verify saved .npz loads cleanly through `surface_model.train.SurfaceModelDataset` (native + warped)."""
+    from surface_model.train import SurfaceModelDataset
 
     zz, yy = np.meshgrid(np.arange(16, 208, 2.0), np.arange(16, 208, 2.0), indexing="ij")
     p1 = np.stack([zz.ravel(), yy.ravel(), np.full(zz.size, 96.0)], axis=1).astype(np.float32)
@@ -246,7 +246,7 @@ def test_atlas_large_dataset_loader_compat():
             source_tag=np.array("pherc0211_bootstrap_strict_faint"),
         )
         # Native load (supports both v2 11-tuple and Round-1 9-tuple on GH200 before sync)
-        ds_nat = AtlasLargeDataset([p], augment=False)
+        ds_nat = SurfaceModelDataset([p], augment=False)
         sample = ds_nat[0]
         assert len(sample) in (9, 11), f"Unexpected tuple len {len(sample)}"
         assert tuple(sample[0].shape) == (128, 128, 128)
@@ -258,13 +258,13 @@ def test_atlas_large_dataset_loader_compat():
             assert (sample[3][sample[9] > 0] == 0).all()
 
         # Augmented + SheetCompaction load
-        ds_aug = AtlasLargeDataset([p], augment=True, p_compress=1.0)
+        ds_aug = SurfaceModelDataset([p], augment=True, p_compress=1.0)
         sample_a = ds_aug[0]
         assert tuple(sample_a[0].shape) == (128, 128, 128)
         if len(sample_a) == 11:
             assert tuple(sample_a[9].shape) == (128, 128, 128)
             assert (sample_a[3][sample_a[9] > 0] == 0).all()
-    print(f"[PASS] test_atlas_large_dataset_loader_compat (tuple_len={len(sample)})")
+    print(f"[PASS] test_surface_model_dataset_loader_compat (tuple_len={len(sample)})")
 
 
 def test_stratified_z_interleaving():
@@ -287,6 +287,6 @@ if __name__ == "__main__":
     test_zero_inter_wrap_collision_guard()
     test_ignore_mask_zero_false_negative_and_compat_parity()
     test_qual_tiering_and_faint_signal_preservation()
-    test_atlas_large_dataset_loader_compat()
+    test_surface_model_dataset_loader_compat()
     test_stratified_z_interleaving()
     print("ALL 7/7 HARVESTER UNIT TESTS PASSED!")

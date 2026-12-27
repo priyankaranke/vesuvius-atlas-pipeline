@@ -112,7 +112,7 @@ def discriminative_loss(
     }
 
 
-def atlas_large_loss(
+def surface_model_loss(
     outputs: Dict[str, torch.Tensor],
     *,
     target_u8: torch.Tensor,

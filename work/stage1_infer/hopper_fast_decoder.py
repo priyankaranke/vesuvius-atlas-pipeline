@@ -1,4 +1,4 @@
-"""Hopper GH200 High-Throughput Accelerator for `AtlasLarge` Stage 1+1B Inference.
+"""Hopper GH200 High-Throughput Accelerator for `SurfaceModel` Stage 1+1B Inference.
 
 Eliminates the primary Hopper bottlenecks discovered by live `torch.profiler` traces on GH200:
   1. **True End-to-End BF16 NDHWC (`channels_last_3d`) Decoder**:
@@ -1226,8 +1226,8 @@ class _FastResBlock3dNDHWC(nn.Module):
         )
 
 
-class HopperFastAtlasLargeDecoder(nn.Module):
-    """Drop-in BF16/FP8 NDHWC + 64-ch Hopper-aligned replacement for `AtlasLargeDecoder`."""
+class HopperFastSurfaceModelDecoder(nn.Module):
+    """Drop-in BF16/FP8 NDHWC + 64-ch Hopper-aligned replacement for `SurfaceModelDecoder`."""
 
     def __init__(self, orig_decoder: nn.Module, *, fp8_decoder: bool = False) -> None:
         super().__init__()
@@ -1430,15 +1430,15 @@ def _cast_backbone_bf16_safe(backbone: nn.Module) -> None:
             mod.weight.data = mod.weight.data.contiguous(memory_format=torch.channels_last_3d)
 
 
-class HopperFastAtlasLarge(nn.Module):
-    """High-throughput Hopper GH200 inference wrapper for `AtlasLarge`.
+class HopperFastSurfaceModel(nn.Module):
+    """High-throughput Hopper GH200 inference wrapper for `SurfaceModel`.
 
-    Exposes the exact same `(band_logits, normal_xyz, embed_2vx)` contract as `_AtlasLargeFusedAdapter`.
+    Exposes the exact same `(band_logits, normal_xyz, embed_2vx)` contract as `_SurfaceModelFusedAdapter`.
     """
 
     def __init__(
         self,
-        atlas_large_model: nn.Module,
+        surface_model_model: nn.Module,
         *,
         compile_backbone: bool = True,
         backbone_compile_mode: str = "default",
@@ -1447,12 +1447,12 @@ class HopperFastAtlasLarge(nn.Module):
     ) -> None:
         super().__init__()
         if not _HAS_TRITON:
-            raise RuntimeError("HopperFastAtlasLarge requires Triton")
-        self.inner = atlas_large_model
-        self.cfg = atlas_large_model.cfg
+            raise RuntimeError("HopperFastSurfaceModel requires Triton")
+        self.inner = surface_model_model
+        self.cfg = surface_model_model.cfg
         self.has_embed = True
-        self.embed_dim = int(atlas_large_model.embed_dim)
-        self.model_type = "atlas_large"
+        self.embed_dim = int(surface_model_model.embed_dim)
+        self.model_type = "surface_model"
         self.channels_last_3d = True
         # Runtime SM90 Hopper capability guard (auto-fallback to portable BF16 on SM < 9.0)
         is_sm90 = False
@@ -1468,7 +1468,7 @@ class HopperFastAtlasLarge(nn.Module):
         torch.set_float32_matmul_precision("high")
 
         # 1. Cast backbone parameters to BF16 (fixes unfused torch.rms_norm + autocast weight casts!)
-        self.backbone = atlas_large_model.backbone
+        self.backbone = surface_model_model.backbone
         _cast_backbone_bf16_safe(self.backbone)
         # Fuse down_projection.stem (`1->32 k=3 p=1 + LN32 + ReLU`) into a single Triton stencil kernel (-10 ms, bit-exact!)
         self.fused_triton_stem = _try_fuse_down_projection_stem(self.backbone)
@@ -1490,7 +1490,7 @@ class HopperFastAtlasLarge(nn.Module):
         self.n_fp8_linears = _convert_vit_linears_to_fp8(self.backbone) if self.fp8_vit else 0
 
         # 2. Build Hopper NDHWC + 64-ch-aligned Triton decoder (+ optional cuDNN-frontend FP8 3D Conv!)
-        self.fast_decoder = HopperFastAtlasLargeDecoder(atlas_large_model.decoder, fp8_decoder=self.fp8_decoder)
+        self.fast_decoder = HopperFastSurfaceModelDecoder(surface_model_model.decoder, fp8_decoder=self.fp8_decoder)
 
         # 3. Compile ONLY the backbone (stem + 10-block ViT) so LayerNormNd & SwiGLU fuse cleanly
         #    while our custom Triton NDHWC decoder + cuDNN SM90 64-ch convs run directly with zero overhead!

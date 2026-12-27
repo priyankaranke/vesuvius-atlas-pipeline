@@ -53,7 +53,7 @@ Raw JSON data: `work/v2_diag/{coverage_audit.json,coverage_audit_v2.json,baselin
 | **FULL SCROLL (00–15)** | **`0..19416`** | **`737.67` (`15.2%`)** | **`887.02` (`15.0%`, `+20.2%`)** | **`1,047.34` (`14.3%`, `+42.0%`, `1.42×`)** |
 
 - **Key Takeaway:** Upper-Z (`Z=[11520, 19200)`) — our #1 forensic bottleneck in Baseline v1 — nearly **DOUBLED its recovered Studio Ink (`196.80 → 371.61 cm²`, `+88.8%` = `+174.81 cm²` brand-new ink!)**, overtaking even Mid-Z / ScrollFiesta (`291.50 cm²`) as the single largest ink-bearing zone of PHerc0211! And at FIXED `top-1,200`, ink grew **`+20.2%`** (`737.67 → 887.02 cm²`) with virtually identical density (`15.03%` vs `15.15%`), proving every `cm²` of newly recovered papyrus carries genuine, full-density text!
-- **Physical insight:** In Upper-Z Slabs 09–14, `AtlasLarge-v1` produced blurred/bloated `band35/ct = 38.5–39.0%` causing massive cross-sheet bridge splits (`6,200–6,900 splits/cube`). `AtlasLarge-v2` + selective upper-Z `mirror_x` TTA sharpened `band35/ct` down to a clean, uniform **`32.5–33.4%`** (matching Mid-Z's `31.9%`), cutting splits by `~25–30%`.
+- **Physical insight:** In Upper-Z Slabs 09–14, `SurfaceModel-v1` produced blurred/bloated `band35/ct = 38.5–39.0%` causing massive cross-sheet bridge splits (`6,200–6,900 splits/cube`). `SurfaceModel-v2` + selective upper-Z `mirror_x` TTA sharpened `band35/ct` down to a clean, uniform **`32.5–33.4%`** (matching Mid-Z's `31.9%`), cutting splits by `~25–30%`.
 - **Radial uniformity (`0–100%R`):** Every concentric radial ring gained **`+19.2` to `+22.3 pp`** in `cov_band` (`0–20%R: 32.0→52.5%`, `20–40%R: 35.4→56.0%`, `40–60%R: 35.5→54.6%`, `60–80%R: 32.4→53.8%`, `80–100%R: 33.8→56.1%`).
 
 ---

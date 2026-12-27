@@ -68,9 +68,9 @@ Ranked by quantitative **`PHerc0211` CT/Texture/Tight-Wrap Similarity Index** (`
 
 ---
 
-## 3. Ready-to-Train `datasets/v2_data/` Pools on GH200 (`AtlasLarge-v2` Schema)
+## 3. Ready-to-Train `datasets/v2_data/` Pools on GH200 (`SurfaceModel-v2` Schema)
 
-All pools live under `/home/ubuntu/qual-reverse-eng/datasets/v2_data/` and conform 100% to `@atlas-trainer`'s canonical #89 `.npz` schema (`ct_src` `224³`, `pts_zyx_f16`, `pts_nrm_i8`, `pts_sid_u8`, native `128³` targets, `ignore_mask`/`ignore_mask_src`, `source_tag`, `sample_weight`).
+All pools live under `/home/ubuntu/qual-reverse-eng/datasets/v2_data/` and conform 100% to `@surface-trainer`'s canonical #89 `.npz` schema (`ct_src` `224³`, `pts_zyx_f16`, `pts_nrm_i8`, `pts_sid_u8`, native `128³` targets, `ignore_mask`/`ignore_mask_src`, `source_tag`, `sample_weight`).
 
 1. **`datasets/v2_data/pherc0211_atlas_all103/`** — **`742` windows** (`218` symlinked R1 + `524` NEW; `67.6%` multi-sheet; **ALL 103 ATLAS-15k `PHerc0211` patches, zero holdout — `3.40×` more PHerc0211 ATLAS GT than R1!**).
 2. **`datasets/v2_data/atlas_twins_noholdout/`** — **`4,474` NEW windows** (`70.0%` multi-sheet, zero overlap with R1's 5,333): ALL previously held-out `PHerc0358` (`742`) & `PHerc0257` (`561`) + dense multi-sheet expansion of `PHerc0125` (`373`), `PHerc1545` (`362`), `PHerc1203` (`358`), `PHerc0813` (`355`), `PHerc0139` (`353`), `PHerc0800` (`340`), `PHerc0846A` (`300`), `PHerc0191` (`250`), `PHerc0846B` (`245`), `PHerc0814` (`235`).
@@ -84,13 +84,13 @@ All pools live under `/home/ubuntu/qual-reverse-eng/datasets/v2_data/` and confo
 
 ## 4. Recommended Sampling Recipes (`work/v2_data/data_mix_presets.py`)
 
-Generate exact `--source-dir` CLI flags for `atlas_large/train.py` or `fast_refit/micro_finetune.py`:
+Generate exact `--source-dir` CLI flags for `surface_model/train.py` or `fast_refit/micro_finetune.py`:
 ```bash
 python -m v2_data.data_mix_presets --preset v2_full --datasets-root /home/ubuntu/qual-reverse-eng/datasets
 ```
 
-- **`v2_full` (Recommended `AtlasLarge-v2` Warm-Start Mix for `@atlas-trainer` GPU Lock #8 — `15,222` windows):**
-  - `atlas_large_windows/train`: **`0.25`** (`w=1.00`, 5,333 base 26-scroll windows)
+- **`v2_full` (Recommended `SurfaceModel-v2` Warm-Start Mix for `@surface-trainer` GPU Lock #8 — `15,222` windows):**
+  - `surface_model_windows/train`: **`0.25`** (`w=1.00`, 5,333 base 26-scroll windows)
   - `v2_data/pherc0211_atlas_all103`: **`0.18`** (`w=1.00`, 742 all-103 PHerc0211 windows)
   - `v2_data/atlas_twins_noholdout`: **`0.18`** (`w=1.00`, 4,474 PHerc0358/0257 + twin/high-ink windows)
   - `v2_data/pherc0211_coh_gold`: **`0.12`** (`w=0.95`, 635 human-verified PHerc0211 windows w/ `ignore_mask`)

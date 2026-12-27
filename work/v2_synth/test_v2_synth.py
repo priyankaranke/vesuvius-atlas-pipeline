@@ -12,7 +12,7 @@ Tests:
 6. Physical CT appearance degradations (`faint_pocket`, `ct_noise`, `directional_blur`, `ring_artifact`,
    `brightness_drift`) + transverse `MicroCrackInjector` (toggleable, >=50 deg transverse angle).
 7. Numba vs NumPy reference parity (when Numba is installed).
-8. End-to-end `@atlas-trainer` #89 `apply_v2_synth_deform` + `rasterize_all_targets` +
+8. End-to-end `@surface-trainer` #89 `apply_v2_synth_deform` + `rasterize_all_targets` +
    `apply_v2_ct_appearance` integration, throughput benchmark, and visual before/after 2D PNGs!
 """
 from __future__ import annotations
@@ -32,9 +32,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 try:
-    from atlas_large.targets import MARGIN, SIDE, rasterize_all_targets
+    from surface_model.targets import MARGIN, SIDE, rasterize_all_targets
 except ImportError:
-    from work.atlas_large.targets import MARGIN, SIDE, rasterize_all_targets
+    from work.surface_model.targets import MARGIN, SIDE, rasterize_all_targets
 
 try:
     from v2_synth.deformations import (

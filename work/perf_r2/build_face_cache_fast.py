@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fast Face-Only Sparse Embedding Cache Builder (populates all 640-faces of a slab in ~3-4 min).
 
-Runs `AtlasLarge` / `AtlasMiniH` strictly on the ~30-35% of `128^3` stride-96 tiles that
+Runs `SurfaceModel` / `AtlasMiniH` strictly on the ~30-35% of `128^3` stride-96 tiles that
 canonically straddle a 640-stride cube face inside `--bbox`, writing O(16)-invariant `.femb`
 shards via `FaceEmbedCacheWriter` so `score_seams_embed --face-embed-cache` scores 95%+ of
 all cross-cube seams on CPU in <15s!
@@ -73,7 +73,7 @@ def main() -> int:
     ap.add_argument("--scan-url", required=True)
     ap.add_argument("--bbox", type=int, nargs=6, required=True)
     ap.add_argument("--out", required=True, help="Output FaceEmbedCache directory")
-    ap.add_argument("--atlas-large-checkpoint", default=None)
+    ap.add_argument("--surface-model-checkpoint", default=None)
     ap.add_argument("--head-checkpoint", default=None)
     ap.add_argument("--batch-size", type=int, default=24)
     ap.add_argument("--cube-size", type=int, default=640)
@@ -101,7 +101,7 @@ def main() -> int:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model, info = load_fused_model(
-        atlas_large_checkpoint=args.atlas_large_checkpoint,
+        surface_model_checkpoint=args.surface_model_checkpoint,
         head_checkpoint=args.head_checkpoint,
         device=device,
         compile_model=args.compile,

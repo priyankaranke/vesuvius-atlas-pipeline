@@ -69,7 +69,7 @@
   },
   {
     "label": "Baseline_v1_Standalone (top-600)",
-    "run_dir": "/home/ubuntu/qual-reverse-eng/runs/pherc0211_cal_atlas_large_v32",
+    "run_dir": "/home/ubuntu/qual-reverse-eng/runs/pherc0211_cal_surface_model_v32",
     "slab": "B",
     "slab_name": "Slab B \u2014 Hard Tight-Wrap Shattering & Inner-Bend Pocket",
     "bbox_zyx": [

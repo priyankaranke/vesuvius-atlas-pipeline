@@ -6,7 +6,7 @@ Outputs under `--out-root` (default `/home/ubuntu/qual-reverse-eng/datasets/v2_d
        Clean spatial holdout spanning 4 diverse Z strata (low ~4.6k, mid-low ~8.2k,
        mid-high ~12.0k, high ~15.4k) covering ~22 ATLAS-15k patches (~135-150 windows,
        >70% multi-sheet), chosen to have ZERO core overlap with existing R1 + twins
-       PHerc1545 windows and saved with BOTH `ct` (128^3) and full AtlasLarge-v2
+       PHerc1545 windows and saved with BOTH `ct` (128^3) and full SurfaceModel-v2
        `ct_src` (224^3) + `pts_zyx_f16`/`pts_nrm_i8`/`pts_sid_u8` schema.
        Also writes `holdout_spec.json` listing exact ExclusionBoxes + any existing
        R1/twins filenames inside the 256-vx guard band so `train.py` can exclude them!
@@ -14,10 +14,10 @@ Outputs under `--out-root` (default `/home/ubuntu/qual-reverse-eng/datasets/v2_d
        ALL remaining valid 224^3 windows across the remaining ~660+ PHerc1545 ATLAS-15k
        patches whose FULL 224^3 fetch box (`[low-48, low+176)`) has ZERO overlap with
        any `val_pherc1545` box + 256-vx spatial guard band. Symlinks non-overlapping
-       existing PHerc1545 windows from `atlas_large_windows/train` & `atlas_twins_noholdout`
+       existing PHerc1545 windows from `surface_model_windows/train` & `atlas_twins_noholdout`
        and extracts all missing windows using a fast Z-band in-memory Zarr chunk cache
        (10-15x fewer S3 requests!), atomic `.tmp.npz -> .npz` writes, and exact
-       AtlasLarge-v2 schema.
+       SurfaceModel-v2 schema.
   3. `qc_overlays/qc_pherc1545_pool_*.png`:
        5-panel CT+GT QC overlays (Raw CT, CT+GT mid-Z, CT+GT mid-Y, GT normals RGB,
        2-vx inst_id overlay) across train (low/mid/high Z) and all 4 val holdout boxes.
@@ -41,13 +41,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Ensure parent work/ or repo root is on sys.path so `atlas_large` imports cleanly both locally & on GH200
+# Ensure parent work/ or repo root is on sys.path so `surface_model` imports cleanly both locally & on GH200
 _THIS_DIR = Path(__file__).resolve().parent
 _PARENT_DIR = _THIS_DIR.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
-from atlas_large.prepare_dataset import (  # noqa: E402
+from surface_model.prepare_dataset import (  # noqa: E402
     MIN_PTS_IN_CORE,
     SRC_HALO,
     SRC_SIDE,
@@ -59,13 +59,13 @@ from atlas_large.prepare_dataset import (  # noqa: E402
     window_core_in_box,
     window_overlaps_exclusion,
 )
-from atlas_large.targets import (  # noqa: E402
+from surface_model.targets import (  # noqa: E402
     MARGIN,
     SIDE,
     merge_overlapping_sheets,
     rasterize_all_targets,
 )
-from v2_data.build_atlas_v2_pool import build_index  # noqa: E402
+from v2_data.build_surface_v2_pool import build_index  # noqa: E402
 
 # 4 diverse-Z PHerc1545 holdout boxes (scroll:z0:z1:y0:y1:x0:x1:guard):
 # Selected via exhaustive grid audit to span Z=[4.6k..15.9k], cover ~22 unique ATLAS-15k
@@ -502,7 +502,7 @@ def main() -> int:
         type=Path,
         nargs="*",
         default=[
-            Path("/home/ubuntu/qual-reverse-eng/datasets/atlas_large_windows/train"),
+            Path("/home/ubuntu/qual-reverse-eng/datasets/surface_model_windows/train"),
             Path("/home/ubuntu/qual-reverse-eng/datasets/v2_data/atlas_twins_noholdout"),
         ],
     )

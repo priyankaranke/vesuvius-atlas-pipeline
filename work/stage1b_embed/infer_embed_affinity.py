@@ -2,7 +2,7 @@
 """Batched GPU-resident 2-vx Rotation-Invariant 13-Direction Affinity Inference Engine.
 
 Tiles `128^3` L0 blocks (`stride=96` default => `64^3` 2-vx tiles with `stride=48`,
-`border_crop_2vx=2`) using `AtlasEmbed2vx` (BF16, `bs=16`), computes the 13 canonical
+`border_crop_2vx=2`) using `SurfaceEmbed2vx` (BF16, `bs=16`), computes the 13 canonical
 half-neighborhood affinities `a_k(p) = exp(-||e(p) - e(p+Δ_k)||^2 / (2*sigma^2))`
 (100% invariant to per-tile embedding rotations/translations!), and Hann-blends them
 into a resumable Zarr v2 store `affinity: uint8 (13, Z//2, Y//2, X//2)`.
@@ -30,7 +30,7 @@ if str(STAGE1_DIR) not in sys.path:
     sys.path.insert(0, str(STAGE1_DIR))
 
 from constants import AFFINITY_OFFSETS_ZYX, DEFAULT_AFFINITY_SIGMA, DEFAULT_EMBED_DIM
-from model_embed import compute_13dir_affinities, load_atlas_embed_model
+from model_embed import compute_13dir_affinities, load_surface_embed_model
 from tiling import dynamic_fetch_bounds, make_3d_blend_weight
 from zarr_io import ZarrCTReader
 
@@ -500,7 +500,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     device = torch.device(args.device)
-    model = load_atlas_embed_model(
+    model = load_surface_embed_model(
         atlas_repo=args.atlas_repo,
         dinovol_path=args.dinovol_path,
         weights_path=args.weights_path,

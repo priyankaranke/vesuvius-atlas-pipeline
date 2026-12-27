@@ -1,4 +1,4 @@
-"""Atlas-Large: Full-Backbone DINOvol ViT + Multi-Scale 3D Decoder + Joint 2-vx Sheet Embedding.
+"""Surface-Model: Full-Backbone DINOvol ViT + Multi-Scale 3D Decoder + Joint 2-vx Sheet Embedding.
 
 Outputs at full voxel resolution (1-vx) and half resolution (2-vx), 100% hook-free for torch.compile:
   band_logits : (B, 1, D, H, W)       float32 logits of the 3-vx recto surface band
@@ -7,9 +7,9 @@ Outputs at full voxel resolution (1-vx) and half resolution (2-vx), 100% hook-fr
   surface_logits (train aux only): (B, 1, D, H, W) tight 1-vx sheet-center ridge logits
 
 Fused Stage 1+1B inference contract (agreed with perf-optimizer):
-  - Checkpoint dict contains `"model_type": "atlas_large"`, `"embed_dim"`, `"config"`, `"ema_state"`.
-  - `load_atlas_large(checkpoint_path, base_checkpoint=None, dinovol_path=None, device="cuda")`
-    returns `AtlasLarge` in `.eval()` mode whose `forward_fused(ct)` (and `forward(ct)`) returns
+  - Checkpoint dict contains `"model_type": "surface_model"`, `"embed_dim"`, `"config"`, `"ema_state"`.
+  - `load_surface_model(checkpoint_path, base_checkpoint=None, dinovol_path=None, device="cuda")`
+    returns `SurfaceModel` in `.eval()` mode whose `forward_fused(ct)` (and `forward(ct)`) returns
     `(band_logits, normal_xyz, embed_2vx)`.
 """
 from __future__ import annotations
@@ -98,7 +98,7 @@ DINOVOL_BACKBONE_CFG: Dict[str, object] = {
 
 
 @dataclass
-class AtlasLargeConfig:
+class SurfaceModelConfig:
     widths: Tuple[int, int, int, int] = (256, 160, 96, 48)
     embed_dim: int = DEFAULT_EMBED_DIM
     embed_hidden: int = 128
@@ -107,7 +107,7 @@ class AtlasLargeConfig:
     use_dummy_backbone: bool = False  # True ONLY for lightweight CPU unit tests
 
     @classmethod
-    def from_dict(cls, d: Dict[str, object]) -> "AtlasLargeConfig":
+    def from_dict(cls, d: Dict[str, object]) -> "SurfaceModelConfig":
         w = d.get("widths", (256, 160, 96, 48))
         return cls(
             widths=tuple(int(v) for v in w),  # type: ignore[arg-type]
@@ -252,10 +252,10 @@ def build_sign_invariant_half_features(
     )
 
 
-class AtlasLargeDecoder(nn.Module):
+class SurfaceModelDecoder(nn.Module):
     """Wide multi-scale 3D U-Net decoder with dilated context & joint band/surface/normal/embed heads."""
 
-    def __init__(self, cfg: AtlasLargeConfig) -> None:
+    def __init__(self, cfg: SurfaceModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
         c3, c2, c1, c0 = cfg.widths
@@ -401,12 +401,12 @@ def _ensure_dinovol_on_path(dinovol_path: Optional[str] = None) -> None:
         sys.path.insert(0, resolved)
 
 
-class AtlasLarge(nn.Module):
+class SurfaceModel(nn.Module):
     """Joint DINOvol ViT + Wide Multi-Scale 3D Decoder + 2-vx Sheet-Instance Embedding model."""
 
     def __init__(
         self,
-        cfg: Optional[AtlasLargeConfig] = None,
+        cfg: Optional[SurfaceModelConfig] = None,
         *,
         base_checkpoint: Optional[str] = None,
         dinovol_path: Optional[str] = None,
@@ -414,7 +414,7 @@ class AtlasLarge(nn.Module):
         backbone_mode: str = "frozen",
     ) -> None:
         super().__init__()
-        self.cfg = cfg or AtlasLargeConfig()
+        self.cfg = cfg or SurfaceModelConfig()
         self.embed_dim = self.cfg.embed_dim
 
         if self.cfg.use_dummy_backbone:
@@ -446,7 +446,7 @@ class AtlasLarge(nn.Module):
                 except Exception:
                     pass
 
-        self.decoder = AtlasLargeDecoder(self.cfg)
+        self.decoder = SurfaceModelDecoder(self.cfg)
         self._input_channels_last_3d: bool = False
         self.set_backbone_trainable(backbone_mode)
 
@@ -483,7 +483,7 @@ class AtlasLarge(nn.Module):
             except Exception:
                 pass
 
-    def enable_channels_last_3d(self, *, include_backbone: bool = False) -> "AtlasLarge":
+    def enable_channels_last_3d(self, *, include_backbone: bool = False) -> "SurfaceModel":
         """Convert 3D conv decoder (and optionally backbone 3D stem) parameters to channels_last_3d."""
         self.decoder.to(memory_format=torch.channels_last_3d)
         if include_backbone and hasattr(self.backbone, "down_projection"):
@@ -626,7 +626,7 @@ class AtlasLarge(nn.Module):
         state = ema_state if ema_state is not None else self.state_dict()
         clean_state = {k: v.detach().float().cpu().contiguous() for k, v in state.items()}
         return {
-            "model_type": "atlas_large",
+            "model_type": "surface_model",
             "schema_version": 1,
             "embed_dim": self.cfg.embed_dim,
             "config": self.cfg.to_dict(),
@@ -647,22 +647,22 @@ class AtlasLarge(nn.Module):
         tmp.replace(path)
 
 
-def load_atlas_large(
+def load_surface_model(
     checkpoint_path: str | Path,
     base_checkpoint: Optional[str] = None,
     dinovol_path: Optional[str] = None,
     device: str | torch.device = "cuda",
-) -> AtlasLarge:
-    """Load a trained `AtlasLarge` checkpoint in `.eval()` mode for fused Stage 1+1B inference.
+) -> SurfaceModel:
+    """Load a trained `SurfaceModel` checkpoint in `.eval()` mode for fused Stage 1+1B inference.
 
     Matches the exact interface contract for `work/stage1_infer/fused_model.py`.
     """
     ckpt = torch.load(str(checkpoint_path), map_location="cpu", weights_only=False)
-    model_type = ckpt.get("model_type", "atlas_large")
-    if model_type != "atlas_large":
-        raise ValueError(f"Expected model_type='atlas_large', got {model_type!r} in {checkpoint_path}")
+    model_type = ckpt.get("model_type", "surface_model")
+    if model_type != "surface_model":
+        raise ValueError(f"Expected model_type='surface_model', got {model_type!r} in {checkpoint_path}")
 
-    cfg = AtlasLargeConfig.from_dict(ckpt.get("config", {}))
+    cfg = SurfaceModelConfig.from_dict(ckpt.get("config", {}))
     state = ckpt.get("ema_state") or ckpt.get("model_state") or ckpt.get("state_dict")
     if state is None:
         raise KeyError(f"Checkpoint {checkpoint_path} missing ema_state/model_state/state_dict")
@@ -671,7 +671,7 @@ def load_atlas_large(
     has_full_backbone = any(k.startswith("backbone.blocks.0.") for k in state.keys())
     init_base = None if (has_full_backbone or cfg.use_dummy_backbone) else base_checkpoint
 
-    model = AtlasLarge(
+    model = SurfaceModel(
         cfg,
         base_checkpoint=init_base,
         dinovol_path=dinovol_path,
@@ -680,9 +680,9 @@ def load_atlas_large(
     )
     missing, unexpected = model.load_state_dict(state, strict=has_full_backbone)
     if unexpected:
-        raise RuntimeError(f"Unexpected keys loading AtlasLarge: {unexpected[:10]}")
+        raise RuntimeError(f"Unexpected keys loading SurfaceModel: {unexpected[:10]}")
     if not has_full_backbone and any(k.startswith("decoder.") for k in missing):
-        raise RuntimeError(f"Missing decoder keys loading AtlasLarge: {missing[:10]}")
+        raise RuntimeError(f"Missing decoder keys loading SurfaceModel: {missing[:10]}")
 
     model = model.to(torch.device(device)).eval()
     model.backbone.eval()

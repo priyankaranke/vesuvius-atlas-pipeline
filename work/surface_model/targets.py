@@ -133,7 +133,7 @@ def rasterize_all_targets(
     side: int = SIDE,
     margin: int = MARGIN,
 ) -> Dict[str, np.ndarray]:
-    """Rasterize ALL Atlas-Large GT targets directly in output window `[0, side)` coordinates.
+    """Rasterize ALL Surface-Model GT targets directly in output window `[0, side)` coordinates.
 
     Args:
         ct_128:      `(side, side, side)` uint8 CT volume in `(Z, Y, X)`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scroll-Agnostic High-Throughput Stage 0 Surface Miner, Filter & Packer (AtlasLarge-v2 schema).
+"""Scroll-Agnostic High-Throughput Stage 0 Surface Miner, Filter & Packer (SurfaceModel-v2 schema).
 
 Generalizes and accelerates Stage 0 training/validation window extraction for ANY scroll:
   - Zero hardcoded scroll names, volume shapes, Z-ranges, S3 URLs, or umbilicus coordinates.
@@ -47,7 +47,7 @@ _PARENT_DIR = _THIS_DIR.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
-from atlas_large.prepare_dataset import (  # noqa: E402
+from surface_model.prepare_dataset import (  # noqa: E402
     MIN_PTS_IN_CORE,
     SRC_HALO,
     SRC_SIDE,
@@ -59,13 +59,13 @@ from atlas_large.prepare_dataset import (  # noqa: E402
     window_core_in_box,
     window_overlaps_exclusion,
 )
-from atlas_large.targets import (  # noqa: E402
+from surface_model.targets import (  # noqa: E402
     MARGIN,
     SIDE,
     merge_overlapping_sheets,
     rasterize_all_targets,
 )
-from v2_data.build_atlas_v2_pool import build_index  # noqa: E402
+from v2_data.build_surface_v2_pool import build_index  # noqa: E402
 
 # Fork-inherited read-only globals (zero IPC pickling across 56+ workers on Linux)
 _G_PATCH_CACHE: Dict[Tuple[int, int], np.ndarray] = {}
@@ -351,7 +351,7 @@ def _worker_process_batch(payload):
         src_zyx = np.array([lz - SRC_HALO, ly - SRC_HALO, lx - SRC_HALO], dtype=np.int64)
         ct_src = _assemble_box_from_shm(arena, slot_map, chunk_shape, src_zyx, SRC_SIDE)
 
-        # 4) Rasterize all AtlasLarge targets
+        # 4) Rasterize all SurfaceModel targets
         targs = rasterize_all_targets(ct_128, pts_core_zyx, all_nrm_xyz, all_sid)
         k_sheets = int(targs["inst_id"][(targs["inst_id"] > 0) & (targs["inst_id"] < 255)].max(initial=0))
 

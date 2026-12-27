@@ -1,4 +1,4 @@
-# Vesuvius Atlas Pipeline
+# Vesuvius Surface Pipeline
 
 End-to-end, scroll-agnostic CT segmentation, continuous surface reconstruction, **100% Studio Ink inference**, **Text Clarity ranking**, and interactive 2D/3D web dashboards (`:8911` & `:8910`) for Herculaneum papyrus scrolls — engineered for **1× NVIDIA GH200** and **2× NVIDIA GH200** (over 50 Gbps private VPC).
 
@@ -15,8 +15,8 @@ CT Zarr URL (HTTP/S3 or local)
   │              Auto-detect (D,H,W), voxel_um, tight papyrus bbox, umbilicus centerline
   │              in <1s via multiscale pyramid + auto-discover ATLAS-15k / seed surfaces
   │
-  ├─► Stage 1   [work/atlas_large/train.py]  (optional warm-start finetune)
-  │              Warm-start AtlasLarge (78.7M, Conv3d + ViT + 2-vx joint embedding head)
+  ├─► Stage 1   [work/surface_model/train.py]  (optional warm-start finetune)
+  │              Warm-start SurfaceModel (78.7M, Conv3d + ViT + 2-vx joint embedding head)
   │
   ├─► Stage 1+B [work/stage1_infer/infer_fused.py || work/perf_r2/slab_streamer.py]
   │              Fused Stage 1+1B inference overlapped with streaming fragment extraction
@@ -63,7 +63,7 @@ python work/pipeline/run_scroll_e2e.py \
   --ct-url <S3_OR_LOCAL_ZARR_URL> \
   --single-gpu \
   --mode fast \
-  --base-checkpoint ./runs/atlas_large_v2/atlas_large_v2_ema.pt \
+  --base-checkpoint ./runs/surface_model_v2/surface_model_v2_ema.pt \
   --studio-checkpoint /path/to/studio/model.safetensors \
   --fli-repo /path/to/first-letters-inference-optimized \
   --archive
@@ -76,7 +76,7 @@ python work/pipeline/run_scroll_e2e.py \
   --ct-url <S3_OR_LOCAL_ZARR_URL> \
   --hosts <HOST_A_PRIVATE_IP>,<HOST_B_PRIVATE_IP> \
   --mode fast \
-  --base-checkpoint ./runs/atlas_large_v2/atlas_large_v2_ema.pt \
+  --base-checkpoint ./runs/surface_model_v2/surface_model_v2_ema.pt \
   --studio-checkpoint /path/to/studio/model.safetensors \
   --fli-repo /path/to/first-letters-inference-optimized \
   --archive --offload-intermediates
@@ -101,7 +101,7 @@ python work/dashboard/dashboard_server.py \
 | Directory | Purpose |
 |---|---|
 | `work/pipeline/` | Hardware auto-detection & portable fallbacks (`hw_profile.py`), scroll-agnostic geometry auto-detection (`scroll_config.py`), unified 1×/2× GH200 E2E runner (`run_scroll_e2e.py`), Stage 5 archiver/rehydrator (`archive_scroll.py`) |
-| `work/atlas_large/` | `AtlasLarge` 3D architecture, targets, losses, dataset prep, and warm-start trainer |
+| `work/surface_model/` | `SurfaceModel` 3D architecture, targets, losses, dataset prep, and warm-start trainer |
 | `work/stage1_infer/` | Fused Stage 1+1B tiled inference (`infer_fused.py`, `fused_model.py`, `tiling.py`, `face_embed_cache.py`) |
 | `work/perf_r2/` | Streaming slab fragment extractor (`slab_streamer.py`, `aff_boost=2.0`, `--micro-crack-bridge`) |
 | `work/stage1b_embed/` | Seam embedding oracle (`score_seams_embed.py`) |

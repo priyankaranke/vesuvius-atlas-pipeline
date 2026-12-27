@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for work/v2_data harvesting, ignore_mask safety, and AtlasLarge-v2 schema parity."""
+"""Unit tests for work/v2_data harvesting, ignore_mask safety, and SurfaceModel-v2 schema parity."""
 from __future__ import annotations
 
 import tempfile
@@ -67,7 +67,7 @@ def test_ignore_mask_protects_labeled_and_masks_unlabeled_wraps():
 
 
 def test_rasterize_external_one_schema_and_dataset_compat():
-    from atlas_large.train import AtlasLargeDataset
+    from surface_model.train import SurfaceModelDataset
 
     ct = np.full((224, 224, 224), 20, dtype=np.uint8)
     band = np.zeros((224, 224, 224), dtype=np.uint8)
@@ -137,11 +137,11 @@ def test_rasterize_external_one_schema_and_dataset_compat():
             assert float(d["ignore_mask"][:, :, 50].mean()) == 0.0
             assert int((d["code"][:, :, 50] > 0).sum()) > 500
 
-        # Verify AtlasLargeDataset loads it cleanly (both eval & augment mode!)
-        ds_eval = AtlasLargeDataset([out_npz], augment=False)
+        # Verify SurfaceModelDataset loads it cleanly (both eval & augment mode!)
+        ds_eval = SurfaceModelDataset([out_npz], augment=False)
         item = ds_eval[0]
         assert item[0].shape == (128, 128, 128)
-        ds_aug = AtlasLargeDataset([out_npz], augment=True, p_compress=0.5)
+        ds_aug = SurfaceModelDataset([out_npz], augment=True, p_compress=0.5)
         item_a = ds_aug[0]
         assert item_a[0].shape == (128, 128, 128)
 

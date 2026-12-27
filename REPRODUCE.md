@@ -1,6 +1,6 @@
 # Turnkey Reproduction Guide (`REPRODUCE.md`)
 
-Complete, self-contained instructions so any fresh engineer or autonomous agent pointed strictly at `https://github.com/priyankaranke/vesuvius-atlas-pipeline` and a new scroll CT Zarr URL can reproduce the entire pipeline end-to-end on **1× GH200** or **2× GH200** without tribal knowledge.
+Complete, self-contained instructions so any fresh engineer or autonomous agent pointed strictly at `https://github.com/priyankaranke/vesuvius-surface-pipeline` and a new scroll CT Zarr URL can reproduce the entire pipeline end-to-end on **1× GH200** or **2× GH200** without tribal knowledge.
 
 ---
 
@@ -13,8 +13,8 @@ Complete, self-contained instructions so any fresh engineer or autonomous agent 
 ### Install Dependencies (Ubuntu 22.04/24.04, CUDA 12.8+)
 ```bash
 sudo apt-get update && sudo apt-get install -y build-essential g++ zstd rsync tmux git
-git clone https://github.com/priyankaranke/vesuvius-atlas-pipeline.git
-cd vesuvius-atlas-pipeline
+git clone https://github.com/priyankaranke/vesuvius-surface-pipeline.git
+cd vesuvius-surface-pipeline
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -59,7 +59,7 @@ python work/dashboard/test_dashboard.py -v
 
 | Asset | Path Flag | Description |
 |---|---|---|
-| **`AtlasLarge` v2 EMA checkpoint** | `--base-checkpoint` | Pretrained multi-scroll 3D surface + normal + 2-vx embedding model ([`paranke/vesuvius-atlas-large-v2`](https://huggingface.co/paranke/vesuvius-atlas-large-v2), `atlas_large_v2_ema.pt`, ~334 MB): `hf download paranke/vesuvius-atlas-large-v2 atlas_large_v2_ema.pt --local-dir ./runs/atlas_large_v2`. |
+| **`SurfaceModel` v2 EMA checkpoint** | `--base-checkpoint` | Pretrained multi-scroll 3D surface + normal + 2-vx embedding model ([`paranke/vesuvius-surface-model-v2`](https://huggingface.co/paranke/vesuvius-surface-model-v2), `surface_model_v2_ema.pt`, ~334 MB): `hf download paranke/vesuvius-surface-model-v2 surface_model_v2_ema.pt --local-dir ./runs/surface_model_v2`. |
 | **Studio Ink checkpoint** | `--studio-checkpoint` | `first_letters_inference` Studio Ink weights (`model.safetensors`). |
 | **`first-letters-inference` repo** | `--fli-repo` | Local checkout of `first-letters-inference-optimized` used by `fast_studio.py`. |
 | **Optional GT / seed surfaces** | `--datasets-root`, `--seed-dir` | `ATLAS-15k-meta` parquet metadata or `.tifxyz`/`.obj` seed surfaces if running Stage 0 mining + Stage 1 warm-start finetune. |
@@ -127,7 +127,7 @@ python work/pipeline/run_scroll_e2e.py \
   --ct-url <S3_OR_LOCAL_ZARR_URL> \
   --single-gpu \
   --mode fast \
-  --base-checkpoint ./runs/atlas_large_v2/atlas_large_v2_ema.pt \
+  --base-checkpoint ./runs/surface_model_v2/surface_model_v2_ema.pt \
   --studio-checkpoint ~/studio-scratch-export-check-20261028/published/model.safetensors \
   --fli-repo ~/first-letters-inference-optimized \
   --runs-root ./runs \
@@ -141,7 +141,7 @@ python work/pipeline/run_scroll_e2e.py \
   --ct-url <S3_OR_LOCAL_ZARR_URL> \
   --hosts <HOST_A_VPC>,<HOST_B_VPC> \
   --mode fast \
-  --base-checkpoint ./runs/atlas_large_v2/atlas_large_v2_ema.pt \
+  --base-checkpoint ./runs/surface_model_v2/surface_model_v2_ema.pt \
   --studio-checkpoint ~/studio-scratch-export-check-20261028/published/model.safetensors \
   --fli-repo ~/first-letters-inference-optimized \
   --runs-root ./runs \

@@ -9,7 +9,7 @@ exec /home/ubuntu/qual-reverse-eng/.venv/bin/python \
   --run-id pherc1545_v2 \
   --summary-name pherc1545_v2_summary.json \
   --bbox 0 20960 0 7506 0 7506 \
-  --checkpoint /home/ubuntu/qual-reverse-eng/runs/atlas_large_v2_1545/atlas_large_v2_1545_ema.pt \
+  --checkpoint /home/ubuntu/qual-reverse-eng/runs/surface_model_v2_1545/surface_model_v2_1545_ema.pt \
   --infer-batch-size 24 \
   --compile-mode max-autotune-no-cudagraphs \
   --tta mirror_x \

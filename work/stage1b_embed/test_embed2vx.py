@@ -23,7 +23,7 @@ from torch import nn
 
 from constants import AFFINITY_OFFSETS_ZYX, IGNORE_INST_ID
 from model_embed import (
-    AtlasEmbed2vx,
+    SurfaceEmbed2vx,
     build_sign_invariant_half_features,
     compute_13dir_affinities,
     discriminative_loss,
@@ -59,7 +59,7 @@ class TestStage1BEmbed(unittest.TestCase):
         with torch.no_grad():
             b_ref, n_ref = base(ct)
 
-        model = AtlasEmbed2vx(base, embed_dim=16, hidden_ch=32, hook_in_ch=56)
+        model = SurfaceEmbed2vx(base, embed_dim=16, hidden_ch=32, hook_in_ch=56)
         model.train()
         self.assertFalse(model.base.training)
         self.assertTrue(all(not p.requires_grad for p in model.base.parameters()))

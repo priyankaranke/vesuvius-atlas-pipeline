@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Programmatic PHerc0211-matched data-mix presets & CLI flag generator for AtlasLarge-v2 and fast_refit.
+"""Programmatic PHerc0211-matched data-mix presets & CLI flag generator for SurfaceModel-v2 and fast_refit.
 
 Usage:
   python -m v2_data.data_mix_presets --preset v2_full --datasets-root /home/ubuntu/qual-reverse-eng/datasets
@@ -16,9 +16,9 @@ from typing import Dict, List, Tuple
 
 # Each entry: (rel_path_under_datasets_root, prob, sample_weight, tag)
 PRESETS: Dict[str, List[Tuple[str, float, float, str]]] = {
-    # Recommended primary AtlasLarge-v2 mix (combines all GT + @bootstrap-miner-2's filtered PHerc0211)
+    # Recommended primary SurfaceModel-v2 mix (combines all GT + @bootstrap-miner-2's filtered PHerc0211)
     "v2_full": [
-        ("atlas_large_windows/train", 0.25, 1.00, "atlas15k_r1_base"),
+        ("surface_model_windows/train", 0.25, 1.00, "atlas15k_r1_base"),
         ("v2_data/pherc0211_atlas_all103", 0.18, 1.00, "atlas15k_211_all103"),
         ("v2_data/atlas_twins_noholdout", 0.18, 1.00, "atlas15k_twins_noholdout"),
         ("v2_data/pherc0211_coh_gold", 0.12, 0.95, "coh_gold_211"),
@@ -28,7 +28,7 @@ PRESETS: Dict[str, List[Tuple[str, float, float, str]]] = {
     ],
     # Pure GT-only ablation (ZERO self-training / bootstrap — great for ablating bootstrap lift!)
     "v2_gt_only": [
-        ("atlas_large_windows/train", 0.30, 1.00, "atlas15k_r1_base"),
+        ("surface_model_windows/train", 0.30, 1.00, "atlas15k_r1_base"),
         ("v2_data/pherc0211_atlas_all103", 0.24, 1.00, "atlas15k_211_all103"),
         ("v2_data/atlas_twins_noholdout", 0.22, 1.00, "atlas15k_twins_noholdout"),
         ("v2_data/pherc0211_coh_gold", 0.16, 0.95, "coh_gold_211"),
@@ -41,12 +41,12 @@ PRESETS: Dict[str, List[Tuple[str, float, float, str]]] = {
         ("v2_data/pherc0211_coh_gold", 0.20, 0.95, "coh_gold_211"),
         ("v2_data/s3_high_ink_bundles", 0.15, 0.90, "s3_high_ink"),
     ],
-    # AtlasLarge-v2-1545 clean GT-only mix (heavy PHerc1545 ATLAS-15k GT + multi-scroll anchor; NO 211 bootstrap!)
-    # Pair with `--exclude-val-dir <datasets_root>/v2_data/val_pherc1545 --exclude-val-guard 256` in atlas_large.train
-    # to guarantee zero spatial leakage from atlas_large_windows/train and v2_data/atlas_twins_noholdout.
+    # SurfaceModel-v2-1545 clean GT-only mix (heavy PHerc1545 ATLAS-15k GT + multi-scroll anchor; NO 211 bootstrap!)
+    # Pair with `--exclude-val-dir <datasets_root>/v2_data/val_pherc1545 --exclude-val-guard 256` in surface_model.train
+    # to guarantee zero spatial leakage from surface_model_windows/train and v2_data/atlas_twins_noholdout.
     "v2_1545": [
         ("v2_data/pherc1545_atlas_all685", 0.40, 1.00, "atlas15k_1545_all685"),
-        ("atlas_large_windows/train", 0.18, 1.00, "atlas15k_r1_base"),
+        ("surface_model_windows/train", 0.18, 1.00, "atlas15k_r1_base"),
         ("v2_data/atlas_twins_noholdout", 0.18, 1.00, "atlas15k_twins_noholdout"),
         ("v2_data/s3_high_ink_bundles", 0.10, 0.95, "s3_high_ink"),
         ("v2_data/pherc0211_atlas_all103", 0.08, 1.00, "atlas15k_211_all103"),

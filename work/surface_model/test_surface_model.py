@@ -1,4 +1,4 @@
-"""Comprehensive unit tests for Phase 3A `work/atlas_large/`.
+"""Comprehensive unit tests for Phase 3A `work/surface_model/`.
 
 Covers:
 1. Strict zero-leakage holdout verification (scroll-level + calibration slab bbox + guard band +
@@ -9,8 +9,8 @@ Covers:
    - Exact covariant normal transformation (`n' = normalize(J^{-T} n)`) vs numerical warped-quad normal.
    - End-to-end GT preservation: compressed adjacent sheets trigger `code=2` & `adj_pairs` accurately.
 3. 3D geometric augmentation normal equivariance across ALL 8 flip combinations & ALL 4 XY rotations.
-4. `AtlasLarge` forward/backward + LLRD param groups + gradient flow from 2-vx embed loss to backbone +
-   checkpoint round-trip + `load_atlas_large` / `forward_fused` contract parity!
+4. `SurfaceModel` forward/backward + LLRD param groups + gradient flow from 2-vx embed loss to backbone +
+   checkpoint round-trip + `load_surface_model` / `forward_fused` contract parity!
 """
 from __future__ import annotations
 
@@ -22,42 +22,42 @@ import numpy as np
 import torch
 
 try:
-    from atlas_large.compression import SheetCompaction
-    from atlas_large.losses import ValidationAccumulator, atlas_large_loss
-    from atlas_large.model import AtlasLarge, AtlasLargeConfig, compute_13dir_affinities, load_atlas_large
-    from atlas_large.prepare_dataset import (
+    from surface_model.compression import SheetCompaction
+    from surface_model.losses import ValidationAccumulator, surface_model_loss
+    from surface_model.model import SurfaceModel, SurfaceModelConfig, compute_13dir_affinities, load_surface_model
+    from surface_model.prepare_dataset import (
         DEFAULT_EXCLUDE_BBOXES,
         DEFAULT_VAL_BBOXES,
         ExclusionBox,
         assert_zero_leakage,
         window_overlaps_exclusion,
     )
-    from atlas_large.targets import apply_3d_geometric_augment, rasterize_all_targets
-    from atlas_large.train import (
-        AtlasLargeDataset,
+    from surface_model.targets import apply_3d_geometric_augment, rasterize_all_targets
+    from surface_model.train import (
+        SurfaceModelDataset,
         WeightedMultiSourceDataset,
         build_exclusions_from_val_dirs,
-        collate_atlas,
+        collate_surface,
         filter_paths_against_exclusions,
         verify_zero_leakage_against_exclusions,
     )
 except ImportError:
-    from work.atlas_large.compression import SheetCompaction
-    from work.atlas_large.losses import ValidationAccumulator, atlas_large_loss
-    from work.atlas_large.model import AtlasLarge, AtlasLargeConfig, compute_13dir_affinities, load_atlas_large
-    from work.atlas_large.prepare_dataset import (
+    from work.surface_model.compression import SheetCompaction
+    from work.surface_model.losses import ValidationAccumulator, surface_model_loss
+    from work.surface_model.model import SurfaceModel, SurfaceModelConfig, compute_13dir_affinities, load_surface_model
+    from work.surface_model.prepare_dataset import (
         DEFAULT_EXCLUDE_BBOXES,
         DEFAULT_VAL_BBOXES,
         ExclusionBox,
         assert_zero_leakage,
         window_overlaps_exclusion,
     )
-    from work.atlas_large.targets import apply_3d_geometric_augment, rasterize_all_targets
-    from work.atlas_large.train import (
-        AtlasLargeDataset,
+    from work.surface_model.targets import apply_3d_geometric_augment, rasterize_all_targets
+    from work.surface_model.train import (
+        SurfaceModelDataset,
         WeightedMultiSourceDataset,
         build_exclusions_from_val_dirs,
-        collate_atlas,
+        collate_surface,
         filter_paths_against_exclusions,
         verify_zero_leakage_against_exclusions,
     )
@@ -229,8 +229,8 @@ def test_3d_rotation_and_flip_normal_equivariance():
 
 def test_model_forward_backward_llrd_and_fused_contract():
     torch.manual_seed(0)
-    cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
-    model = AtlasLarge(cfg, backbone_mode="all")
+    cfg = SurfaceModelConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
+    model = SurfaceModel(cfg, backbone_mode="all")
     model.train()
 
     # Check LLRD param groups strictly decrease from decoder -> blocks.9 -> blocks.0 -> down_projection
@@ -258,7 +258,7 @@ def test_model_forward_backward_llrd_and_fused_contract():
     assert out["normal"].shape == (b, 3, side, side, side)
     assert out["embed"].shape == (b, 16, side // 2, side // 2, side // 2)
 
-    loss, stats = atlas_large_loss(
+    loss, stats = surface_model_loss(
         out,
         target_u8=target,
         surface_u8=surface,
@@ -278,7 +278,7 @@ def test_model_forward_backward_llrd_and_fused_contract():
     # Verify pure embed loss ALSO flows gradients into backbone (joint training property!)
     model.zero_grad()
     out2 = model.forward_train(ct)
-    loss_emb_only, _ = atlas_large_loss(
+    loss_emb_only, _ = surface_model_loss(
         out2,
         target_u8=target,
         surface_u8=surface,
@@ -293,7 +293,7 @@ def test_model_forward_backward_llrd_and_fused_contract():
         "2-vx embedding gradients did NOT reach the ViT backbone!"
     )
 
-    # Checkpoint save + load_atlas_large fused contract parity test
+    # Checkpoint save + load_surface_model fused contract parity test
     model.eval()
     with torch.inference_mode():
         b_ref, n_ref, e_ref = model.forward_fused(ct)
@@ -302,9 +302,9 @@ def test_model_forward_backward_llrd_and_fused_contract():
         assert float(aff_ref.min()) >= 0.0 and float(aff_ref.max()) <= 1.0
 
     with tempfile.TemporaryDirectory() as td:
-        ckpt_p = Path(td) / "atlas_large_test.pt"
+        ckpt_p = Path(td) / "surface_model_test.pt"
         model.save_checkpoint(ckpt_p, meta={"test": True})
-        loaded = load_atlas_large(ckpt_p, device="cpu")
+        loaded = load_surface_model(ckpt_p, device="cpu")
         with torch.inference_mode():
             b2, n2, e2 = loaded.forward_fused(ct)
             b3, n3, e3 = loaded(ct)
@@ -325,9 +325,9 @@ def test_model_forward_backward_llrd_and_fused_contract():
 def test_ignore_mask_zero_gradient_leakage():
     """Verify arbitrary labels inside ignore_mask==1 produce EXACTLY zero loss & gradient change."""
     torch.manual_seed(7)
-    cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
-    m_a = AtlasLarge(cfg, backbone_mode="all")
-    m_b = AtlasLarge(cfg, backbone_mode="all")
+    cfg = SurfaceModelConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
+    m_a = SurfaceModel(cfg, backbone_mode="all")
+    m_b = SurfaceModel(cfg, backbone_mode="all")
     m_b.load_state_dict(m_a.state_dict())
 
     b, side = 2, 32
@@ -365,14 +365,14 @@ def test_ignore_mask_zero_gradient_leakage():
     sw = torch.tensor([1.0, 0.7], dtype=torch.float32)
 
     out_a = m_a.forward_train(ct)
-    loss_a, stats_a = atlas_large_loss(
+    loss_a, stats_a = surface_model_loss(
         out_a, target_u8=target_a, surface_u8=surface_a, code_u8=code_a, normal_i8=normal_a,
         curv_u8=curv_a, inst_id_u8=inst_a, adj_pairs_batch=adjs, ignore_mask_u8=ign, sample_weights=sw,
     )
     loss_a.backward()
 
     out_b = m_b.forward_train(ct)
-    loss_b, stats_b = atlas_large_loss(
+    loss_b, stats_b = surface_model_loss(
         out_b, target_u8=target_b, surface_u8=surface_b, code_u8=code_b, normal_i8=normal_b,
         curv_u8=curv_b, inst_id_u8=inst_b, adj_pairs_batch=adjs, ignore_mask_u8=ign, sample_weights=sw,
     )
@@ -452,19 +452,19 @@ def test_v2_multi_source_synth_hook_and_warmstart():
             scroll=np.array("PHerc0211"), sample_weight=np.float32(0.7), **targs,
         )
 
-        ds1 = AtlasLargeDataset(list(d_gt.glob("*.npz")), augment=True, p_compress=0.0, default_sample_weight=1.0, synth_augment_fn=dummy_synth_fn, p_synth=1.0)
-        ds2 = AtlasLargeDataset(list(d_boot.glob("*.npz")), augment=True, p_compress=0.0, default_sample_weight=0.7, synth_augment_fn=dummy_synth_fn, p_synth=1.0)
+        ds1 = SurfaceModelDataset(list(d_gt.glob("*.npz")), augment=True, p_compress=0.0, default_sample_weight=1.0, synth_augment_fn=dummy_synth_fn, p_synth=1.0)
+        ds2 = SurfaceModelDataset(list(d_boot.glob("*.npz")), augment=True, p_compress=0.0, default_sample_weight=0.7, synth_augment_fn=dummy_synth_fn, p_synth=1.0)
         multi = WeightedMultiSourceDataset([ds1, ds2], [0.5, 0.5], epoch_length=4)
-        batch = collate_atlas([multi[0], multi[1]])
+        batch = collate_surface([multi[0], multi[1]])
         assert len(batch) == 11 and batch[9].shape == (2, 128, 128, 128) and batch[10].shape == (2,)
         assert called["count"] == 2
 
         # Warm-start + upper6 + enable_grad_checkpointing + enable_channels_last_3d check
-        cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
-        m = AtlasLarge(cfg, backbone_mode="upper6")
+        cfg = SurfaceModelConfig(widths=(32, 24, 16, 16), embed_dim=16, embed_hidden=24, use_dummy_backbone=True)
+        m = SurfaceModel(cfg, backbone_mode="upper6")
         ckpt_p = td_p / "r1_ema.pt"
         m.save_checkpoint(ckpt_p)
-        m2 = load_atlas_large(ckpt_p, device="cpu")
+        m2 = load_surface_model(ckpt_p, device="cpu")
         m2.enable_grad_checkpointing(True)
         m2.set_backbone_trainable("upper6")
         m2.enable_channels_last_3d()
@@ -522,13 +522,13 @@ def test_exclude_val_dir_filter_and_v2_1545_preset():
 
 def test_bf16_master_adamw_foreach_ema_and_97split_parity():
     try:
-        from atlas_large.train import BF16MasterAdamW, _foreach_ema_update
+        from surface_model.train import BF16MasterAdamW, _foreach_ema_update
     except ImportError:
-        from work.atlas_large.train import BF16MasterAdamW, _foreach_ema_update
+        from work.surface_model.train import BF16MasterAdamW, _foreach_ema_update
 
     torch.manual_seed(0)
-    cfg = AtlasLargeConfig(widths=(32, 24, 16, 16), embed_dim=8, embed_hidden=16, use_dummy_backbone=True)
-    m = AtlasLarge(cfg, backbone_mode="all").eval()
+    cfg = SurfaceModelConfig(widths=(32, 24, 16, 16), embed_dim=8, embed_hidden=16, use_dummy_backbone=True)
+    m = SurfaceModel(cfg, backbone_mode="all").eval()
     ct = torch.randint(0, 255, (2, 32, 32, 32), dtype=torch.uint8)
     # Direct ResBlock3d 97=96+1 algebraic split parity (< 1e-5) + full model parity
     xb = torch.randn(1, 2 * cfg.widths[3] + 1, 16, 16, 16)
@@ -545,7 +545,7 @@ def test_bf16_master_adamw_foreach_ema_and_97split_parity():
     m.decoder.block0a.split_in_channels = 2 * cfg.widths[3]
 
     # Verify BF16MasterAdamW + _foreach_ema_update on CPU BF16 dummy model
-    m_bf16 = AtlasLarge(cfg, backbone_mode="all").to(dtype=torch.bfloat16)
+    m_bf16 = SurfaceModel(cfg, backbone_mode="all").to(dtype=torch.bfloat16)
     m_bf16.set_backbone_trainable("all")
     ema = {k: v.detach().float().clone() if v.is_floating_point() else v.detach().clone() for k, v in m_bf16.state_dict().items()}
     pg = m_bf16.build_param_groups(lr_decoder=1e-3, lr_backbone=1e-4)
@@ -563,9 +563,9 @@ def test_bf16_master_adamw_foreach_ema_and_97split_parity():
 
     # Verify hardware auto-detection profile & portable fallback
     try:
-        from atlas_large.train import detect_hardware_profile
+        from surface_model.train import detect_hardware_profile
     except ImportError:
-        from work.atlas_large.train import detect_hardware_profile
+        from work.surface_model.train import detect_hardware_profile
     p_cpu = detect_hardware_profile(torch.device("cpu"), requested="auto")
     assert p_cpu["tier"] == "portable" and not p_cpu["recommend_bf16_master"]
     p_gh = detect_hardware_profile(torch.device("cpu"), requested="gh200")
@@ -575,9 +575,9 @@ def test_bf16_master_adamw_foreach_ema_and_97split_parity():
 
     # Verify hopper_train_kernels portable fallback on CPU (and Triton SM90 parity when on Hopper GPU)
     try:
-        from atlas_large.hopper_train_kernels import enable_hopper_ndhwc_decoder, triton_group_norm_silu
+        from surface_model.hopper_train_kernels import enable_hopper_ndhwc_decoder, triton_group_norm_silu
     except ImportError:
-        from work.atlas_large.hopper_train_kernels import enable_hopper_ndhwc_decoder, triton_group_norm_silu
+        from work.surface_model.hopper_train_kernels import enable_hopper_ndhwc_decoder, triton_group_norm_silu
     gn_cpu = torch.nn.GroupNorm(4, 16)
     xc = torch.randn(1, 16, 8, 8, 8, requires_grad=True)
     skc = torch.randn(1, 16, 8, 8, 8, requires_grad=True)
@@ -608,4 +608,4 @@ if __name__ == "__main__":
     print("[PASS] test_exclude_val_dir_filter_and_v2_1545_preset")
     test_bf16_master_adamw_foreach_ema_and_97split_parity()
     print("[PASS] test_bf16_master_adamw_foreach_ema_and_97split_parity")
-    print("ALL ATLAS-LARGE V2 UNIT TESTS PASSED (9/9)!")
+    print("ALL SURFACE-MODEL V2 UNIT TESTS PASSED (9/9)!")

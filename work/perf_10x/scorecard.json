@@ -84,15 +84,15 @@
       "total_e2e_min": 540.554,
       "total_e2e_hr": 9.009
     },
-    "training_atlas_large": {
-      "atlas_large_v2_2500steps": {
+    "training_surface_model": {
+      "surface_model_v2_2500steps": {
         "host": "host_a",
         "steps": 2500,
         "sec_per_step": 3.34,
         "wall_min": 141.3,
         "peak_vram_gb": 75.8
       },
-      "atlas_large_v2_1545_1500steps": {
+      "surface_model_v2_1545_1500steps": {
         "host": "host_b",
         "steps": 1500,
         "sec_per_step": 3.44,
@@ -238,7 +238,7 @@
       "commit": "7da68be",
       "stage": "stage1_plus_1b_milestone1",
       "owner": "stage1-kernel-eng + cluster-orchestrator",
-      "description": "HopperFastAtlasLarge lossless BF16 NDHWC Triton decoder + 64-ch WGMMA padding (97->128, 48->64), 12.2x Triton 13-dir aff, hw=32 async FaceEmbedCache (98.56% CPU hit), /dev/shm RAM-stream GC, 5.66x bit-exact H3 micro_crack_bridge, Dual-GH200 Z-sharding + pipeline wiring",
+      "description": "HopperFastSurfaceModel lossless BF16 NDHWC Triton decoder + 64-ch WGMMA padding (97->128, 48->64), 12.2x Triton 13-dir aff, hw=32 async FaceEmbedCache (98.56% CPU hit), /dev/shm RAM-stream GC, 5.66x bit-exact H3 micro_crack_bridge, Dual-GH200 Z-sharding + pipeline wiring",
       "verified_stage_speedup": "1.95-2.35x 1x GH200 (44.68 avg / 51.1 dense blk/s vs 21.81 live 1545); ~3.90x Dual-GH200 Z-sharded (277m -> ~71m on 1545, 523m -> ~134m on 0211); VRAM 51.2G -> 43.96G",
       "parity_gate": "PASS Locked Slab A (cov_band 92.59% vs 92.56% [+0.032%], ink_top50 5033.6 vs 4963.4 mm2 [+1.415%], tifxyz 100%, top1 10.47 vs 10.48 cm2; 26/26 unit tests + 13/13 repo gate PASS)",
       "e2e_impact_sec": -12359.3
@@ -295,7 +295,7 @@
     }
   ],
   "profiler_traces": {
-    "stage1_atlas_large_bs24": {
+    "stage1_surface_model_bs24": {
       "compiled_baseline_fp32w_amp_bf16": {
         "ms_per_batch": 792.96,
         "blk_per_sec": 30.27,
@@ -350,7 +350,7 @@
         }
       }
     },
-    "atlas_large_training_bs6_accum2": {
+    "surface_model_training_bs6_accum2": {
       "total_step_ms": 3267.9,
       "peak_vram_gb": 80.77,
       "forward_ms": 1232.1,

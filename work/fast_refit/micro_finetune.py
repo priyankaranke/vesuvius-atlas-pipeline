@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Sub-90-Second Warm-Start Micro-Finetuner for Targeted Z-Band Refits (Workstream B).
 
-Warm-starts from `atlas_large_r1_ema.pt` (or `AtlasLarge-v2`) and adapts the model
+Warm-starts from `surface_model_r1_ema.pt` (or `SurfaceModel-v2`) and adapts the model
 to a targeted set of Z-band / failure-region patches in ~45-90 seconds on GH200
 while mixing in `ATLAS-15k` anchor patches (default 50/50 replay) to prevent
 catastrophic forgetting.
 
 Two ultra-fast modes (both output a 100% standard `fused_model.py`-compatible
-`atlas_large` `.pt` checkpoint with ZERO runtime overhead!):
+`surface_model` `.pt` checkpoint with ZERO runtime overhead!):
 
   Mode A (`--mode upper4`):
-    - Unfreezes `AtlasLargeDecoder` + Top-4 ViT blocks (`blocks[6:10]` + `norm`)
+    - Unfreezes `SurfaceModelDecoder` + Top-4 ViT blocks (`blocks[6:10]` + `norm`)
       + Joint 2-vx Embed Head; freezes stem & bottom-6 ViT blocks.
     - Uses BF16 autocast + `channels_last_3d` decoder + optional `torch.compile`
       (`emulate_precision_casts=True`, persistent Inductor cache) + RAM-resident
@@ -20,13 +20,13 @@ Two ultra-fast modes (both output a 100% standard `fused_model.py`-compatible
   Mode B (`--mode lora`):
     - Freezes ALL DINOvol backbone base weights, injects rank-r LoRA (`r=16, alpha=32`)
       into ALL 10 ViT blocks (`qkv`/`proj`/`w12`/`w3`/`fc1`/`fc2`), and keeps
-      `AtlasLargeDecoder` + Joint Embed Head unfrozen.
+      `SurfaceModelDecoder` + Joint Embed Head unfrozen.
     - Even lower VRAM (fits `bs=16-24` comfortably without backbone grad checkpointing!).
     - On save, algebraically folds `W_merged = W + (alpha/r) * B @ A` back into
       standard `nn.Linear` weights so the exported checkpoint has exact vanilla
-      `AtlasLarge` keys and ZERO inference overhead!
+      `SurfaceModel` keys and ZERO inference overhead!
 
-Full AtlasLarge-v2 `.npz` contract compatibility:
+Full SurfaceModel-v2 `.npz` contract compatibility:
   - Supports both `ct` (`128^3`) and `ct_src` (`224^3`, center-cropped or warped).
   - Supports optional `ignore_mask` (`u8 128^3`, `1=ignore unlabeled wrap`) masked
     strictly across band BCE, Dice, surface, normal, and 2-vx discriminative embed!
@@ -53,16 +53,16 @@ from torch.nn import functional as F
 
 _THIS_DIR = Path(__file__).resolve().parent
 _WORK_ROOT = _THIS_DIR.parent
-for _p in (str(_WORK_ROOT), str(_WORK_ROOT / "atlas_large")):
+for _p in (str(_WORK_ROOT), str(_WORK_ROOT / "surface_model")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from atlas_large.losses import ValidationAccumulator, discriminative_loss  # noqa: E402
-from atlas_large.model import (  # noqa: E402
+from surface_model.losses import ValidationAccumulator, discriminative_loss  # noqa: E402
+from surface_model.model import (  # noqa: E402
     IGNORE_INST_ID,
-    AtlasLarge,
-    AtlasLargeConfig,
-    load_atlas_large,
+    SurfaceModel,
+    SurfaceModelConfig,
+    load_surface_model,
     standardise,
 )
 
@@ -145,7 +145,7 @@ class LoRALinear(nn.Module):
 
 
 def inject_vit_lora(
-    model: AtlasLarge,
+    model: SurfaceModel,
     *,
     rank: int = 16,
     alpha: float = 32.0,
@@ -187,10 +187,10 @@ def inject_vit_lora(
 
 
 def merge_lora_state_dict(
-    model: AtlasLarge,
+    model: SurfaceModel,
     state_dict: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Build a standard vanilla `AtlasLarge` state_dict with all LoRA adapters folded in.
+    """Build a standard vanilla `SurfaceModel` state_dict with all LoRA adapters folded in.
 
     Zero `*.lora_A`, `*.lora_B`, or `*.base.*` keys remain in the returned dict!
     """
@@ -224,7 +224,7 @@ def merge_lora_state_dict(
     return out
 
 
-def strip_and_merge_lora_inplace(model: AtlasLarge) -> int:
+def strip_and_merge_lora_inplace(model: SurfaceModel) -> int:
     """Replace every `LoRALinear` in `model.backbone.blocks` with its merged `nn.Linear`."""
     blocks = model.backbone.blocks
     count = 0
@@ -253,7 +253,7 @@ def strip_and_merge_lora_inplace(model: AtlasLarge) -> int:
 # ---------------------------------------------------------------------------
 
 
-def enable_decoder_channels_last_3d(model: AtlasLarge) -> None:
+def enable_decoder_channels_last_3d(model: SurfaceModel) -> None:
     """Convert `model.decoder` Conv3d/ConvTranspose3d weights to `channels_last_3d` (NDHWC).
 
     Wraps `model.decoder.forward` so inputs enter in `channels_last_3d` while outputs
@@ -492,7 +492,7 @@ def apply_gpu_3d_augment(
 ) -> Dict[str, Any]:
     """Apply exact 3D flips + 90-deg XY rotation (with normal equivariance) + CT jitter on GPU.
 
-    Matches `atlas_large.targets.apply_3d_geometric_augment` coordinate & normal conventions:
+    Matches `surface_model.targets.apply_3d_geometric_augment` coordinate & normal conventions:
       - Volume axes: `(B, Z, Y, X)` for scalars, `(B, 3, Z, Y, X)` for `normal` with channels `(nx, ny, nz)`.
       - Flip Z (dim 1): negates `nz` (channel 2).
       - Flip Y (dim 2): negates `ny` (channel 1).
@@ -543,7 +543,7 @@ def apply_gpu_3d_augment(
 
         # Exact equivariance for np.rot90(arr, k=1, axes=(Y, X)): (new_y, new_x) = (W-1-x, y)
         # So tangent/normal components transform as: nx' = -ny, ny' = nx?
-        # Wait: let's match `atlas_large/targets.py::apply_3d_geometric_augment` EXACTLY!
+        # Wait: let's match `surface_model/targets.py::apply_3d_geometric_augment` EXACTLY!
         # For k=1: out[y', x'] = in[x', W-1-y'] => dy' = -dx, dx' = +dy => (nx', ny') = (ny, -nx)
         for _ in range(rot_k):
             nx = normal[:, 0].clone()
@@ -577,7 +577,7 @@ def apply_gpu_3d_augment(
 
 
 # ---------------------------------------------------------------------------
-# Ignore-Mask-Aware Joint Loss (100% Parity with `atlas_large_loss` when None)
+# Ignore-Mask-Aware Joint Loss (100% Parity with `surface_model_loss` when None)
 # ---------------------------------------------------------------------------
 
 
@@ -680,7 +680,7 @@ def micro_finetune_loss(
 
 @torch.inference_mode()
 def evaluate_ram_bank(
-    model: AtlasLarge,
+    model: SurfaceModel,
     samples: Sequence[PatchSample],
     device: torch.device,
     *,
@@ -792,9 +792,9 @@ def run_micro_finetune(
         with ThreadPoolExecutor(max_workers=max(1, load_workers)) as ex:
             val_samples = [s for s in ex.map(_load_one_npz, v_paths) if s is not None]
 
-    # 2. Load warm-start AtlasLarge checkpoint
+    # 2. Load warm-start SurfaceModel checkpoint
     t_load0 = time.perf_counter()
-    model = load_atlas_large(
+    model = load_surface_model(
         checkpoint,
         base_checkpoint=base_checkpoint,
         dinovol_path=dinovol_path,
@@ -1001,7 +1001,7 @@ def run_micro_finetune(
             model, val_samples, dev, batch_size=max(4, batch_size), use_bf16=not no_bf16
         )
 
-    ckpt_path = out_dir / f"atlas_large_micro_{mode}_ema.pt"
+    ckpt_path = out_dir / f"surface_model_micro_{mode}_ema.pt"
     summary: Dict[str, Any] = {
         "schema_version": 1,
         "mode": mode,
@@ -1032,7 +1032,7 @@ def run_micro_finetune(
     }
 
     payload = {
-        "model_type": "atlas_large",
+        "model_type": "surface_model",
         "schema_version": 1,
         "embed_dim": int(model.cfg.embed_dim),
         "config": model.cfg.to_dict(),
@@ -1058,7 +1058,7 @@ def run_micro_finetune(
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--checkpoint", type=Path, required=True, help="Warm-start atlas_large .pt checkpoint")
+    p.add_argument("--checkpoint", type=Path, required=True, help="Warm-start surface_model .pt checkpoint")
     p.add_argument("--target-dir", type=Path, action="append", required=True, help="Targeted .npz dir or file (repeatable)")
     p.add_argument("--anchor-dir", type=Path, action="append", default=None, help="ATLAS-15k anchor .npz dir (repeatable)")
     p.add_argument("--val-dir", type=Path, action="append", default=None, help="Optional fast val .npz dir")

@@ -2,12 +2,12 @@
 """Standalone GPU Inference Runner for H4 (Mirror / 90°-rot TTA) & H5 (Finer Stride 64 vs 96).
 
 Strictly standalone under `work/v2_exp_tta/` (never modifies `work/stage1_infer/`).
-Uses `AtlasLarge` (`fused_model.load_fused_model`) + `RollingSlabAccumulator` +
+Uses `SurfaceModel` (`fused_model.load_fused_model`) + `RollingSlabAccumulator` +
 `AffinityRollingAccumulator`.
 
 For each TTA view `m` in `resolve_tta_modes(args.tta)`:
   1. Transform CT batch `(B, 128, 128, 128)` via `apply_tta_input(t_in, m)`.
-  2. Run `AtlasLarge` forward pass -> `(band_logits, normal_xyz, emb)`.
+  2. Run `SurfaceModel` forward pass -> `(band_logits, normal_xyz, emb)`.
   3. Invert `band_prob`, `normal_xyz` (both spatial AND vector-component rotation/sign!),
      and `emb` back into original tile coordinates.
   4. Compute rotation-invariant 13-direction 2-vx affinities `compute_13dir_affinities(emb_inv)`
@@ -104,11 +104,11 @@ def run_roi_tta_stride(
     reader = ZarrCTReader(scan_url, ct_threshold=ct_threshold, use_l4_mask=False)
     vol_shape = reader.shape
 
-    # Load fused AtlasLarge model
+    # Load fused SurfaceModel model
     t_load = time.perf_counter()
     model, model_meta = load_fused_model(
-        model_type="atlas_large",
-        atlas_large_checkpoint=checkpoint,
+        model_type="surface_model",
+        surface_model_checkpoint=checkpoint,
         device=device,
         compile_model=use_compile,
         compile_mode=compile_mode,
@@ -146,7 +146,7 @@ def run_roi_tta_stride(
         "stride": stride,
         "border_crop": border_crop,
         "tta_modes": tta_modes,
-        "model_type": "atlas_large",
+        "model_type": "surface_model",
         "checkpoint": str(checkpoint),
     }
     s1_writer = Stage1ZarrWriter(
@@ -309,7 +309,7 @@ def run_roi_tta_stride(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Standalone H4 TTA & H5 Stride GPU Experiment Runner.")
     ap.add_argument("--scan-url", default="https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/0")
-    ap.add_argument("--checkpoint", default="/home/ubuntu/qual-reverse-eng/runs/atlas_large_r1/atlas_large_r1_ema.pt")
+    ap.add_argument("--checkpoint", default="/home/ubuntu/qual-reverse-eng/runs/surface_model_r1/surface_model_r1_ema.pt")
     ap.add_argument("--bbox", type=int, nargs=6, required=True, metavar=("Z0", "Z1", "Y0", "Y1", "X0", "X1"))
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--stride", type=int, default=96)

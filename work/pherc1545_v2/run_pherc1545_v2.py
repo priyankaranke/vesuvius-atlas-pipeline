@@ -3,7 +3,7 @@
 
 Full unified Baseline v2 stack on PHerc1545 (shape=20961x7506x7506, voxel_um=9.362;
 even-aligned inference bbox Z=[0,20960), Y=[0,7506), X=[0,7506)):
-  1. Fused Stage 1+1B (AtlasLarge-v2-1545 EMA, cl3d, bs=24, max-autotune-no-cudagraphs,
+  1. Fused Stage 1+1B (SurfaceModel-v2-1545 EMA, cl3d, bs=24, max-autotune-no-cudagraphs,
      face_embed_cache half_width=16 band_thr=0.35, configurable TTA)
      CONCURRENTLY WITH SlabExtractStreamer (28w CPU, aff_boost=2.0, H3 --micro-crack-bridge)!
   2. Auto-delete disposable embed_aff.zarr ONLY after 100% of cubes verified extracted;
@@ -33,7 +33,7 @@ CT_1545 = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc1545/volum
 VOL_SHAPE_ZYX = (20961, 7506, 7506)
 # infer_fused.py requires even-aligned bbox for 2-vx embed_aff.zarr (20961 -> 20960)
 DEFAULT_BBOX = [0, 20960, 0, 7506, 0, 7506]
-DEFAULT_CKPT = "/home/ubuntu/qual-reverse-eng/runs/atlas_large_v2_1545/atlas_large_v2_1545_ema.pt"
+DEFAULT_CKPT = "/home/ubuntu/qual-reverse-eng/runs/surface_model_v2_1545/surface_model_v2_1545_ema.pt"
 STUDIO_CKPT = "/home/ubuntu/studio-scratch-export-check-20261028/published/model.safetensors"
 FLI_REPO = "/home/ubuntu/first-letters-inference-optimized"
 INDUCTOR_CACHE = "/home/ubuntu/qual-reverse-eng/runs/.inductor_cache"
@@ -135,7 +135,7 @@ def run_overlapped_stage1_and_extract(
         "--bbox", *bbox_str,
         "--output", str(root / "stage1.zarr"),
         "--embed-output", str(root / "embed_aff.zarr"),
-        "--atlas-large-checkpoint", args.checkpoint,
+        "--surface-model-checkpoint", args.checkpoint,
         "--slab-z", "1280",
         "--block-yx", "1280",
         "--batch-size", str(args.infer_batch_size),
@@ -542,7 +542,7 @@ def main():
             [
                 PY, "/home/ubuntu/qual-reverse-eng/stage1b_embed/score_seams_embed.py",
                 "--candidates", str(root / "seam_candidates.json"),
-                "--atlas-large-checkpoint", args.checkpoint,
+                "--surface-model-checkpoint", args.checkpoint,
                 "--face-embed-cache", str(root / "face_embed_cache"),
                 "--output", str(root / "seam_embed_scores.json"),
                 "--scan-url", CT_1545,

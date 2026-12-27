@@ -34,7 +34,7 @@ GENERAL_PIPELINE_PREFIXES = (
     "work/stage2_stitch/",
     "work/fast_refit/",
     "work/studio_infer/",
-    "work/atlas_large/",
+    "work/surface_model/",
     "work/dashboard/",
 )
 
@@ -70,7 +70,7 @@ def check_files(paths: List[str], strict_general: bool = True) -> Tuple[bool, Li
 
         if strict_general and p.suffix == ".py" and rel.startswith(GENERAL_PIPELINE_PREFIXES):
             # Ignore test files & legacy PHerc0211-specific helper scripts
-            if "/test_" in rel or p.name.startswith("test_") or p.name in ("cache_ct_slab.py", "run_cal_atlas_large.py"):
+            if "/test_" in rel or p.name.startswith("test_") or p.name in ("cache_ct_slab.py", "run_cal_surface_model.py"):
                 continue
             txt = p.read_text(encoding="utf-8", errors="ignore")
             for lineno, line in enumerate(txt.splitlines(), start=1):

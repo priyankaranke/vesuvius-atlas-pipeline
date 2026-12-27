@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Build No-Holdout Full-103 PHerc0211 + PHerc0211-Twin Expanded ATLAS-15k Pool (AtlasLarge-v2 schema).
+"""Build No-Holdout Full-103 PHerc0211 + PHerc0211-Twin Expanded ATLAS-15k Pool (SurfaceModel-v2 schema).
 
 Produces two additive, zero-duplication source directories under `--out-root` (default `datasets/v2_data/`):
   1. `pherc0211_atlas_all103/`:
        ALL valid 224^3 windows across ALL 103 ATLAS-15k PHerc0211 patches (zero holdout! Includes all 25
        previously held-out patches in Z=[8704,9472] & [15104,15744] + all remaining tiles from the 78
-       patches). Symlinks existing 218 windows from `atlas_large_windows/train/` to avoid re-fetching.
+       patches). Symlinks existing 218 windows from `surface_model_windows/train/` to avoid re-fetching.
   2. `atlas_twins_noholdout/`:
        - ALL valid 224^3 windows from previously 100%-held-out `PHerc0358` (#1 PHerc0211 twin, sim=0.843)
        - ALL valid 224^3 windows from previously 100%-held-out `PHerc0257` (#6 PHerc0211 twin, sim=0.653, high-ink)
        - Dense multi-sheet (`>=2` wraps) 224^3 expansion from top PHerc0211 9.362um twins & high-ink scrolls
-         (excluding any tiles already present in `atlas_large_windows/train/`).
+         (excluding any tiles already present in `surface_model_windows/train/`).
 
 Strict resource discipline: CPU/HTTP only (`--cpu-workers <= 8`, `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`),
 zero GPU usage, atomic `.tmp.npz -> .npz` writes, fully resumable.
@@ -30,13 +30,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-# Ensure parent work/ or repo root is on sys.path so `atlas_large` imports cleanly both locally & on GH200
+# Ensure parent work/ or repo root is on sys.path so `surface_model` imports cleanly both locally & on GH200
 _THIS_DIR = Path(__file__).resolve().parent
 _PARENT_DIR = _THIS_DIR.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
-from atlas_large.prepare_dataset import (  # noqa: E402
+from surface_model.prepare_dataset import (  # noqa: E402
     MIN_PTS_IN_CORE,
     SRC_HALO,
     SRC_SIDE,
@@ -45,7 +45,7 @@ from atlas_large.prepare_dataset import (  # noqa: E402
     load_atlas_metadata,
     read_ct_block,
 )
-from atlas_large.targets import (  # noqa: E402
+from surface_model.targets import (  # noqa: E402
     MARGIN,
     SIDE,
     merge_overlapping_sheets,
@@ -306,7 +306,7 @@ def main() -> int:
     p.add_argument(
         "--existing-train-dir",
         type=Path,
-        default=Path("/home/ubuntu/qual-reverse-eng/datasets/atlas_large_windows/train"),
+        default=Path("/home/ubuntu/qual-reverse-eng/datasets/surface_model_windows/train"),
     )
     p.add_argument("--out-root", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/v2_data"))
     p.add_argument("--fetch-workers", type=int, default=16)

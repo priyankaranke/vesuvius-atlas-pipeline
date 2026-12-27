@@ -222,7 +222,7 @@ def load_pin_xyz_from_json(pins_json: Path, pin_index: int = 0) -> Tuple[float, 
 def estimate_roi_runtime_sec(
     snapped: SnappedROI,
     *,
-    model_kind: str = "atlas_large",
+    model_kind: str = "surface_model",
     stride: int = 96,
     active_fg_frac: float = 0.65,
     use_face_cache: bool = True,
@@ -237,7 +237,7 @@ def estimate_roi_runtime_sec(
     ran_tiles = int(round(total_tiles * active_fg_frac))
 
     # Measured GH200 Phase 2.5 / Phase 4 rates
-    blk_per_sec = 25.1 if model_kind == "atlas_large" else 52.1
+    blk_per_sec = 25.1 if model_kind == "surface_model" else 52.1
     stage1_load_s = 14.0
     stage1_infer_s = stage1_load_s + (ran_tiles / blk_per_sec)
 
@@ -433,7 +433,7 @@ def build_roi_pipeline_commands(
     out_dir: Path,
     python_bin: str = sys.executable,
     scan_url: str = DEFAULT_PHERC0211_SCAN_URL,
-    atlas_large_ckpt: Optional[str] = None,
+    surface_model_ckpt: Optional[str] = None,
     weights_path: Optional[str] = None,
     head_ckpt: Optional[str] = None,
     studio_ckpt: Optional[str] = None,
@@ -487,8 +487,8 @@ def build_roi_pipeline_commands(
             "--face-cache-cube-size", str(snapped.cube_size),
             "--face-cache-phase-zyx", phase_str,
         ]
-    if atlas_large_ckpt:
-        cmd_s1 += ["--atlas-large-checkpoint", str(atlas_large_ckpt)]
+    if surface_model_ckpt:
+        cmd_s1 += ["--surface-model-checkpoint", str(surface_model_ckpt)]
     else:
         if weights_path:
             cmd_s1 += ["--weights-path", str(weights_path)]
@@ -528,8 +528,8 @@ def build_roi_pipeline_commands(
         cmd_score += ["--face-embed-cache", str(face_cache_dir)]
     if channels_last_3d:
         cmd_score += ["--channels-last-3d"]
-    if atlas_large_ckpt:
-        cmd_score += ["--atlas-large-checkpoint", str(atlas_large_ckpt)]
+    if surface_model_ckpt:
+        cmd_score += ["--surface-model-checkpoint", str(surface_model_ckpt)]
     elif head_ckpt:
         cmd_score += ["--head-checkpoint", str(head_ckpt)]
 
@@ -593,7 +593,7 @@ def main() -> int:
     ap.add_argument("--halo-collar", action="store_true", help="Add 128-vx interior collar so target cubes are 100%% halo-complete for --patch-into")
     ap.add_argument("--out", required=True, help="Output directory for this ROI iteration")
     ap.add_argument("--scan-url", default=DEFAULT_PHERC0211_SCAN_URL)
-    ap.add_argument("--atlas-large-checkpoint", default=None)
+    ap.add_argument("--surface-model-checkpoint", default=None)
     ap.add_argument("--weights-path", default=None)
     ap.add_argument("--head-checkpoint", default=None)
     ap.add_argument("--studio-checkpoint", default=None)
@@ -636,7 +636,7 @@ def main() -> int:
         phase_zyx=phase_parts,  # type: ignore[arg-type]
         halo_collar=halo_collar,
     )
-    model_kind = "atlas_large" if args.atlas_large_checkpoint else "atlas_mini_h"
+    model_kind = "surface_model" if args.surface_model_checkpoint else "atlas_mini_h"
     eta = estimate_roi_runtime_sec(snapped, model_kind=model_kind, run_studio=not args.skip_studio)
 
     work_root = Path(__file__).resolve().parent.parent
@@ -645,7 +645,7 @@ def main() -> int:
         work_root=work_root,
         out_dir=Path(args.out),
         scan_url=args.scan_url,
-        atlas_large_ckpt=args.atlas_large_checkpoint,
+        surface_model_ckpt=args.surface_model_checkpoint,
         weights_path=args.weights_path,
         head_ckpt=args.head_checkpoint,
         studio_ckpt=args.studio_checkpoint,

@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Hopper GH200 `AtlasLarge` Throughput Analysis & Post-Phase-5 Benchmark Harness.
+"""Hopper GH200 `SurfaceModel` Throughput Analysis & Post-Phase-5 Benchmark Harness.
 
 Provides:
   1. `--analyze` (CPU-only, zero GPU): Exact per-module parameter, FLOP (2*MACs),
-     HBM3 activation memory, and Hopper roofline breakdown of `AtlasLarge` at
+     HBM3 activation memory, and Hopper roofline breakdown of `SurfaceModel` at
      `128^3` tile resolution for `bs in (16, 24, 32)`, explaining the live
      `25.1 blk/s` (`46.6-58.4 GiB` VRAM) measurement and quantifying projected
      speedups from `channels_last_3d` decoder, larger batch sizes, Inductor
      `max-autotune-no-cudagraphs` (`emulate_precision_casts=True`), and selective
      ViT-linear FP8.
   2. `--run-gpu-bench` (run on GH200 ONLY when GPU lock is free!): Benchmarks
-     each candidate optimization on a real `AtlasLarge` checkpoint with an
+     each candidate optimization on a real `SurfaceModel` checkpoint with an
      automated `<0.1%` band/normal/13-dir-affinity parity gate and peak VRAM audit.
 """
 from __future__ import annotations
@@ -61,7 +61,7 @@ def _resblock3d_stats(cin: int, cout: int, d: int, h: int, w: int) -> Tuple[floa
     return gf, pm
 
 
-def analyze_atlas_large_architecture(
+def analyze_surface_model_architecture(
     tile_size: int = 128,
     widths: Tuple[int, int, int, int] = (256, 160, 96, 48),
     embed_hidden: int = 128,
@@ -71,7 +71,7 @@ def analyze_atlas_large_architecture(
     vit_mlp_ratio: float = 7.2,
     use_mid_tokens: bool = True,
 ) -> Dict[str, Any]:
-    """Compute exact per-component FLOPs, params, and VRAM budget for `AtlasLarge`."""
+    """Compute exact per-component FLOPs, params, and VRAM budget for `SurfaceModel`."""
     c3, c2, c1, c0 = widths
     d0 = int(tile_size)
     d1, d2, d3 = d0 // 2, d0 // 4, d0 // 8  # 64, 32, 16
@@ -129,7 +129,7 @@ def analyze_atlas_large_architecture(
         )
     )
 
-    # 3. AtlasLargeDecoder (/8, /4, /2, /1) — currently NCDHW!
+    # 3. SurfaceModelDecoder (/8, /4, /2, /1) — currently NCDHW!
     tok_in = (2 * vit_dim) if use_mid_tokens else vit_dim
     # /8 (16^3)
     g_p = _conv3d_gflops(tok_in, c3, 1, d3, d3, d3)
@@ -230,7 +230,7 @@ def analyze_atlas_large_architecture(
             "parity_risk": "none (reference)",
         },
         {
-            "variant": "+ channels_last_3d on AtlasLargeDecoder (NDHWC)",
+            "variant": "+ channels_last_3d on SurfaceModelDecoder (NDHWC)",
             "speedup_range": [1.20, 1.38],
             "proj_blk_s": [round(MEASURED_PHASE4_BLK_S * 1.20, 1), round(MEASURED_PHASE4_BLK_S * 1.38, 1)],
             "parity_risk": "lossless (<0.05% BF16 rounding)",
@@ -281,7 +281,7 @@ def analyze_atlas_large_architecture(
 
 
 def _apply_channels_last_3d_decoder(model: Any) -> Any:
-    """Convert AtlasLargeDecoder weights to `torch.channels_last_3d` (NDHWC) + wrap forward.
+    """Convert SurfaceModelDecoder weights to `torch.channels_last_3d` (NDHWC) + wrap forward.
 
     Leaves DINOvol backbone untouched (its stem already uses `deeper_embed_channels_last=True`).
     """
@@ -403,9 +403,9 @@ def run_gpu_benchmark(
     import torch
 
     work_dir = Path(__file__).resolve().parent.parent
-    if str(work_dir / "atlas_large") not in sys.path:
-        sys.path.insert(0, str(work_dir / "atlas_large"))
-    from model import AtlasLarge, AtlasLargeConfig, load_atlas_large
+    if str(work_dir / "surface_model") not in sys.path:
+        sys.path.insert(0, str(work_dir / "surface_model"))
+    from model import SurfaceModel, SurfaceModelConfig, load_surface_model
 
     device = torch.device("cuda" if torch.cuda.is_available() and not dummy_backbone else "cpu")
     use_cuda = device.type == "cuda"
@@ -421,10 +421,10 @@ def run_gpu_benchmark(
         torch.backends.cudnn.benchmark = True
 
     if dummy_backbone or checkpoint_path is None:
-        cfg = AtlasLargeConfig(widths=(32, 24, 16, 8), embed_hidden=16, use_dummy_backbone=True)
-        base_model = AtlasLarge(cfg, backbone_mode="frozen").to(device).eval()
+        cfg = SurfaceModelConfig(widths=(32, 24, 16, 8), embed_hidden=16, use_dummy_backbone=True)
+        base_model = SurfaceModel(cfg, backbone_mode="frozen").to(device).eval()
     else:
-        base_model = load_atlas_large(checkpoint_path, device=device)
+        base_model = load_surface_model(checkpoint_path, device=device)
 
     rng = np.random.default_rng(42)
     # Deterministic synthetic CT input batch for exact parity comparison (batch=2)
@@ -523,10 +523,10 @@ def run_gpu_benchmark(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Hopper GH200 AtlasLarge analytical profiler & GPU benchmark harness.")
+    ap = argparse.ArgumentParser(description="Hopper GH200 SurfaceModel analytical profiler & GPU benchmark harness.")
     ap.add_argument("--analyze", action="store_true", help="Run CPU-only analytical FLOP/VRAM/speedup report")
     ap.add_argument("--run-gpu-bench", action="store_true", help="Run live GPU benchmark harness (ONLY when GPU lock is free!)")
-    ap.add_argument("--checkpoint", type=str, default=None, help="Path to AtlasLarge .pt checkpoint for --run-gpu-bench")
+    ap.add_argument("--checkpoint", type=str, default=None, help="Path to SurfaceModel .pt checkpoint for --run-gpu-bench")
     ap.add_argument("--dummy-backbone", action="store_true", help="Use tiny dummy backbone for CPU smoke tests")
     ap.add_argument("--tile-size", type=int, default=128)
     ap.add_argument("--batch-sizes", type=str, default="16,24,32")
@@ -535,7 +535,7 @@ def main() -> int:
 
     out: Dict[str, Any] = {}
     if args.analyze or not args.run_gpu_bench:
-        out["analysis"] = analyze_atlas_large_architecture(tile_size=args.tile_size)
+        out["analysis"] = analyze_surface_model_architecture(tile_size=args.tile_size)
     if args.run_gpu_bench:
         bs_tuple = tuple(int(v.strip()) for v in args.batch_sizes.split(","))
         out["gpu_bench"] = run_gpu_benchmark(

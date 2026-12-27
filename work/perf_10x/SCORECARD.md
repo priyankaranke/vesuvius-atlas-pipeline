@@ -37,14 +37,14 @@ Last updated: `2026-12-02 14:54 UTC`
 
 *\*`score_seams_embed` `~1.1m` reflects Stage 1 writing `hw=32` `face_embed_cache` (`5.9s` C++17 `.femb` CPU scorer + tiny fallback).*
 
-### B. AtlasLarge Training (`78.68M` params)
+### B. SurfaceModel Training (`78.68M` params)
 
 | Workload | Baseline (1x GH200) | Verified 1x GH200 | Verified 2x GH200 DDP | Target |
 |---|---:|---:|---:|---:|
 | Stage 0 Surface Mining (8,080 win) | **10.2m** (`13.9 win/s`) | **2.96–5.4m** (`1.8–3.27x`, `128dee0`) | **<1.5–2.7m** (`3.8–6.8x`) | `<2m` |
-| `AtlasLarge` Step Time (`bs=12`) | **3.34–3.44 s/st** (`75.8–81.1GB`) | **0.93 s/st** (`3.70x`, `53.4GB`, `770f1e5`) | **0.470 s/st** (`7.32x`, `98.7%` scaling, `770f1e5`) | `<0.5s/st` |
-| `atlas_large_v2_1545` (warm+polish) | **109.2m** (`88.9m` + `20.3m` polish) | **17.23m** (`6.34x`, `770f1e5`) | **13.06m** (`8.36x`, `770f1e5`, `-0.06..-0.34%` 4 scrolls) | **`<10-15m` (HIT!)** |
-| `atlas_large_v2` (warm+polish) | **165.0m** (`141.3m` + polish) | **17.23m** (`9.58x`, `770f1e5`) | **13.06m** (`12.63x`, `770f1e5`) | **`<15m` (HIT!)** |
+| `SurfaceModel` Step Time (`bs=12`) | **3.34–3.44 s/st** (`75.8–81.1GB`) | **0.93 s/st** (`3.70x`, `53.4GB`, `770f1e5`) | **0.470 s/st** (`7.32x`, `98.7%` scaling, `770f1e5`) | `<0.5s/st` |
+| `surface_model_v2_1545` (warm+polish) | **109.2m** (`88.9m` + `20.3m` polish) | **17.23m** (`6.34x`, `770f1e5`) | **13.06m** (`8.36x`, `770f1e5`, `-0.06..-0.34%` 4 scrolls) | **`<10-15m` (HIT!)** |
+| `surface_model_v2` (warm+polish) | **165.0m** (`141.3m` + polish) | **17.23m** (`9.58x`, `770f1e5`) | **13.06m** (`12.63x`, `770f1e5`) | **`<15m` (HIT!)** |
 
 ---
 
@@ -59,7 +59,7 @@ Last updated: `2026-12-02 14:54 UTC`
 | 4 | `77ea963` | HW Profile / E2E | `@cluster-orchestrator` | `hw_profile.py` (GH200/H100/generic/CPU auto-detect) + Stage 0 wiring in `run_scroll_e2e.py` + docs | Enabler (safe GH200 SM90/C2C/FP8 with portable fallback) | PASS (10/10 unit+E2E tests, 8/8 repo gate) | `13.29h / 9.01h` (1x) |
 | 5 | `2a09a72` | Stage 2 Full | `@stage2-cpp-eng` + `@cluster-orchestrator` | C++17+OpenMP stitch/seam/remesh/UF + binary IPC + Pass1->Pass2 face cache + opt-in OBJ/PLY + parallel verify | **`8.87x`** (`81.1m -> 9.15m` on `1545`: p1 `8.0x`, seam `~32x`, p2 `20.0x`, export `2.74x`, verify `13.3x`) | PASS `--mode strict` (`0.0%` diff, `seam_iou=100%`, `min_mask_iou=1.0`, `max_xyz=0.00024 vx`) | **`12.07h / 7.81h`** (1x, saves `1.2h`) |
 | 6 | `6868111` | Export + Extract | `@stage2-cpp-eng` | Fork ZIP64 TOC + `os.pread` NPZ (`10x`), C++17 `smooth_normals_from_knn` + radix sort, C++17 `extract_fragments` SBO/early-stop | **`3.25x`** export (`14.0m -> 4.31m`; Stage 2 **`9.7x`** `81.1m -> 8.36m`) + **`1.19x`** extract | PASS `--mode strict` (`0.0%` diff, `min_mask_iou=1.0`, `max_xyz=0.00024 vx`, `584/584` bit-identical extract) | **`12.02h / 7.79h`** (1x) |
-| 7 | `7da68be` | Stage 1+1B M1 | `@stage1-kernel-eng` + `@cluster-orchestrator` | `HopperFastAtlasLarge` BF16 NDHWC Triton decoder + 64-ch WGMMA pad (`97->128`, `48->64`), `12.2x` Triton aff13, `hw=32` `FaceEmbedCache` (`98.56%` hit), `/dev/shm` RAM-stream GC, `5.66x` bit-exact H3, Dual-GH200 Z-sharding | **`1.95–2.35x`** 1x GH200 (`44.7 avg / 51.1 dense blk/s`), **`~3.90x`** Dual-GH200 (`277m -> ~71m` on `1545`) | PASS Locked Slab A (`cov_band +0.032%`, `ink_top50 +1.415%`, `tifxyz 100%`, `top1 -0.095%`, 26/26 unit + 13/13 repo gate) | **`7.78h / 5.54h` (1x)** / **`5.55h / 4.35h` (2x)** |
+| 7 | `7da68be` | Stage 1+1B M1 | `@stage1-kernel-eng` + `@cluster-orchestrator` | `HopperFastSurfaceModel` BF16 NDHWC Triton decoder + 64-ch WGMMA pad (`97->128`, `48->64`), `12.2x` Triton aff13, `hw=32` `FaceEmbedCache` (`98.56%` hit), `/dev/shm` RAM-stream GC, `5.66x` bit-exact H3, Dual-GH200 Z-sharding | **`1.95–2.35x`** 1x GH200 (`44.7 avg / 51.1 dense blk/s`), **`~3.90x`** Dual-GH200 (`277m -> ~71m` on `1545`) | PASS Locked Slab A (`cov_band +0.032%`, `ink_top50 +1.415%`, `tifxyz 100%`, `top1 -0.095%`, 26/26 unit + 13/13 repo gate) | **`7.78h / 5.54h` (1x)** / **`5.55h / 4.35h` (2x)** |
 | 8 | `134c0e7` | Extract 7.1x | `@stage2-cpp-eng` | ARM64 `fcvtns` (`std::llrint` fallback), 1-bit dilated masks, tight-bbox parallel grouping, `FlatKeyCountMap`, `ConflictUFScratch`, parallel raw-deflate NPZ + legacy JSON fix | **`7.1x`** sum / **`6.96x`** max-cube (`sum 2003s/max 280s -> 46.1s` wall on 64c Grace `8x8` w/ H3) | PASS 100% bit-identical (6/6 `test_perf_r2`, 5/5 `test_perf_parity`, all 6 unit suites + repo gate PASS) | **`7.67h / 5.50h` (1x)** / **`5.43h / 4.31h` (2x)** |
 | 9 | `3789b83` | Pipeline Wiring | `@cluster-orchestrator` | Default GH200 Grace `8x8` extraction (`--extract-jobs 8 --extract-max-cpu-threads 64`) + zero-disk export `--pred` omission | Locks in `7.1x` extract + `~3.4m` zero-disk export | PASS (10/10 unit+E2E tests, 7/7 repo gate) | **`7.67h / 5.50h` (1x)** / **`5.43h / 4.31h` (2x)** |
 | 10 | `770f1e5` + `ff35f70` | Training + DDP | `@train-speed-eng` + `@cluster-orchestrator` | Hopper SM90 Triton NDHWC GN+SiLU+Pad64/128 autograd, `BF16MasterAdamW` + `_foreach` EMA, zero-sync loss, inline polish, turnkey 2x GH200 VPC DDP + pipeline wiring | **`7.32x`/step** (`0.470 s/st` 2x DDP, `98.7%` scaling; `0.93 s/st` 1x); **`8.36x`** (`109.2m -> 13.06m` `1545`) / **`12.63x`** vs `165m` `0211_v2` | PASS ALL 4 scrolls (`-0.06%..-0.34%`: `1545 0.8128`, `0211 0.8624`, `0257 0.8197`, `0358 0.8435`; 9/9 CPU + 5/5 parity + 8/8 repo gate) | **Training TARGET HIT (`13.06m`)** |
@@ -72,7 +72,7 @@ Last updated: `2026-12-02 14:54 UTC`
 
 ## 4. Live `torch.profiler` & Roofline Findings (Phase 1B)
 
-### 4.1 Stage 1+1B (`AtlasLarge`, `bs=24`, compiled `max-autotune-no-cudagraphs`, `channels_last_3d=True`)
+### 4.1 Stage 1+1B (`SurfaceModel`, `bs=24`, compiled `max-autotune-no-cudagraphs`, `channels_last_3d=True`)
 - **Compiled Baseline (FP32 weights + AMP BF16)**: `792.96 ms/batch` (`30.27 blk/s`, `38.05 GB` VRAM, `791.6 ms` CUDA)
   - **`50.9%` (`402.7 ms`) = ONLY SIX `128^3` `k=3` Conv3d layers in the decoder**:
     - 5x `48->48 @ 128^3`: **`248.73 ms`** (`49.75 ms` each, only 12.7% BF16 MFU!)
@@ -95,7 +95,7 @@ Last updated: `2026-12-02 14:54 UTC`
   - **`4.4%`**: `_cat`, `_head`, `_stem8`, `_gemm`.
 - **Takeaway**: Single-tile kernels are already SM90-tuned; 7-10x Studio win requires compounding **2x GH200 (6-8 shards)** + **dual-sign probe pruning (~1.8-1.9x)** + **stride/empty-tile pruning (`<=1%` parity)** + **FP8 / CUDA Graphs / cross-sheet batching** + **GPU `upsample_grid_to_1vx` + Triton `sample_ct17`** (once `infer` drops below `prep=6.7s`!).
 
-### 4.3 `AtlasLarge` Training Step (`bs=6 x accum=2 = 12/step`, `grad_ckpt=True`, eager)
+### 4.3 `SurfaceModel` Training Step (`bs=6 x accum=2 = 12/step`, `grad_ckpt=True`, eager)
 - **Total**: **`3,267.9 ms/step`** (`peak_vram = 80.77 GB`):
   - Forward: `1,232.1 ms` (`37.7%`) | Loss: `45.0 ms` (`1.4%`) | Backward: `1,980.3 ms` (`60.6%`) | Clip+AdamW: `10.6 ms` (`0.3%`).
   - DataLoader (`nw=20`, `p_synth=0.6`, `p_ct=0.5`): **`2.0 ms/step`** (0% stall at baseline; `477.9 ms/sample` single-thread -> bump to `nw=28-32` once GPU step `<400 ms`).

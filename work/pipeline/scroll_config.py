@@ -2,7 +2,7 @@
 """Scroll-Agnostic Zarr Geometry Auto-Detector & Seed Surface Discovery.
 
 Eliminates ALL hardcoded scroll shapes, voxel sizes, bounding boxes, S3 URLs,
-umbilicus coordinates, and seed paths from the Vesuvius Atlas pipeline.
+umbilicus coordinates, and seed paths from the Vesuvius Surface pipeline.
 
 Given ANY Vesuvius CT Zarr URL (HTTP/HTTPS S3 or local filesystem path):
   1. Auto-detects volume shape `(D, H, W)`, chunk shape, dtype, Zarr format,
@@ -74,7 +74,7 @@ def _fetch_bytes_optional(path_or_url: str, timeout: float = _HTTP_TIMEOUT) -> O
     if _is_http_url(path_or_url):
         req = urllib.request.Request(
             path_or_url,
-            headers={"User-Agent": "vesuvius-atlas-scroll-config/1.0"},
+            headers={"User-Agent": "vesuvius-surface-scroll-config/1.0"},
         )
         for attempt in range(3):
             try:
@@ -714,7 +714,7 @@ def discover_seed_surfaces(
             for sub in sorted(droot.glob("*")):
                 if not sub.is_dir() or sub.name.startswith("."):
                     continue
-                for candidate_dir in [sub, *(p for p in sub.iterdir() if p.is_dir())] if sub.name in ("v2_data", "atlas_large_windows") else [sub]:
+                for candidate_dir in [sub, *(p for p in sub.iterdir() if p.is_dir())] if sub.name in ("v2_data", "surface_model_windows") else [sub]:
                     try:
                         n_npz = sum(
                             1

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scroll-Agnostic Qual-Style Multi-Signal Bootstrap Surface Harvester for AtlasLarge-v2.
+"""Scroll-Agnostic Qual-Style Multi-Signal Bootstrap Surface Harvester for SurfaceModel-v2.
 
 Generalizes Qual's 6-signal filtered self-extraction bootstrap harvester to ANY scroll
 (zero hardcoded scroll names, volume shapes, Z-ranges, or host-specific paths):
@@ -21,11 +21,11 @@ Generalizes Qual's 6-signal filtered self-extraction bootstrap harvester to ANY 
        dead-air / exterior artifacts.
   6. Exact `ignore_mask` & `ignore_mask_src`: masks every background papyrus voxel where
      `band > 0.25` (from Stage 1 or CT ridge proxy) is NOT covered by a kept filtered sheet
-     (dilated by 2 vx outside kept ridge cores) so AtlasLarge-v2 never receives false-negative
+     (dilated by 2 vx outside kept ridge cores) so SurfaceModel-v2 never receives false-negative
      gradients on missed wraps.
 
 Produces canonical `224^3` (128^3 core) `.npz` windows in `<out-dir>/{strict,medium,all}`
-directly consumable by `atlas_large.train --source-dir`. Pure CPU/IO only (ZERO GPU usage).
+directly consumable by `surface_model.train --source-dir`. Pure CPU/IO only (ZERO GPU usage).
 """
 from __future__ import annotations
 
@@ -67,18 +67,18 @@ MIN_SHEET_VOXELS_2VX: int = 24
 ADJ_DIST_2VX: float = 4.0
 
 
-# ------------------------------------------------------------------ Atlas-Large targets import + compat
+# ------------------------------------------------------------------ Surface-Model targets import + compat
 
 
-def _import_atlas_targets():
-    """Import `atlas_large.targets` cleanly from either repo `work/` or flat deploy root."""
+def _import_surface_targets():
+    """Import `surface_model.targets` cleanly from either repo `work/` or flat deploy root."""
     here = Path(__file__).resolve()
     for cand in (here.parent.parent, here.parent.parent.parent):
-        if (cand / "atlas_large" / "targets.py").exists():
+        if (cand / "surface_model" / "targets.py").exists():
             if str(cand) not in sys.path:
                 sys.path.insert(0, str(cand))
             break
-    from atlas_large import targets as at_targets
+    from surface_model import targets as at_targets
     return at_targets
 
 
@@ -93,8 +93,8 @@ def rasterize_targets_with_ignore(
     side: int = SIDE,
     margin: int = MARGIN,
 ) -> Dict[str, np.ndarray]:
-    """Exact `atlas_large.targets.rasterize_all_targets` with `ignore_mask` compatibility."""
-    at_targets = _import_atlas_targets()
+    """Exact `surface_model.targets.rasterize_all_targets` with `ignore_mask` compatibility."""
+    at_targets = _import_surface_targets()
     sig = inspect.signature(at_targets.rasterize_all_targets)
     if "ignore_mask" in sig.parameters:
         return at_targets.rasterize_all_targets(
@@ -348,7 +348,7 @@ class CTChunkReader:
                 self._http_pool = urllib3.PoolManager(
                     num_pools=16,
                     maxsize=max(32, self.fetch_workers * 2),
-                    headers={"User-Agent": "vesuvius-atlas-bootstrap/1.0"},
+                    headers={"User-Agent": "vesuvius-surface-bootstrap/1.0"},
                 )
             except ImportError:
                 self._http_pool = False

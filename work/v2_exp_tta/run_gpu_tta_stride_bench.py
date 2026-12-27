@@ -31,7 +31,7 @@ import numpy as np
 
 DEFAULT_CT_LOCAL = "/home/ubuntu/qual-reverse-eng/runs/ct_cache_pherc0211/0"
 DEFAULT_CT_S3 = "https://vesuvius-challenge-open-data.s3.amazonaws.com/PHerc0211/volumes/20250821151803-9.362um-1.2m-113keV-masked.zarr/0"
-DEFAULT_CKPT = "/home/ubuntu/qual-reverse-eng/runs/atlas_large_r1/atlas_large_r1_ema.pt"
+DEFAULT_CKPT = "/home/ubuntu/qual-reverse-eng/runs/surface_model_r1/surface_model_r1_ema.pt"
 DEFAULT_ROI_BBOX = (11520, 12800, 2560, 3840, 3200, 4480)
 
 

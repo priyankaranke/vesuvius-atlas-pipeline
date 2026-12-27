@@ -6,7 +6,7 @@ locked PHerc0211 Benchmark Slab A or Slab B, outputting a canonical JSON report
 and a single Markdown scoreboard row.
 
 Usage:
-  python score_benchmark.py /home/ubuntu/qual-reverse-eng/runs/pherc0211_cal_atlas_large_v32
+  python score_benchmark.py /home/ubuntu/qual-reverse-eng/runs/pherc0211_cal_surface_model_v32
   python score_benchmark.py /home/ubuntu/qual-reverse-eng/runs/pherc0211_full --slab A
   python score_benchmark.py /home/ubuntu/qual-reverse-eng/runs/pherc0211_full --slab B
 """

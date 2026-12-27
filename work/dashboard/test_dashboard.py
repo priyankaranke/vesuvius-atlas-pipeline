@@ -563,7 +563,7 @@ class TestDashboardServer(unittest.TestCase):
                 "pherc0257_demo_slab_stage2_embed/export",
                 "pherc0800_demo_stage2_v3/export",
                 "pherc0211_cal_ref/export",
-                "pherc0211_cal_atlas_large_v32/export",
+                "pherc0211_cal_surface_model_v32/export",
                 "pherc0211_full/export",
             ):
                 _make_synthetic_export(runs / rel)
@@ -579,7 +579,7 @@ class TestDashboardServer(unittest.TestCase):
             band[:, 28:36, :] = 220
             g.create_dataset("band", data=band, chunks=(16, 32, 32))
             g.attrs["scroll"] = "PHerc0211"
-            g.attrs["model_type"] = "atlas_large"
+            g.attrs["model_type"] = "surface_model"
             g.attrs["z0"] = 11520
             g.attrs["y0"] = 2000
             g.attrs["x0"] = 3000
@@ -591,7 +591,7 @@ class TestDashboardServer(unittest.TestCase):
             tids = [t["id"] for t in tracks]
             # PHerc0211 full-scroll MUST be #1 default track; ablations & PHerc0257/0800 all intact!
             self.assertEqual(tids[0], "pherc0211_full")
-            self.assertIn("pherc0211_cal_atlas_large_v32", tids)
+            self.assertIn("pherc0211_cal_surface_model_v32", tids)
             self.assertIn("pherc0211_cal_ref", tids)
             self.assertIn("track_c", tids)
             self.assertIn("pherc0800_v3", tids)

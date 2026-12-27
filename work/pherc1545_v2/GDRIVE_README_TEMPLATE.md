@@ -1,6 +1,6 @@
 # PHerc1545 Baseline v2 — Lossless Segments & Studio Ink Archive
 
-Full-height, full-width continuous segmentation and Studio Ink inference for **PHerc1545** (`20250821151648-9.362um-1.2m-113keV-masked.zarr`, `20961 × 7506 × 7506`, `9.362 µm`), produced with **`AtlasLarge-v2-1545`** + **Stage 2 v3.3** (`--micro-crack-bridge`, `--v33-stitch --rescue-embed-dist 0.70`, `--v32-remesh`, `--tta mirror_x --tta-z-min 15360`) and **`first_letters_inference`** Studio Ink (`sign_mode=both`).
+Full-height, full-width continuous segmentation and Studio Ink inference for **PHerc1545** (`20250821151648-9.362um-1.2m-113keV-masked.zarr`, `20961 × 7506 × 7506`, `9.362 µm`), produced with **`SurfaceModel-v2-1545`** + **Stage 2 v3.3** (`--micro-crack-bridge`, `--v33-stitch --rescue-embed-dist 0.70`, `--v32-remesh`, `--tta mirror_x --tta-z-min 15360`) and **`first_letters_inference`** Studio Ink (`sign_mode=both`).
 
 ## Headline Metrics
 - **Exported Sheets (`feuilles`):** `{{TOTAL_SHEETS}}` (`100%` `verify_tifxyz` PASS, `0` OOB)

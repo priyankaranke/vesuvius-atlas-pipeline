@@ -45,7 +45,7 @@ SLABS: Dict[str, Dict[str, Any]] = {
         "key": "B",
         "name": "Slab B — Hard Tight-Wrap Shattering & Inner-Bend Pocket",
         "slab_idx": 9,
-        # Exact match to historical calibration run `pherc0211_cal_atlas_large_v32`!
+        # Exact match to historical calibration run `pherc0211_cal_surface_model_v32`!
         # Exact 640-aligned with shape=(1280, 5120, 6400) = 20 macro-tiles, 112 active cubes
         "bbox_zyx": (11520, 12800, 640, 5760, 640, 7040),
         "shape_zyx": (1280, 5120, 6400),

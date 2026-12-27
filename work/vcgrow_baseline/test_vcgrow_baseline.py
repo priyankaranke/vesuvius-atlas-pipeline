@@ -1,4 +1,4 @@
-"""Self-contained unit test for `work/vcgrow_baseline/run_vcgrow_on_atlas.py`.
+"""Self-contained unit test for `work/vcgrow_baseline/run_vcgrow_on_surface.py`.
 
 Exercises:
   1. Zero-extra-disk hardlink OME-Zarr wrapper (`os.stat` inode parity!).
@@ -29,7 +29,7 @@ _STAGE2 = _HERE.parent / "stage2_stitch"
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_STAGE2))
 
-from run_vcgrow_on_atlas import (  # noqa: E402
+from run_vcgrow_on_surface import (  # noqa: E402
     ToolRunner,
     _BandNormalSampler,
     export_vcgrow_segments_to_dashboard,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qual-Style Multi-Signal Filtered PHerc0211 Surface Harvester for AtlasLarge-v2.
+"""Qual-Style Multi-Signal Filtered PHerc0211 Surface Harvester for SurfaceModel-v2.
 
 Harvests ultra-clean, multi-wrap 224^3 (128^3 core) training windows from
 `runs/pherc0211_full/{export/,stage1.zarr}` using Qual's multi-criterion filter:
@@ -19,10 +19,10 @@ Harvests ultra-clean, multi-wrap 224^3 (128^3 core) training windows from
        rejecting dead-air / exterior artifacts.
   6. Exact `ignore_mask` & `ignore_mask_src`: masks every background papyrus voxel where
      `stage1 band > 0.25` is NOT covered by a kept filtered sheet (dilated by 2 vx outside
-     kept ridge cores) so AtlasLarge-v2 NEVER receives false-negative gradients on missed wraps.
+     kept ridge cores) so SurfaceModel-v2 NEVER receives false-negative gradients on missed wraps.
 
-Produces canonical `@atlas-trainer` #89 `.npz` windows directly consumable by
-`work/atlas_large/train.py --source-dir`. Pure CPU/IO only (ZERO GPU usage).
+Produces canonical `@surface-trainer` #89 `.npz` windows directly consumable by
+`work/surface_model/train.py --source-dir`. Pure CPU/IO only (ZERO GPU usage).
 """
 from __future__ import annotations
 
@@ -79,18 +79,18 @@ DEFAULT_AFV_TILES_DIR: str = (
     "/home/ubuntu/fiber-coherence-20261119/night21/fibre/tiles/20250821151803"
 )
 
-# ------------------------------------------------------------------ Atlas-Large targets import + compat
+# ------------------------------------------------------------------ Surface-Model targets import + compat
 
 
-def _import_atlas_targets():
-    """Import `atlas_large.targets` cleanly from either local `work/` or GH200 root."""
+def _import_surface_targets():
+    """Import `surface_model.targets` cleanly from either local `work/` or GH200 root."""
     here = Path(__file__).resolve()
     for cand in (here.parent.parent, here.parent.parent.parent):
-        if (cand / "atlas_large" / "targets.py").exists():
+        if (cand / "surface_model" / "targets.py").exists():
             if str(cand) not in sys.path:
                 sys.path.insert(0, str(cand))
             break
-    from atlas_large import targets as at_targets
+    from surface_model import targets as at_targets
     return at_targets
 
 
@@ -105,13 +105,13 @@ def rasterize_targets_with_ignore(
     side: int = SIDE,
     margin: int = MARGIN,
 ) -> Dict[str, np.ndarray]:
-    """Exact `atlas_large.targets.rasterize_all_targets` with bit-for-bit `ignore_mask` compat.
+    """Exact `surface_model.targets.rasterize_all_targets` with bit-for-bit `ignore_mask` compat.
 
-    If the installed `atlas_large.targets.rasterize_all_targets` already accepts `ignore_mask`,
+    If the installed `surface_model.targets.rasterize_all_targets` already accepts `ignore_mask`,
     delegates directly to it. Otherwise applies the exact identical `ignore_mask` masking rules
     to `code`, `normal`, `curv`, `inst_id`, and `adj_pairs` (verified bit-for-bit in unit tests).
     """
-    at_targets = _import_atlas_targets()
+    at_targets = _import_surface_targets()
     sig = inspect.signature(at_targets.rasterize_all_targets)
     if "ignore_mask" in sig.parameters:
         return at_targets.rasterize_all_targets(
@@ -125,7 +125,7 @@ def rasterize_targets_with_ignore(
             margin=margin,
         )
 
-    # Compatibility path when GH200 still has Round-1 `atlas_large/targets.py` during live run
+    # Compatibility path when GH200 still has Round-1 `surface_model/targets.py` during live run
     targs = at_targets.rasterize_all_targets(
         ct_128,
         pts_core_zyx,
@@ -152,7 +152,7 @@ def rasterize_targets_with_ignore(
     normal_valid = (normal_f32 ** 2).sum(axis=0) > 0.25
     curv = at_targets.compute_curvature_map(normal_f32, normal_valid)
 
-    # Exact 2-vx ignore masking + compaction matching work/atlas_large/targets.py lines 235-295
+    # Exact 2-vx ignore masking + compaction matching work/surface_model/targets.py lines 235-295
     ign_2vx = ign_bool.reshape(half_side, 2, half_side, 2, half_side, 2).any(axis=(1, 3, 5))
     inst_id = targs["inst_id"].copy()
     inst_id[ign_2vx] = np.where(inst_id[ign_2vx] > 0, np.uint8(IGNORE_INST_ID), np.uint8(0))

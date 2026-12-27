@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Pre-materialize a bank of hard synthetic deformed canonical AtlasLarge-v2 `.npz` windows on SSD.
+"""Pre-materialize a bank of hard synthetic deformed canonical SurfaceModel-v2 `.npz` windows on SSD.
 
 Useful for:
 1. `@fast-refit-eng`'s sub-90-second RAM-resident Z-band micro-finetunes (zero CPU warp wait!).
 2. Rapid controlled ablations comparing deformation profiles (`default`, `pherc0211_hard`, `mild_refit`).
 
-Every output `.npz` strictly follows `@atlas-trainer` #89 canonical schema (`ct`, `target`, `surface`,
+Every output `.npz` strictly follows `@surface-trainer` #89 canonical schema (`ct`, `target`, `surface`,
 `code`, `normal`, `curv`, `inst_id`, `adj_pairs`, `ignore_mask` (if present), `low_xyz`, `scroll`,
 `num_sheets`, `sample_weight`, `source_tag`, `synth_kind`) and respects `<= 8` CPU cores with
 `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`.
@@ -29,9 +29,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 try:
-    from atlas_large.targets import MARGIN, SIDE, rasterize_all_targets
+    from surface_model.targets import MARGIN, SIDE, rasterize_all_targets
 except ImportError:
-    from work.atlas_large.targets import MARGIN, SIDE, rasterize_all_targets
+    from work.surface_model.targets import MARGIN, SIDE, rasterize_all_targets
 
 try:
     from .deformations import SynthDeformConfig, apply_v2_ct_appearance, apply_v2_synth_deform

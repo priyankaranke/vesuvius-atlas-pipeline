@@ -16,7 +16,7 @@ Implements four composable physical augmentation families targeting observed PHe
       injects 1-3 vx narrow wavy, spatially-finite dark fissures cutting transversely (>= 50 deg
       from sheet normal) across papyrus wraps while keeping GT sheet identity 100% continuous.
 
-Coordinate conventions (100% consistent with `work/atlas_large/`):
+Coordinate conventions (100% consistent with `work/surface_model/`):
 - CT arrays & masks: `(Z, Y, X)` order (`axis 0 = Z, axis 1 = Y, axis 2 = X`).
 - Surface points `pts_zyx`: `(N, 3)` float32 in `(Z, Y, X)` order.
 - Surface normals `nrm_xyz`: `(N, 3)` float32 unit vectors in `(X, Y, Z)` order.
@@ -1865,7 +1865,7 @@ class MicroCrackInjector:
 
 
 # ==============================================================================
-# Unified Sampling & Plug-In Hook API (`@atlas-trainer` #89 + `@fast-refit-eng`)
+# Unified Sampling & Plug-In Hook API (`@surface-trainer` #89 + `@fast-refit-eng`)
 # ==============================================================================
 
 
@@ -1881,7 +1881,7 @@ class SynthDeformConfig:
       `CTAppearanceDegrader` + `MicroCrackInjector` teach unbroken tracing across faint/noisy
       pockets and 1-3 vx transverse micro-cracks.
     """
-    # Master probability inside `apply_v2_synth_deform` (1.0 by default since `AtlasLargeDataset`
+    # Master probability inside `apply_v2_synth_deform` (1.0 by default since `SurfaceModelDataset`
     # already gates externally via `--p-synth` — avoids accidental double-gating!)
     p_geom_or_compact: float = 1.0
     # Conditional recipe mixture weights:
@@ -2262,7 +2262,7 @@ def apply_v2_synth_deform(
     config: Optional[SynthDeformConfig] = None,
     apply_appearance: bool = False,
 ) -> Optional[Dict[str, object]]:
-    """Canonical `@atlas-trainer` #89 plug-in hook for on-the-fly GT-preserving 3D deformations.
+    """Canonical `@surface-trainer` #89 plug-in hook for on-the-fly GT-preserving 3D deformations.
 
     Args:
         ct_src:          `(S, S, S)` uint8 source CT volume (typically `224^3`).

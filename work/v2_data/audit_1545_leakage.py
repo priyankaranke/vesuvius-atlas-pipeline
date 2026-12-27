@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Automated zero-leakage auditor for AtlasLarge-v2-1545 training sources vs val_pherc1545.
+"""Automated zero-leakage auditor for SurfaceModel-v2-1545 training sources vs val_pherc1545.
 
 Verifies:
 1. Raw overlap counts between `val_pherc1545` (+ spatial guard band) and every `v2_1545` source dir
-   (`pherc1545_atlas_all685`, `atlas_large_windows/train`, `atlas_twins_noholdout`, etc.).
+   (`pherc1545_atlas_all685`, `surface_model_windows/train`, `atlas_twins_noholdout`, etc.).
 2. `pherc1545_atlas_all685` itself has ZERO raw overlap with `val_pherc1545` (when `--strict-primary-clean`).
-3. After `atlas_large.train.filter_paths_against_exclusions`, ALL surviving windows across ALL sources
+3. After `surface_model.train.filter_paths_against_exclusions`, ALL surviving windows across ALL sources
    pass `verify_zero_leakage_against_exclusions` with ZERO spatial overlap (checking full 224^3 context).
 
 Usage:
@@ -26,7 +26,7 @@ _PARENT_DIR = _THIS_DIR.parent
 if str(_PARENT_DIR) not in sys.path:
     sys.path.insert(0, str(_PARENT_DIR))
 
-from atlas_large.train import (  # noqa: E402
+from surface_model.train import (  # noqa: E402
     build_exclusions_from_val_dirs,
     filter_paths_against_exclusions,
     verify_zero_leakage_against_exclusions,

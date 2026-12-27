@@ -3,7 +3,7 @@
 
 Reads (read-only):
   - datasets/ATLAS-15k-meta/data/*.parquet (all 28 scrolls, patch counts, voxel_um, tile density)
-  - datasets/atlas_large_windows/{train,val_pherc0211,val_pherc0257,val_pherc0358}/*.npz (CT & GT stats)
+  - datasets/surface_model_windows/{train,val_pherc0211,val_pherc0257,val_pherc0358}/*.npz (CT & GT stats)
   - ~/m7-ink-dataset-20261117/train/*/sheet_stats.json (optional M7 Otsu/thickness/gap stats)
 
 Outputs:
@@ -291,7 +291,7 @@ def compute_similarity_index(
     for rank_i, (_, sc) in enumerate(ranked, start=1):
         records[sc]["similarity_rank"] = rank_i
 
-    # Recommended sampling multipliers for @atlas-trainer & @fast-refit-eng
+    # Recommended sampling multipliers for @surface-trainer & @fast-refit-eng
     mix_presets = {
         "v2_pherc0211_matched": {},
         "v2_high_ink_balanced": {},
@@ -345,7 +345,7 @@ def main() -> int:
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--atlas-dir", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/ATLAS-15k-meta"))
-    p.add_argument("--windows-dir", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/atlas_large_windows"))
+    p.add_argument("--windows-dir", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/surface_model_windows"))
     p.add_argument("--m7-train-dir", type=Path, default=Path("/home/ubuntu/m7-ink-dataset-20261117/train"))
     p.add_argument("--out", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/v2_data/scroll_similarity.json"))
     p.add_argument("--max-per-scroll", type=int, default=120)

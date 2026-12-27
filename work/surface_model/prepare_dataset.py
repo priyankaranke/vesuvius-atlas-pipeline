@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-leakage ATLAS-15k Dataset Builder for Atlas-Large (CT + GT surfaces + 2-vx instances).
+"""Zero-leakage ATLAS-15k Dataset Builder for Surface-Model (CT + GT surfaces + 2-vx instances).
 
 Builds:
   - `train/`: `224^3` CT source context (for void-first geometric compression) + precomputed
@@ -171,7 +171,7 @@ def _get_pool():
             _HTTP_POOL = urllib3.PoolManager(
                 num_pools=32,
                 maxsize=64,
-                headers={"User-Agent": "qual-reverse-eng-atlas-large/1.0"},
+                headers={"User-Agent": "qual-reverse-eng-surface-model/1.0"},
             )
         except ImportError:
             _HTTP_POOL = False
@@ -717,7 +717,7 @@ def build_split(
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--atlas-dir", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/ATLAS-15k-meta"))
-    p.add_argument("--out", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/atlas_large_windows"))
+    p.add_argument("--out", type=Path, default=Path("/home/ubuntu/qual-reverse-eng/datasets/surface_model_windows"))
     p.add_argument("--val-scrolls", default=",".join(DEFAULT_VAL_SCROLLS))
     p.add_argument(
         "--exclude-bbox",

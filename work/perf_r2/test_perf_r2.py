@@ -6,7 +6,7 @@ Tests all 4 Round-2 performance modules:
   1. `face_embed_cache.py`          (O(16) rotation+shift invariance, fp16/int8 parity, fallback)
   2. `slab_streamer.py`             (halo-safe dependency DAG, progressive waves, resume, PHerc0211 overlap sim)
   3. `run_roi_iter.py`              (pin/bbox lattice snapping, ETA model, halo-safe incremental cube patching)
-  4. `hopper_atlas_large_analysis.py` (FLOP/VRAM analysis + real PyTorch `channels_last_3d` decoder parity)
+  4. `hopper_surface_model_analysis.py` (FLOP/VRAM analysis + real PyTorch `channels_last_3d` decoder parity)
 """
 from __future__ import annotations
 
@@ -30,8 +30,8 @@ from face_embed_cache import (
     find_straddled_faces_for_tile,
     score_seams_from_face_cache,
 )
-from hopper_atlas_large_analysis import (
-    analyze_atlas_large_architecture,
+from hopper_surface_model_analysis import (
+    analyze_surface_model_architecture,
     run_gpu_benchmark,
 )
 from run_roi_iter import (
@@ -325,14 +325,14 @@ def test_roi_iter_lattice_snapping_and_incremental_patch() -> dict:
         for v in snapped_collar.infer_bbox:
             assert v % 128 == 0, f"infer_bbox not 128-aligned: {snapped_collar.infer_bbox}"
 
-        eta = estimate_roi_runtime_sec(snapped_no_collar, model_kind="atlas_large", use_face_cache=True, run_studio=True)
+        eta = estimate_roi_runtime_sec(snapped_no_collar, model_kind="surface_model", use_face_cache=True, run_studio=True)
         assert 1.0 <= eta["total_min"] <= 8.0, f"Unexpected ROI ETA: {eta}"
 
         cmds = build_roi_pipeline_commands(
             snapped_collar,
             work_root=Path("/work"),
             out_dir=root / "roi_out",
-            atlas_large_ckpt="/ckpt/atlas_large.pt",
+            surface_model_ckpt="/ckpt/surface_model.pt",
         )
         assert len(cmds) == 7 and cmds[0][0] == "stage1_fused" and cmds[-1][0] == "studio_ink"
 
@@ -406,9 +406,9 @@ def test_roi_iter_lattice_snapping_and_incremental_patch() -> dict:
     }
 
 
-def test_hopper_atlas_large_analysis_and_cl3d_parity() -> dict:
-    """Verify FLOP/VRAM analysis and exact PyTorch `channels_last_3d` AtlasLargeDecoder parity."""
-    ana = analyze_atlas_large_architecture(tile_size=128)
+def test_hopper_surface_model_analysis_and_cl3d_parity() -> dict:
+    """Verify FLOP/VRAM analysis and exact PyTorch `channels_last_3d` SurfaceModelDecoder parity."""
+    ana = analyze_surface_model_architecture(tile_size=128)
     ms = ana["model_summary"]
     assert ms["total_gflops_per_tile"] > 3000.0
     assert ms["decoder_plus_embed_flop_pct"] > 65.0
@@ -439,7 +439,7 @@ def test_hopper_atlas_large_analysis_and_cl3d_parity() -> dict:
 def test_live_wiring_fused_model_and_cli_roundtrip() -> dict:
     """Verify live wiring of channels_last_3d, compile_mode, and infer_fused -> score_seams_embed face cache."""
     work_root = _THIS_DIR.parent
-    for sub in ("stage1_infer", "stage1b_embed", "atlas_large"):
+    for sub in ("stage1_infer", "stage1b_embed", "surface_model"):
         p = str(work_root / sub)
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -447,7 +447,7 @@ def test_live_wiring_fused_model_and_cli_roundtrip() -> dict:
     import fused_model
     import infer_fused
     import score_seams_embed
-    from model import AtlasLarge, AtlasLargeConfig
+    from model import SurfaceModel, SurfaceModelConfig
     from tiling import dynamic_fetch_bounds
 
     # 1. Verify CLI parsers accept all new opt-in flags cleanly
@@ -476,26 +476,26 @@ def test_live_wiring_fused_model_and_cli_roundtrip() -> dict:
     assert a_sc.channels_last_3d is True
     assert a_sc.compile_mode == "max-autotune-no-cudagraphs"
 
-    # 2. Verify load_fused_model(channels_last_3d=True) parity against channels_last_3d=False on AtlasLarge
+    # 2. Verify load_fused_model(channels_last_3d=True) parity against channels_last_3d=False on SurfaceModel
     torch.manual_seed(123)
-    cfg = AtlasLargeConfig(widths=(32, 24, 16, 8), embed_hidden=16, use_dummy_backbone=True)
-    m_raw = AtlasLarge(cfg, backbone_mode="frozen").eval()
+    cfg = SurfaceModelConfig(widths=(32, 24, 16, 8), embed_hidden=16, use_dummy_backbone=True)
+    m_raw = SurfaceModel(cfg, backbone_mode="frozen").eval()
     ct_t = torch.randint(20, 230, (2, 32, 32, 32), dtype=torch.uint8)
     with tempfile.TemporaryDirectory(prefix="wire_test_") as tmp:
         td = Path(tmp)
-        ckpt_p = td / "atlas_large_dummy.pt"
+        ckpt_p = td / "surface_model_dummy.pt"
         m_raw.save_checkpoint(ckpt_p)
 
         m_ref, info_ref = fused_model.load_fused_model(
-            model_type="atlas_large",
-            atlas_large_checkpoint=str(ckpt_p),
+            model_type="surface_model",
+            surface_model_checkpoint=str(ckpt_p),
             device="cpu",
             compile_model=False,
             channels_last_3d=False,
         )
         m_cl3d, info_cl3d = fused_model.load_fused_model(
-            model_type="atlas_large",
-            atlas_large_checkpoint=str(ckpt_p),
+            model_type="surface_model",
+            surface_model_checkpoint=str(ckpt_p),
             device="cpu",
             compile_model=False,
             channels_last_3d=True,
@@ -767,7 +767,7 @@ def main() -> int:
         ("1_face_embed_cache", test_face_embed_cache_rotation_invariance_and_parity),
         ("2_slab_streamer", test_slab_streamer_dependency_dag_and_wave_overlap),
         ("3_roi_iter_and_patch", test_roi_iter_lattice_snapping_and_incremental_patch),
-        ("4_hopper_analysis_and_cl3d", test_hopper_atlas_large_analysis_and_cl3d_parity),
+        ("4_hopper_analysis_and_cl3d", test_hopper_surface_model_analysis_and_cl3d_parity),
         ("5_live_wiring_cli_roundtrip", test_live_wiring_fused_model_and_cli_roundtrip),
         ("6_tta_equivariance_and_z_min", test_tta_equivariance_and_z_min_in_infer_fused),
     ]

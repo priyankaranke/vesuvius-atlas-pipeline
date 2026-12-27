@@ -1,6 +1,6 @@
 """PHerc0211 Baseline v2 Synthetic 3D Geometric & CT Deformation Augmentation Suite.
 
-Public hook-in API (matches `@atlas-trainer` #89 contract):
+Public hook-in API (matches `@surface-trainer` #89 contract):
 - `apply_v2_synth_deform(ct_src, pts_src_zyx, nrm_src_xyz, sid_src, rng, *, ignore_mask_src=None, out_side=128, margin=8, config=None, apply_appearance=False) -> Optional[dict]`
 - `apply_v2_ct_appearance(ct_128, rng, *, sheet_normal_zyx=None, config=None) -> Tuple[np.ndarray, dict]`
 - `apply_ct_degradation(ct_128, rng, *, sheet_normal_zyx=None, config=None) -> np.ndarray`

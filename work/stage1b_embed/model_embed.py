@@ -75,7 +75,7 @@ def build_sign_invariant_half_features(
     return torch.cat((feat_half.float(), b_avg, b_max, s6_half), dim=1)
 
 
-class AtlasEmbed2vx(nn.Module):
+class SurfaceEmbed2vx(nn.Module):
     """Frozen `AtlasMiniH` + trainable 2-vx discriminative sheet-instance embedding head."""
 
     def __init__(
@@ -144,7 +144,7 @@ class AtlasEmbed2vx(nn.Module):
         return ckpt.get("meta", {})
 
 
-def load_atlas_embed_model(
+def load_surface_embed_model(
     *,
     atlas_repo: Optional[str],
     dinovol_path: Optional[str],
@@ -154,8 +154,8 @@ def load_atlas_embed_model(
     device: torch.device,
     embed_dim: int = DEFAULT_EMBED_DIM,
     hidden_ch: int = 64,
-) -> AtlasEmbed2vx:
-    """Instantiate `AtlasEmbed2vx` with staged local `AtlasMiniH` weights + optional trained head."""
+) -> SurfaceEmbed2vx:
+    """Instantiate `SurfaceEmbed2vx` with staged local `AtlasMiniH` weights + optional trained head."""
     if dinovol_path:
         p = str(Path(dinovol_path).resolve())
         if p not in sys.path:
@@ -184,10 +184,10 @@ def load_atlas_embed_model(
         ckpt = torch.load(str(head_checkpoint), map_location="cpu", weights_only=False)
         embed_dim = int(ckpt.get("embed_dim", embed_dim))
         hidden_ch = int(ckpt.get("hidden_ch", hidden_ch))
-        net = AtlasEmbed2vx(base, embed_dim=embed_dim, hidden_ch=hidden_ch).to(device)
+        net = SurfaceEmbed2vx(base, embed_dim=embed_dim, hidden_ch=hidden_ch).to(device)
         net.head.load_state_dict(ckpt["head_state"], strict=True)
     else:
-        net = AtlasEmbed2vx(base, embed_dim=embed_dim, hidden_ch=hidden_ch).to(device)
+        net = SurfaceEmbed2vx(base, embed_dim=embed_dim, hidden_ch=hidden_ch).to(device)
     return net
 
 

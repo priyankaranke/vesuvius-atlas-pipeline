@@ -687,7 +687,7 @@ def _reduce_ndhwc_fwd(seq: nn.Sequential, x: torch.Tensor, *, c_out_pad: Optiona
 
 
 def enable_hopper_ndhwc_decoder(model: nn.Module) -> bool:
-    """Activate Hopper SM90 end-to-end BF16 NDHWC + 64-ch WGMMA decoder forward/backward on `AtlasLarge`.
+    """Activate Hopper SM90 end-to-end BF16 NDHWC + 64-ch WGMMA decoder forward/backward on `SurfaceModel`.
 
     Keeps 100% identical `state_dict` keys/shapes and exact autograd gradients.
     Returns True if activated, False if hardware falls back to portable PyTorch.
