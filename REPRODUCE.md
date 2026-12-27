@@ -59,7 +59,7 @@ python work/dashboard/test_dashboard.py -v
 
 | Asset | Path Flag | Description |
 |---|---|---|
-| **`AtlasLarge` v2 EMA checkpoint** | `--base-checkpoint` | Pretrained multi-scroll 3D surface + normal + 2-vx embedding model (`atlas_large_v2_ema.pt`, ~333 MB). |
+| **`AtlasLarge` v2 EMA checkpoint** | `--base-checkpoint` | Pretrained multi-scroll 3D surface + normal + 2-vx embedding model ([`paranke/vesuvius-atlas-large-v2`](https://huggingface.co/paranke/vesuvius-atlas-large-v2), `atlas_large_v2_ema.pt`, ~334 MB): `hf download paranke/vesuvius-atlas-large-v2 atlas_large_v2_ema.pt --local-dir ./runs/atlas_large_v2`. |
 | **Studio Ink checkpoint** | `--studio-checkpoint` | `first_letters_inference` Studio Ink weights (`model.safetensors`). |
 | **`first-letters-inference` repo** | `--fli-repo` | Local checkout of `first-letters-inference-optimized` used by `fast_studio.py`. |
 | **Optional GT / seed surfaces** | `--datasets-root`, `--seed-dir` | `ATLAS-15k-meta` parquet metadata or `.tifxyz`/`.obj` seed surfaces if running Stage 0 mining + Stage 1 warm-start finetune. |
