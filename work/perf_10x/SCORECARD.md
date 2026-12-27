@@ -9,7 +9,7 @@ Last updated: `2026-12-02 14:54 UTC`
 
 ## 1. Cluster Hardware & Interconnect Roofline
 
-| Resource | Host A (`192.222.59.124` / `172.26.134.208`) | Host B (`192.222.51.17` / `172.26.135.221`) |
+| Resource | Host A (`<HOST_A_PUBLIC_IP>` / `172.26.134.208`) | Host B (`<HOST_B_PUBLIC_IP>` / `172.26.135.221`) |
 |---|---|---|
 | GPU | NVIDIA GH200 480GB (97.9 GiB HBM3) | NVIDIA GH200 480GB (97.9 GiB HBM3) |
 | Peak Compute | 989 TFLOPS BF16 / 1,979 TFLOPS FP8 | 989 TFLOPS BF16 / 1,979 TFLOPS FP8 |

@@ -1,7 +1,7 @@
 # PHerc0257 Full-Scroll & Stage 2 v3 — Resume State
 
 **Paused cleanly on:** `2026-11-28 11:05 PST` (`19:05 UTC`)
-**GH200 Host:** `ubuntu@192.222.59.124` (`~/.ssh/puzzle-key.pem`, `IdentitiesOnly=yes`)
+**GH200 Host:** `ubuntu@<HOST_A_PUBLIC_IP>` (`~/.ssh/<your-ssh-key.pem>`, `IdentitiesOnly=yes`)
 
 ---
 
@@ -41,7 +41,7 @@
 The exact auto-chained launcher script is already saved on GH200 at `/home/ubuntu/qual-reverse-eng/runs/run_full_stage1_and_1b.sh`:
 
 ```bash
-ssh -i ~/.ssh/puzzle-key.pem -o IdentitiesOnly=yes ubuntu@192.222.59.124 \
+ssh -i ~/.ssh/<your-ssh-key.pem> -o IdentitiesOnly=yes ubuntu@<HOST_A_PUBLIC_IP> \
   'tmux new-session -d -s full_stage1_1b "bash /home/ubuntu/qual-reverse-eng/runs/run_full_stage1_and_1b.sh 2>&1 | tee -a /home/ubuntu/qual-reverse-eng/runs/full_stage1_1b.log"'
 ```
 
@@ -58,6 +58,6 @@ Before running full-scroll Stage 2, resume the `#162`/`#163` diagnostic & v3 upg
 ### C. Check / Restart Dashboard (`http://localhost:8910`)
 ```bash
 # Already running in tmux: dashboard (PID 3174553). If ever restarted:
-ssh -i ~/.ssh/puzzle-key.pem -o IdentitiesOnly=yes ubuntu@192.222.59.124 \
+ssh -i ~/.ssh/<your-ssh-key.pem> -o IdentitiesOnly=yes ubuntu@<HOST_A_PUBLIC_IP> \
   'tmux new-session -d -s dashboard "bash /home/ubuntu/qual-reverse-eng/runs/run_dashboard.sh 2>&1 | tee /home/ubuntu/qual-reverse-eng/runs/dashboard.log"'
 ```
